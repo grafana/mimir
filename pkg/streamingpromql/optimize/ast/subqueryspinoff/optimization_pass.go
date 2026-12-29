@@ -26,9 +26,8 @@ const mapTimeout = 10 * time.Second
 
 // Limits exposes the per-tenant configuration required by the subquery spin-off optimization pass.
 type Limits interface {
-	// SubquerySpinOffEnabled returns whether spinning off subqueries from instant queries is enabled for
-	// the given tenant.
-	SubquerySpinOffEnabled(userID string) bool
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 // OptimizationPass spins off subqueries from instant queries as separate range queries, mirroring the
@@ -76,7 +75,7 @@ func (o *OptimizationPass) Apply(ctx context.Context, expr parser.Expr, params *
 
 	// Spinning off subqueries is opt-in, and is only applied when it is enabled for all tenants in the
 	// query.
-	if !validation.AllTrueBooleansPerTenant(tenantIDs, o.limits.SubquerySpinOffEnabled) {
+	if !validation.AllTrueBooleansPerTenant(tenantIDs, func(userID string) bool { return o.limits.ForUser(userID).SubquerySpinOffEnabled }) {
 		return expr, nil
 	}
 

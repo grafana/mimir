@@ -241,7 +241,7 @@ type pushRequest interface {
 	source() mimirpb.WriteRequest_SourceEnum
 	// groupLabel is called only when numSeries() > 0. It must return an owned string
 	// because active-group tracking and discard metrics retain it past cleanup.
-	groupLabel(limits *validation.Overrides, userID string) string
+	groupLabel(limits *validation.LimitsOverrides, userID string) string
 	ingest(ctx *ingestContext, engine tenantEngine) error
 }
 
@@ -253,7 +253,7 @@ func (r *decodedPushRequest) numSeries() int                          { return l
 func (r *decodedPushRequest) metadata() []*mimirpb.MetricMetadata     { return r.Metadata }
 func (r *decodedPushRequest) minTimestamp() int64                     { return (*mimirpb.WriteRequest)(r).MinTimestamp() }
 func (r *decodedPushRequest) source() mimirpb.WriteRequest_SourceEnum { return r.Source }
-func (r *decodedPushRequest) groupLabel(limits *validation.Overrides, userID string) string {
+func (r *decodedPushRequest) groupLabel(limits *validation.LimitsOverrides, userID string) string {
 	return validation.GroupLabel(limits, userID, r.Timeseries)
 }
 func (r *decodedPushRequest) ingest(ctx *ingestContext, engine tenantEngine) error {
@@ -354,7 +354,7 @@ func (i *Ingester) pushWithCleanup(ctx context.Context, db *userTSDB, req pushRe
 			}
 		}
 
-		outOfOrderWindow = i.limits.OutOfOrderTimeWindow(userID)
+		outOfOrderWindow = i.limits.ForUser(userID).OutOfOrderTimeWindow()
 
 		cast         = i.costAttributionMgr.SampleTracker(userID)
 		errProcessor = mimir_storage.NewSoftAppendErrorProcessor(
@@ -400,14 +400,14 @@ func (i *Ingester) pushWithCleanup(ctx context.Context, db *userTSDB, req pushRe
 				stats.perUserSeriesLimitCount++
 				cast.IncrementDiscardedSamples(labels, 1, reasonPerUserSeriesLimit, startAppend)
 				updateFirstPartial(i.errorSamplers.maxSeriesPerUserLimitExceeded, func() softError {
-					return newPerUserSeriesLimitReachedError(i.limiter.limits.MaxGlobalSeriesPerUser(userID))
+					return newPerUserSeriesLimitReachedError(i.limiter.limits.ForUser(userID).MaxGlobalSeriesPerUser)
 				})
 			},
 			func(labels []mimirpb.LabelAdapter) {
 				stats.perMetricSeriesLimitCount++
 				cast.IncrementDiscardedSamples(labels, 1, reasonPerMetricSeriesLimit, startAppend)
 				updateFirstPartial(i.errorSamplers.maxSeriesPerMetricLimitExceeded, func() softError {
-					return newPerMetricSeriesLimitReachedError(i.limiter.limits.MaxGlobalSeriesPerMetric(userID), labels)
+					return newPerMetricSeriesLimitReachedError(i.limiter.limits.ForUser(userID).MaxGlobalSeriesPerMetric, labels)
 				})
 			},
 			func(err error, timestamp int64, labels []mimirpb.LabelAdapter) bool {
@@ -572,12 +572,12 @@ func (i *Ingester) pushSamplesToAppender(
 ) error {
 	// Fetch limits once per push request both to avoid processing half the request differently.
 	var (
-		nativeHistogramsIngestionEnabled = i.limits.NativeHistogramsIngestionEnabled(userID)
-		maxTimestampMs                   = startAppend.Add(i.limits.CreationGracePeriod(userID)).UnixMilli()
+		nativeHistogramsIngestionEnabled = i.limits.ForUser(userID).NativeHistogramsIngestionEnabled
+		maxTimestampMs                   = startAppend.Add(i.limits.ForUser(userID).CreationGracePeriod()).UnixMilli()
 		minTimestampMs                   = int64(math.MinInt64)
 	)
-	if i.limits.PastGracePeriod(userID) > 0 {
-		minTimestampMs = startAppend.Add(-i.limits.PastGracePeriod(userID)).Add(-i.limits.OutOfOrderTimeWindow(userID)).UnixMilli()
+	if i.limits.ForUser(userID).PastGracePeriod() > 0 {
+		minTimestampMs = startAppend.Add(-i.limits.ForUser(userID).PastGracePeriod()).Add(-i.limits.ForUser(userID).OutOfOrderTimeWindow()).UnixMilli()
 	}
 
 	var builder labels.ScratchBuilder
@@ -811,7 +811,7 @@ func (i *Ingester) pushSamplesToAppender(
 			activeSeries.UpdateSeries(nonCopiedLabels, ref, startAppend, numNativeHistogramBuckets, isOTLP, idx)
 		}
 
-		if len(ts.Exemplars) > 0 && i.limits.MaxGlobalExemplarsPerUser(userID) > 0 {
+		if len(ts.Exemplars) > 0 && i.limits.ForUser(userID).MaxGlobalExemplarsPerUser > 0 {
 			// app.AppendExemplar currently doesn't create the series, it must
 			// already exist.  If it does not then drop.
 			if ref == 0 {
@@ -893,7 +893,7 @@ func (i *Ingester) pushSamplesToAppender(
 					}
 
 					// Error adding exemplar. Do not report to client if the error was out of order and we ignore such error.
-					if !isOOOExemplar || !i.limits.IgnoreOOOExemplars(userID) {
+					if !isOOOExemplar || !i.limits.ForUser(userID).IgnoreOOOExemplars {
 						updateFirstPartial(nil, func() softError {
 							return newTSDBIngestExemplarErr(err, model.Time(ex.TimestampMs), ts.Labels, ex.Labels)
 						})

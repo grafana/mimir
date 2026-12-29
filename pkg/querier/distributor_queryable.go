@@ -30,6 +30,7 @@ import (
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/chunkinfologger"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 // Distributor is the read interface to the distributor, made an interface here
@@ -60,7 +61,8 @@ func NewDistributorQueryable(distributor Distributor, cfgProvider distributorQue
 }
 
 type distributorQueryableConfigProvider interface {
-	QueryIngestersWithin(userID string) time.Duration
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 type distributorQueryable struct {
@@ -103,7 +105,7 @@ func (q *distributorQuerier) Select(ctx context.Context, _ bool, sp *storage.Sel
 	if err != nil {
 		return storage.ErrSeriesSet(err)
 	}
-	queryIngestersWithin := q.cfgProvider.QueryIngestersWithin(tenantID)
+	queryIngestersWithin := q.cfgProvider.ForUser(tenantID).QueryIngestersWithin()
 
 	minT, maxT := q.mint, q.maxt
 	if sp != nil {
@@ -185,7 +187,7 @@ func (q *distributorQuerier) LabelValues(ctx context.Context, name string, hints
 	if err != nil {
 		return nil, nil, err
 	}
-	queryIngestersWithin := q.cfgProvider.QueryIngestersWithin(tenantID)
+	queryIngestersWithin := q.cfgProvider.ForUser(tenantID).QueryIngestersWithin()
 
 	if !ShouldQueryIngesters(queryIngestersWithin, time.Now(), q.maxt) {
 		level.Debug(spanLog).Log("msg", "not querying ingesters; query time range ends before the query-ingesters-within limit")
@@ -208,7 +210,7 @@ func (q *distributorQuerier) LabelNames(ctx context.Context, hints *storage.Labe
 	if err != nil {
 		return nil, nil, err
 	}
-	queryIngestersWithin := q.cfgProvider.QueryIngestersWithin(tenantID)
+	queryIngestersWithin := q.cfgProvider.ForUser(tenantID).QueryIngestersWithin()
 
 	if !ShouldQueryIngesters(queryIngestersWithin, time.Now(), q.maxt) {
 		level.Debug(spanLog).Log("msg", "not querying ingesters; query time range ends before the query-ingesters-within limit")

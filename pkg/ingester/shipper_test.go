@@ -49,7 +49,7 @@ func TestShipper(t *testing.T) {
 
 	logs := &concurrency.SyncBuffer{}
 	logger := log.NewLogfmtLogger(logs)
-	overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+	overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 	s := newShipper(logger, overrides, "", newShipperMetrics(nil), blocksDir, bkt, block.TestSource)
 
 	t.Run("no shipper file yet", func(t *testing.T) {
@@ -190,7 +190,7 @@ func TestShipper_DeceivingUploadErrors(t *testing.T) {
 	bkt = deceivingUploadBucket{Bucket: bkt, objectBaseName: block.MetaFilename}
 
 	logger := log.NewLogfmtLogger(os.Stderr)
-	overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+	overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 	s := newShipper(logger, overrides, "", newShipperMetrics(nil), blocksDir, bkt, block.TestSource)
 
 	// Create and upload a block
@@ -266,7 +266,7 @@ func TestShipperAddsSegmentFiles(t *testing.T) {
 	dir := t.TempDir()
 
 	inmemory := objstore.NewInMemBucket()
-	overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+	overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 	s := newShipper(nil, overrides, "", newShipperMetrics(nil), dir, inmemory, block.TestSource)
 
 	id := ulid.MustNew(1, nil)
@@ -409,7 +409,7 @@ func TestShipper_AddOOOLabel(t *testing.T) {
 					OutOfOrderBlocksExternalLabelEnabled: tc.addOOOLabel,
 				},
 			}
-			overrides := validation.NewOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(tenantLimits))
+			overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(tenantLimits))
 			s := newShipper(logger, overrides, "", newShipperMetrics(nil), blocksDir, bkt, block.TestSource)
 
 			createBlock(t, blocksDir, tc.meta.ULID, tc.meta)

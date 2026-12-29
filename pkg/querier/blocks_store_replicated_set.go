@@ -138,7 +138,7 @@ func (s *blocksStoreReplicationSet) GetClientsFor(userID string, blocks bucketin
 	}
 
 	clients := map[BlocksStoreClient][][]ulid.ULID{}
-	maxBlocksPerClient := s.limits.MaxBlocksPerStoreRequest(userID)
+	maxBlocksPerClient := s.limits.ForUser(userID).MaxBlocksPerStoreRequest
 
 	// Get the client for each store-gateway.
 	for addr, instance := range instances {

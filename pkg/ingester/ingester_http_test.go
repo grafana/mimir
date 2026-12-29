@@ -44,7 +44,7 @@ func TestIngester_FlushHandler_WhileStarting(t *testing.T) {
 	cfg.BlocksStorageConfig.TSDB.HeadCompactionIntervalWhileStarting = 100 * time.Millisecond
 	cfg.BlocksStorageConfig.TSDB.HeadCompactionIntervalJitterEnabled = false
 
-	overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+	overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 	ingester, kafkaCluster, _ := createTestIngesterWithIngestStorage(t, &cfg, overrides, nil, reg, util_test.NewTestingLogger(t))
 
 	// Mock the Kafka cluster to count Fetch requests and return a "last produced offset" in the future,

@@ -52,7 +52,7 @@ func newLabelsQueryCacheRoundTripper(
 		// The cache key uses MinTime for a missing start and MaxTime for a missing end. The querier replaces them
 		// with the default range instead, and adds a warning with that range to the response. Thus the response
 		// must not be cached.
-		if validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, limits.MetadataDefaultTimeRange) > 0 {
+		if validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, func(userID string) time.Duration { return limits.ForUser(userID).MetadataDefaultTimeRange() }) > 0 {
 			params, err := util.ParseRequestFormWithoutConsumingBody(r)
 			if err != nil {
 				return nil, err
@@ -72,7 +72,7 @@ type labelsQueryTTL struct {
 }
 
 func (c *labelsQueryTTL) ttl(userID string) time.Duration {
-	return c.limits.ResultsCacheTTLForLabelsQuery(userID)
+	return c.limits.ForUser(userID).ResultsCacheTTLForLabelsQuery()
 }
 
 func (g DefaultCacheKeyGenerator) LabelValues(r *http.Request) (*GenericQueryCacheKey, error) {

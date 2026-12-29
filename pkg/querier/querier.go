@@ -206,7 +206,7 @@ func ShouldQueryBlockStore(queryStoreAfter time.Duration, now time.Time, queryMi
 // New builds a queryable and promql engine.
 func New(
 	cfg Config,
-	limits *validation.Overrides,
+	limits *validation.LimitsOverrides,
 	distributor Distributor,
 	storeQueryable storage.Queryable,
 	reg prometheus.Registerer,
@@ -289,7 +289,7 @@ func newMultiQueryable(
 	cfg Config,
 	distributor storage.Queryable,
 	blockStore storage.Queryable,
-	limits *validation.Overrides,
+	limits *validation.LimitsOverrides,
 	queryMetrics *stats.QueryMetrics,
 	logger log.Logger,
 ) storage.Queryable {
@@ -318,7 +318,7 @@ type multiQuerier struct {
 	queriers     []storage.Querier
 	queriersMtx  sync.Mutex
 
-	limits *validation.Overrides
+	limits *validation.LimitsOverrides
 
 	logger log.Logger
 }
@@ -337,10 +337,10 @@ func (mq *multiQuerier) getQueriers(ctx context.Context, minT, maxT int64) (cont
 	}
 
 	ctx = limiter.AddQueryLimiterToContext(ctx, limiter.NewQueryLimiter(
-		mq.limits.MaxFetchedSeriesPerQuery(tenantID),
-		mq.limits.MaxFetchedChunkBytesPerQuery(tenantID),
-		mq.limits.MaxChunksPerQuery(tenantID),
-		mq.limits.MaxEstimatedChunksPerQuery(tenantID),
+		mq.limits.ForUser(tenantID).MaxFetchedSeriesPerQuery,
+		mq.limits.ForUser(tenantID).MaxFetchedChunkBytesPerQuery,
+		mq.limits.ForUser(tenantID).MaxChunksPerQuery,
+		mq.limits.ForUser(tenantID).MaxEstimatedChunksPerQuery(),
 		mq.queryMetrics,
 	))
 
@@ -351,7 +351,7 @@ func (mq *multiQuerier) getQueriers(ctx context.Context, minT, maxT int64) (cont
 
 	var queriers []storage.Querier
 
-	if mq.distributor != nil && ShouldQueryIngesters(mq.limits.QueryIngestersWithin(tenantID), now, maxT) {
+	if mq.distributor != nil && ShouldQueryIngesters(mq.limits.ForUser(tenantID).QueryIngestersWithin(), now, maxT) {
 		q, err := mq.distributor.Querier(minT, maxT)
 		if err != nil {
 			return nil, nil, 0, 0, err
@@ -430,9 +430,9 @@ func (mq *multiQuerier) Select(ctx context.Context, _ bool, sp *storage.SelectHi
 	}
 	if sp.Func == "series" {
 		// Clamp max time range for series-only queries, before we check max length.
-		startMs = clampToMaxLabelQueryLength(spanLog, startMs, endMs, now.UnixMilli(), mq.limits.MaxLabelsQueryLength(userID).Milliseconds())
+		startMs = clampToMaxLabelQueryLength(spanLog, startMs, endMs, now.UnixMilli(), mq.limits.ForUser(userID).MaxLabelsQueryLength().Milliseconds())
 		// Clamp the limit for series-only queries.
-		limit = clampToMaxLimit(spanLog, limit, mq.limits.MaxSeriesQueryLimit(userID), validation.MaxSeriesQueryLimitFlag)
+		limit = clampToMaxLimit(spanLog, limit, mq.limits.ForUser(userID).MaxSeriesQueryLimit, validation.MaxSeriesQueryLimitFlag)
 	}
 
 	// The query parameters may have been manipulated during the validation, so we make sure changes are reflected back to hints.
@@ -443,7 +443,7 @@ func (mq *multiQuerier) Select(ctx context.Context, _ bool, sp *storage.SelectHi
 	endTime := model.Time(endMs)
 
 	// Validate query time range.
-	if maxQueryLength := mq.limits.MaxPartialQueryLength(userID); maxQueryLength > 0 && endTime.Sub(startTime) > maxQueryLength {
+	if maxQueryLength := mq.limits.ForUser(userID).MaxPartialQueryLength(); maxQueryLength > 0 && endTime.Sub(startTime) > maxQueryLength {
 		return storage.ErrSeriesSet(NewMaxQueryLengthError(endTime.Sub(startTime), maxQueryLength))
 	}
 
@@ -567,7 +567,7 @@ func (mq *multiQuerier) LabelValues(ctx context.Context, name string, hints *sto
 	}
 
 	var warnings annotations.Annotations
-	limit := clampToMaxLimit(spanLog, hints.Limit, mq.limits.MaxLabelValuesLimit(userID), validation.MaxLabelValuesLimitFlag)
+	limit := clampToMaxLimit(spanLog, hints.Limit, mq.limits.ForUser(userID).MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag)
 	if limit > 0 && hints.Limit != limit {
 		warnings.Add(NewMaxLimitError(hints.Limit, limit, validation.MaxLabelValuesLimitFlag))
 	}
@@ -634,7 +634,7 @@ func (mq *multiQuerier) LabelNames(ctx context.Context, hints *storage.LabelHint
 	}
 
 	var warnings annotations.Annotations
-	limit := clampToMaxLimit(spanLog, hints.Limit, mq.limits.MaxLabelNamesLimit(userID), validation.MaxLabelNamesLimitFlag)
+	limit := clampToMaxLimit(spanLog, hints.Limit, mq.limits.ForUser(userID).MaxLabelNamesLimit, validation.MaxLabelNamesLimitFlag)
 	if limit > 0 && hints.Limit != limit {
 		warnings.Add(NewMaxLimitError(hints.Limit, limit, validation.MaxLabelNamesLimitFlag))
 	}
@@ -696,8 +696,8 @@ func (mq *multiQuerier) Close() error {
 	return me.Err()
 }
 
-func validateQueryTimeRange(userID string, startMs, endMs, now int64, limits *validation.Overrides, spanLog *spanlogger.SpanLogger) (int64, int64, error) {
-	maxQueryLookback := limits.MaxQueryLookback(userID)
+func validateQueryTimeRange(userID string, startMs, endMs, now int64, limits *validation.LimitsOverrides, spanLog *spanlogger.SpanLogger) (int64, int64, error) {
+	maxQueryLookback := limits.ForUser(userID).MaxQueryLookback()
 	startMs = clampMinTime(spanLog, startMs, now, -maxQueryLookback, "max query lookback")
 
 	if endMs < startMs {
@@ -769,10 +769,10 @@ func logClampEvent(spanLog *spanlogger.SpanLogger, originalT, clampedT int64, mi
 }
 
 type TenantQueryLimitsProvider struct {
-	limits *validation.Overrides
+	limits *validation.LimitsOverrides
 }
 
-func NewTenantQueryLimitsProvider(limits *validation.Overrides) *TenantQueryLimitsProvider {
+func NewTenantQueryLimitsProvider(limits *validation.LimitsOverrides) *TenantQueryLimitsProvider {
 	return &TenantQueryLimitsProvider{
 		limits: limits,
 	}
@@ -787,7 +787,7 @@ func (p *TenantQueryLimitsProvider) GetMaxEstimatedMemoryConsumptionPerQuery(ctx
 	totalLimit := uint64(0)
 
 	for _, tenantID := range tenantIDs {
-		tenantLimit := p.limits.MaxEstimatedMemoryConsumptionPerQuery(tenantID)
+		tenantLimit := p.limits.ForUser(tenantID).MaxEstimatedMemoryConsumptionPerQuery
 
 		if tenantLimit == 0 {
 			// If any tenant is unlimited, then treat whole query as unlimited.
@@ -810,7 +810,7 @@ func (p *TenantQueryLimitsProvider) GetMaxOutOfOrderTimeWindow(ctx context.Conte
 
 	var maxWindow time.Duration
 	for _, tenantID := range tenantIDs {
-		if w := p.limits.OutOfOrderTimeWindow(tenantID); w > maxWindow {
+		if w := p.limits.ForUser(tenantID).OutOfOrderTimeWindow(); w > maxWindow {
 			maxWindow = w
 		}
 	}
@@ -827,7 +827,7 @@ func (p *TenantQueryLimitsProvider) GetEnableDelayedNameRemoval(ctx context.Cont
 	hasEnabled := false
 	hasDisabled := false
 	for _, tenantID := range tenantIDs {
-		if p.limits.EnableDelayedNameRemoval(tenantID) {
+		if p.limits.ForUser(tenantID).EnableDelayedNameRemoval {
 			hasEnabled = true
 		} else {
 			hasDisabled = true
@@ -846,7 +846,7 @@ func (p *TenantQueryLimitsProvider) GetMinResultsCacheTTL(ctx context.Context) (
 		return 0, err
 	}
 
-	return validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, p.limits.ResultsCacheTTL), nil
+	return validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, func(userID string) time.Duration { return p.limits.ForUser(userID).ResultsCacheTTL() }), nil
 }
 
 func (p *TenantQueryLimitsProvider) GetMinOutOfOrderResultsCacheTTL(ctx context.Context) (time.Duration, error) {
@@ -855,7 +855,9 @@ func (p *TenantQueryLimitsProvider) GetMinOutOfOrderResultsCacheTTL(ctx context.
 		return 0, err
 	}
 
-	return validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, p.limits.ResultsCacheTTLForOutOfOrderTimeWindow), nil
+	return validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, func(userID string) time.Duration {
+		return p.limits.ForUser(userID).ResultsCacheTTLForOutOfOrderTimeWindow()
+	}), nil
 }
 
 func (p *TenantQueryLimitsProvider) GetMaxCacheFreshness(ctx context.Context) (time.Duration, error) {
@@ -864,7 +866,7 @@ func (p *TenantQueryLimitsProvider) GetMaxCacheFreshness(ctx context.Context) (t
 		return 0, err
 	}
 
-	return validation.MaxDurationPerTenant(tenantIDs, p.limits.MaxCacheFreshness), nil
+	return validation.MaxDurationPerTenant(tenantIDs, func(userID string) time.Duration { return p.limits.ForUser(userID).MaxCacheFreshness() }), nil
 }
 
 func (p *TenantQueryLimitsProvider) AllowCachingUnalignedQueries(ctx context.Context) (bool, error) {
@@ -873,7 +875,7 @@ func (p *TenantQueryLimitsProvider) AllowCachingUnalignedQueries(ctx context.Con
 		return false, err
 	}
 
-	return validation.AllTrueBooleansPerTenant(tenantIDs, p.limits.ResultsCacheForUnalignedQueryEnabled), nil
+	return validation.AllTrueBooleansPerTenant(tenantIDs, func(userID string) bool { return p.limits.ForUser(userID).ResultsCacheForUnalignedQueryEnabled }), nil
 }
 
 type RequestMetrics struct {

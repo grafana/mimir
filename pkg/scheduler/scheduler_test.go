@@ -55,6 +55,7 @@ import (
 	"github.com/grafana/mimir/pkg/util/promtest"
 	"github.com/grafana/mimir/pkg/util/rootqueryid"
 	util_test "github.com/grafana/mimir/pkg/util/test"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 const testMaxOutstandingPerTenant = 5
@@ -1463,8 +1464,9 @@ type limits struct {
 	queriers int
 }
 
-func (l limits) MaxQueriersPerUser(_ string) int {
-	return l.queriers
+func (l limits) ForUser(_ string) validation.EffectiveLimits {
+	vl := &validation.Limits{MaxQueriersPerTenant: l.queriers}
+	return validation.NewEffectiveLimits(vl, vl)
 }
 
 type frontendMock struct {

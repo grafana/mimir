@@ -65,7 +65,7 @@ func (l *labelsQueryOptimizer) RoundTrip(req *http.Request) (*http.Response, err
 	}
 
 	// Check if the optimization is enabled for this tenant.
-	if !validation.AllTrueBooleansPerTenant(tenantIDs, l.limits.LabelsQueryOptimizerEnabled) {
+	if !validation.AllTrueBooleansPerTenant(tenantIDs, func(userID string) bool { return l.limits.ForUser(userID).LabelsQueryOptimizerEnabled }) {
 		return l.next.RoundTrip(req)
 	}
 

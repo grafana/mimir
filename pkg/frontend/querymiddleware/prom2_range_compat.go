@@ -53,7 +53,7 @@ func (c *prom2RangeCompatHandler) Do(ctx context.Context, r MetricsQueryRequest)
 		return c.next.Do(ctx, r)
 	}
 
-	if !validation.AllTrueBooleansPerTenant(tenantIDs, c.limits.Prom2RangeCompat) {
+	if !validation.AllTrueBooleansPerTenant(tenantIDs, func(userID string) bool { return c.limits.ForUser(userID).Prom2RangeCompat }) {
 		return c.next.Do(ctx, r)
 	}
 

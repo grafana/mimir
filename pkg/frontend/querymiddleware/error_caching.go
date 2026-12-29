@@ -122,7 +122,7 @@ func (e *errorCachingHandler) Do(ctx context.Context, request MetricsQueryReques
 			return res, err
 		}
 
-		ttl := validation.MinDurationPerTenant(tenantIDs, e.limits.ResultsCacheTTLForErrors)
+		ttl := validation.MinDurationPerTenant(tenantIDs, func(userID string) time.Duration { return e.limits.ForUser(userID).ResultsCacheTTLForErrors() })
 		e.storeErrorToCache(key, hashedKey, ttl, apiErr, spanLog)
 
 		spanLog.DebugLog(

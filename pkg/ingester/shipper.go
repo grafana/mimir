@@ -30,6 +30,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 // shipperMetrics holds the shipper metrics. Mimir runs 1 shipper for each tenant but
@@ -58,7 +59,8 @@ func newShipperMetrics(reg prometheus.Registerer) *shipperMetrics {
 }
 
 type ShipperConfigProvider interface {
-	OutOfOrderBlocksExternalLabelEnabled(userID string) bool
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 // shipper watches a directory for matching files and directories and uploads
@@ -197,7 +199,7 @@ func (s *shipper) upload(ctx context.Context, logger log.Logger, meta *block.Met
 	meta.Thanos.Source = s.source
 	meta.Thanos.SegmentFiles = block.GetSegmentFiles(blockDir)
 
-	if meta.Compaction.FromOutOfOrder() && s.cfgProvider.OutOfOrderBlocksExternalLabelEnabled(s.userID) {
+	if meta.Compaction.FromOutOfOrder() && s.cfgProvider.ForUser(s.userID).OutOfOrderBlocksExternalLabelEnabled {
 		// At this point the OOO data was already ingested and compacted, so there's no point in checking for the OOO feature flag
 		meta.Thanos.Labels[block.OutOfOrderExternalLabel] = block.OutOfOrderExternalLabelValue
 	}

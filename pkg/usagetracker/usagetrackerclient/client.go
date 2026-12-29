@@ -29,11 +29,13 @@ import (
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/math"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 // limitsProvider provides access to user limits.
 type limitsProvider interface {
-	MaxActiveOrGlobalSeriesPerUser(userID string) int
+	// ForLimitsKey returns the limits of a limits key: a tenant ID, optionally with metadata.
+	ForLimitsKey(limitsKey string) validation.EffectiveLimits
 }
 
 type UsageTrackerRejectionObserver interface {
@@ -706,7 +708,7 @@ func (c *UsageTrackerClient) selectRandomPartition() (int32, ring.ReplicationSet
 func (c *UsageTrackerClient) CanTrackAsync(userID string) bool {
 	// Check if user's limit is below the minimum threshold for async tracking.
 	if c.cfg.MinSeriesLimitForAsyncTracking > 0 {
-		userLimit := c.limits.MaxActiveOrGlobalSeriesPerUser(userID)
+		userLimit := c.limits.ForLimitsKey(userID).MaxActiveOrGlobalSeriesPerUser()
 		if userLimit > 0 && userLimit < c.cfg.MinSeriesLimitForAsyncTracking {
 			// User's limit is too low, must track synchronously.
 			return false

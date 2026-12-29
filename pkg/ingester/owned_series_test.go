@@ -50,7 +50,7 @@ type ownedSeriesTestContextBase struct {
 	buf *concurrency.SyncBuffer
 
 	cfg       Config
-	overrides *validation.Overrides
+	overrides *validation.LimitsOverrides
 }
 
 func (c *ownedSeriesTestContextBase) pushUserSeries(t *testing.T) {
@@ -738,7 +738,7 @@ func TestOwnedSeriesServiceWithIngesterRing(t *testing.T) {
 
 			c.registerTestedIngesterIntoRing(t, c.cfg.IngesterRing.InstanceID, c.cfg.IngesterRing.InstanceAddr, c.cfg.IngesterRing.InstanceZone)
 
-			c.overrides = validation.NewOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(tc.limits))
+			c.overrides = validation.NewLimitsOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(tc.limits))
 
 			c.ing = setupIngesterWithOverrides(t, c.cfg, c.overrides, c.ingesterRing, "") // Pass ring so that limiter and oss see the same state
 
@@ -746,7 +746,7 @@ func TestOwnedSeriesServiceWithIngesterRing(t *testing.T) {
 
 			c.ownedSeries = newOwnedSeriesService(
 				10*time.Minute,
-				newOwnedSeriesIngesterRingStrategy(c.cfg.IngesterRing.InstanceID, c.ingesterRing, c.ing.limits.IngestionTenantShardSize),
+				newOwnedSeriesIngesterRingStrategy(c.cfg.IngesterRing.InstanceID, c.ingesterRing, func(userID string) int { return c.ing.limits.ForUser(userID).IngestionTenantShardSize }),
 				log.NewLogfmtLogger(c.buf),
 				nil,
 				c.ing.limiter.maxSeriesPerUser,
@@ -848,7 +848,7 @@ func (c *ownedSeriesWithPartitionsRingTestContext) createIngesterAndPartitionRin
 	// Create owned series service tied to the new ingester. We don't start this service, and will only call its methods.
 	c.ownedSeries = newOwnedSeriesService(
 		10*time.Minute,
-		newOwnedSeriesPartitionRingStrategy(c.ing.ingestPartitionID, c.partitionsRing, c.ing.limits.IngestionPartitionsTenantShardSize),
+		newOwnedSeriesPartitionRingStrategy(c.ing.ingestPartitionID, c.partitionsRing, func(userID string) int { return c.ing.limits.ForUser(userID).IngestionPartitionsTenantShardSize }),
 		log.NewLogfmtLogger(c.buf),
 		nil,
 		c.ing.limiter.maxSeriesPerUser,
@@ -1451,7 +1451,7 @@ func TestOwnedSeriesServiceWithPartitionsRing(t *testing.T) {
 			c.cfg.IngesterPartitionRing.KVStore.Mock = c.kvStore                               // Set ring with our in-memory KV, that we will use for watching.
 			c.cfg.BlocksStorageConfig.TSDB.Dir = ""                                            // Don't use default value, otherwise
 
-			c.overrides = validation.NewOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(tc.limits))
+			c.overrides = validation.NewLimitsOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(tc.limits))
 			// createTestIngesterWithIngestStorage will register partition and ingester into the partition ring.
 			c.createIngesterAndPartitionRing(t)
 
@@ -1748,7 +1748,7 @@ func userToken(user, zone string, skip int) uint32 {
 	return r.Uint32()
 }
 
-func setupIngesterWithOverrides(t *testing.T, cfg Config, overrides *validation.Overrides, ingesterRing ring.ReadRing, dataDir string) *Ingester {
+func setupIngesterWithOverrides(t *testing.T, cfg Config, overrides *validation.LimitsOverrides, ingesterRing ring.ReadRing, dataDir string) *Ingester {
 	ing, r, err := prepareIngesterWithBlockStorageAndOverrides(t, cfg, overrides, ingesterRing, dataDir, "", nil)
 	require.NoError(t, err)
 	startAndWaitHealthy(t, ing, r)

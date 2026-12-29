@@ -254,7 +254,7 @@ type UsageTracker struct {
 	instanceID int32
 
 	cfg        Config
-	overrides  *validation.Overrides
+	overrides  *validation.LimitsOverrides
 	logger     log.Logger
 	registerer prometheus.Registerer
 
@@ -290,7 +290,7 @@ type UsageTracker struct {
 	snapshotsRemainingInTheBucket prometheus.Gauge
 }
 
-func NewUsageTracker(cfg Config, instanceRing *ring.Ring, partitionRing *ring.MultiPartitionInstanceRing, overrides *validation.Overrides, logger log.Logger, registerer prometheus.Registerer) (*UsageTracker, error) {
+func NewUsageTracker(cfg Config, instanceRing *ring.Ring, partitionRing *ring.MultiPartitionInstanceRing, overrides *validation.LimitsOverrides, logger log.Logger, registerer prometheus.Registerer) (*UsageTracker, error) {
 	// Register all usage-tracker's metrics through a single collector, making the inner collectors opaque to the gathering process
 	// and preventing the concurrent collection of metrics from all partitions.
 	// See TestMetricsGatheringIsNotConcurrent for more details.
@@ -908,7 +908,7 @@ func (t *UsageTracker) instancesServingPartitions() int32 {
 }
 
 func (t *UsageTracker) localSeriesLimit(userID string) uint64 {
-	limit := t.overrides.MaxActiveOrGlobalSeriesPerUser(userID)
+	limit := t.overrides.ForLimitsKey(userID).MaxActiveOrGlobalSeriesPerUser()
 	// Global limit is equally distributed among all partitions.
 	// We don't care how many are active now, we know how many we expect.
 	return uint64(float64(limit) / float64(t.cfg.Partitions))
@@ -919,7 +919,7 @@ func (t *UsageTracker) zonesCount() uint64 {
 }
 
 func (t *UsageTracker) receivedSeriesEstimationEnabled(userID string) bool {
-	return t.overrides.UsageTrackerReceivedSeriesEstimationEnabled(userID)
+	return t.overrides.ForLimitsKey(userID).UsageTrackerReceivedSeriesEstimationEnabled
 }
 
 type chanEventsPublisher struct {

@@ -56,7 +56,7 @@ type BucketStores struct {
 
 	logger             log.Logger
 	cfg                tsdb.BlocksStorageConfig
-	limits             *validation.Overrides
+	limits             *validation.LimitsOverrides
 	bucket             objstore.Bucket
 	bucketStoreMetrics *BucketStoreMetrics
 	metaFetcherMetrics *MetadataFetcherMetrics
@@ -95,7 +95,7 @@ type BucketStores struct {
 }
 
 // NewBucketStores makes a new BucketStores.
-func NewBucketStores(cfg tsdb.BlocksStorageConfig, cacheBucketID string, shardingStrategy ShardingStrategy, bucketClient objstore.Bucket, allowedTenants *util.AllowList, limits *validation.Overrides, logger log.Logger, reg prometheus.Registerer) (*BucketStores, error) {
+func NewBucketStores(cfg tsdb.BlocksStorageConfig, cacheBucketID string, shardingStrategy ShardingStrategy, bucketClient objstore.Bucket, allowedTenants *util.AllowList, limits *validation.LimitsOverrides, logger log.Logger, reg prometheus.Registerer) (*BucketStores, error) {
 	var err error
 
 	// Init index cache.
@@ -624,10 +624,10 @@ func (u *BucketStores) getOrCreateStore(ctx context.Context, userID string) (*Bu
 		u.cfg.BucketStore,
 		worstCaseFetchedDataStrategy{postingListActualSizeFactor: u.cfg.BucketStore.SeriesFetchPreference},
 		NewChunksLimiterFactory(func() uint64 {
-			return uint64(u.limits.MaxChunksPerQuery(userID))
+			return uint64(u.limits.ForUser(userID).MaxChunksPerQuery)
 		}),
 		NewSeriesLimiterFactory(func() uint64 {
-			return uint64(u.limits.MaxFetchedSeriesPerQuery(userID))
+			return uint64(u.limits.ForUser(userID).MaxFetchedSeriesPerQuery)
 		}),
 		u.partitioners,
 		u.seriesHashCache,

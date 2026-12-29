@@ -33,12 +33,10 @@ import (
 )
 
 type haTrackerLimits interface {
-	// MaxHAClusters returns the max number of clusters that the HA tracker should track for a user.
-	// Samples from additional clusters are rejected.
-	MaxHAClusters(user string) int
-	// HATrackerTimeouts returns timeouts that may be specific for the user.
-	HATrackerTimeouts(user string) (update, updateJitterMax, failover, failoverSample time.Duration)
-	DefaultHATrackerUpdateTimeout() time.Duration
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
+	// Defaults returns the default limits.
+	Defaults() validation.EffectiveLimits
 }
 
 type haTracker interface {
@@ -418,7 +416,7 @@ const (
 func (h *defaultHaTracker) updateKVLoop(ctx context.Context) {
 	cleanupTick := time.NewTicker(util.DurationWithJitter(cleanupCyclePeriod, cleanupCycleJitterVariance))
 	defer cleanupTick.Stop()
-	updateTimeout := h.limits.DefaultHATrackerUpdateTimeout()
+	updateTimeout := time.Duration(h.limits.Defaults().HATrackerUpdateTimeout)
 	tick := time.NewTicker(updateTimeout)
 	defer tick.Stop()
 
@@ -582,7 +580,7 @@ func (h *defaultHaTracker) checkReplica(ctx context.Context, userID, cluster, re
 	nClusters := len(h.clusters[userID])
 	h.electedLock.Unlock()
 	// If we have reached the limit for number of clusters, error out now.
-	if limit := h.limits.MaxHAClusters(userID); limit > 0 && nClusters+1 > limit {
+	if limit := h.limits.ForUser(userID).HAMaxClusters; limit > 0 && nClusters+1 > limit {
 		return newTooManyClustersError(limit)
 	}
 
@@ -612,7 +610,7 @@ func (h *defaultHaTracker) forUser(userID string) defaultHaTrackerForUser {
 	}
 
 	var updateJitterMax time.Duration
-	uh.updateTimeout, updateJitterMax, uh.failoverTimeout, uh.failoverSampleTimeout = h.limits.HATrackerTimeouts(userID)
+	uh.updateTimeout, updateJitterMax, uh.failoverTimeout, uh.failoverSampleTimeout = h.limits.ForUser(userID).HATrackerTimeouts()
 
 	computeJitter := h.computeUpdateTimeoutJitter
 	if computeJitter == nil {
@@ -743,7 +741,7 @@ func findHALabels(replicaLabel, clusterLabel string, labels []mimirpb.LabelAdapt
 // replica label should be stripped before storage (true only when both HA labels
 // were present and the replica is the elected one) and an error if the tracker
 // rejected the sample (e.g. replica is not elected, or too many clusters).
-func checkSample(ctx context.Context, userID, cluster, replica string, ts int64, tracker haTracker, limits *validation.Overrides) (removeReplicaLabel bool, _ error) {
+func checkSample(ctx context.Context, userID, cluster, replica string, ts int64, tracker haTracker, limits *validation.LimitsOverrides) (removeReplicaLabel bool, _ error) {
 	// If the sample doesn't have either HA label, accept it.
 	// At the moment we want to accept these samples by default.
 	if cluster == "" || replica == "" {
@@ -751,7 +749,7 @@ func checkSample(ctx context.Context, userID, cluster, replica string, ts int64,
 	}
 
 	// If replica label is too long, don't use it. We accept the sample here, but it will fail validation later anyway.
-	if len(replica) > limits.MaxLabelValueLength(userID) {
+	if len(replica) > limits.ForUser(userID).MaxLabelValueLength {
 		return false, nil
 	}
 

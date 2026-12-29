@@ -297,7 +297,7 @@ func (r *DefaultMultiTenantManager) getOrCreateNotifier(userID string) (*notifie
 	reg := prometheus.WrapRegistererWith(prometheus.Labels{"user": userID}, r.registry)
 	reg = prometheus.WrapRegistererWithPrefix("cortex_", reg)
 	var err error
-	if n, err = newRulerNotifier(r.limits.NameValidationScheme(userID), &notifier.Options{
+	if n, err = newRulerNotifier(r.limits.ForLimitsKey(userID).NameValidationScheme(), &notifier.Options{
 		QueueCapacity:   r.cfg.NotificationQueueCapacity,
 		MaxBatchSize:    r.cfg.MaxNotificationBatchSize,
 		DrainOnShutdown: true,
@@ -323,7 +323,7 @@ func (r *DefaultMultiTenantManager) getOrCreateNotifier(userID string) (*notifie
 
 	n.run()
 
-	userSpecificCfg := r.limits.RulerAlertmanagerClientConfig(userID)
+	userSpecificCfg := r.limits.ForUser(userID).RulerAlertmanagerClientConfig
 	notifierCfg, err := buildNotifierConfig(userSpecificCfg.AlertmanagerURL, userSpecificCfg.NotifierConfig, r.dnsResolver, r.cfg.NotificationTimeout, r.cfg.AlertmanagerRefreshInterval, r.refreshMetrics)
 	if err != nil {
 		return nil, err
@@ -446,7 +446,7 @@ func (r *DefaultMultiTenantManager) ValidateRuleGroup(userID string, g rulefmt.R
 		errs = append(errs, fmt.Errorf("invalid rules configuration: rule group '%s' has both query_offset and (deprecated) evaluation_delay set, but to different values; please remove the deprecated evaluation_delay and use query_offset instead", g.Name))
 	}
 
-	validationScheme := r.limits.NameValidationScheme(userID)
+	validationScheme := r.limits.ForLimitsKey(userID).NameValidationScheme()
 	parser := promqlext.NewPromQLParser()
 	for i, r := range g.Rules {
 		for _, err := range r.Validate(node.Rules[i], validationScheme, parser) {

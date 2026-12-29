@@ -123,7 +123,7 @@ type Distributor struct {
 	log           log.Logger
 	ingestersRing ring.ReadRing
 	ingesterPool  *ring_client.Pool
-	limits        *validation.Overrides
+	limits        *validation.LimitsOverrides
 
 	// The global rate limiter requires a distributors ring to count
 	// the number of healthy instances
@@ -261,14 +261,14 @@ func defaultNow() time.Time        { return time.Now() }
 
 // OTelResourceAttributePromotionConfig contains methods for configuring OTel resource attribute promotion.
 type OTelResourceAttributePromotionConfig interface {
-	// PromoteOTelResourceAttributes returns which OTel resource attributes to promote for tenant ID.
-	PromoteOTelResourceAttributes(id string) []string
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 // KeepIdentifyingOTelResourceAttributesConfig contains methods for configuring keeping of identifying OTel resource attributes.
 type KeepIdentifyingOTelResourceAttributesConfig interface {
-	// OTelKeepIdentifyingResourceAttributes returns whether to keep identifying OTel resource attributes.
-	OTelKeepIdentifyingResourceAttributes(tenantID string) bool
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 // Config contains the configuration required to
@@ -545,7 +545,7 @@ func (m *PushMetrics) deleteUserMetrics(user string) {
 }
 
 // New constructs a new Distributor
-func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Overrides, activeGroupsCleanupService *util.ActiveGroupsCleanupService, costAttributionMgr *costattribution.Manager, ingestersRing ring.ReadRing, partitionInstanceRings *ring.PartitionInstanceRings, partitionRings *ring.PartitionRingWatchers, canJoinDistributorsRing bool, writerEnabled bool, usageTrackerPartitionRing *ring.MultiPartitionInstanceRing, usageTrackerInstanceRing ring.ReadRing, reg prometheus.Registerer, log log.Logger) (*Distributor, error) {
+func New(cfg Config, clientConfig ingester_client.Config, limits *validation.LimitsOverrides, activeGroupsCleanupService *util.ActiveGroupsCleanupService, costAttributionMgr *costattribution.Manager, ingestersRing ring.ReadRing, partitionInstanceRings *ring.PartitionInstanceRings, partitionRings *ring.PartitionRingWatchers, canJoinDistributorsRing bool, writerEnabled bool, usageTrackerPartitionRing *ring.MultiPartitionInstanceRing, usageTrackerInstanceRing ring.ReadRing, reg prometheus.Registerer, log log.Logger) (*Distributor, error) {
 	clientMetrics := ingester_client.NewMetrics(reg)
 	if cfg.IngesterClientFactory == nil {
 		cfg.IngesterClientFactory = ring_client.PoolInstFunc(func(inst ring.InstanceDesc) (ring_client.PoolClient, error) {
@@ -1227,8 +1227,8 @@ func (d *Distributor) newWriteRequestValidator(userID string, now time.Time, cfg
 		skipLabelCountValidation:        skipLabelCountValidation,
 		minExemplarTS:                   minExemplarTS,
 		maxExemplarTS:                   maxExemplarTS,
-		maxGlobalExemplarsPerUser:       d.limits.MaxGlobalExemplarsPerUser(userID),
-		maxExemplarsPerSeriesPerRequest: d.limits.MaxExemplarsPerSeriesPerRequest(userID),
+		maxGlobalExemplarsPerUser:       d.limits.ForUser(userID).MaxGlobalExemplarsPerUser,
+		maxExemplarsPerSeriesPerRequest: d.limits.ForUser(userID).MaxExemplarsPerSeriesPerRequest,
 		sampleDelay:                     d.sampleDelay.WithLabelValues(userID),
 		exemplarMetrics:                 d.exemplarValidationMetrics,
 	}
@@ -1299,8 +1299,8 @@ func (d *Distributor) prePushRelabelMiddleware(next PushFunc) PushFunc {
 			return err
 		}
 
-		dropLabels := d.limits.DropLabels(userID)
-		relabelConfigs := d.limits.MetricRelabelConfigs(userID)
+		dropLabels := d.limits.ForUser(userID).DropLabels
+		relabelConfigs := d.limits.ForUser(userID).MetricRelabelConfigs()
 
 		if len(dropLabels) == 0 && len(relabelConfigs) == 0 {
 			return next(ctx, pushReq)
@@ -1481,7 +1481,7 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 			return err
 		}
 
-		if len(req.Timeseries) <= 1 || !d.limits.MergeDuplicateTimeseries(userID) {
+		if len(req.Timeseries) <= 1 || !d.limits.ForUser(userID).MergeDuplicateTimeseries {
 			return next(ctx, pushReq)
 		}
 
@@ -1682,7 +1682,7 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 		maxExemplarTS := now.Add(cfg.samples.creationGracePeriod).UnixMilli()
 
 		// Are we going to drop native histograms? If yes, let's count and report them.
-		countDroppedNativeHistograms := !d.limits.NativeHistogramsIngestionEnabled(userID)
+		countDroppedNativeHistograms := !d.limits.ForUser(userID).NativeHistogramsIngestionEnabled
 		var droppedNativeHistograms int
 
 		var rejectedSamplesCount int64
@@ -1815,7 +1815,7 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 				return newIngestionBurstSizeLimitedError(limiterBurst, totalN)
 			}
 
-			return newIngestionRateLimitedError(d.limits.IngestionRate(limitsKey), limiterBurst)
+			return newIngestionRateLimitedError(d.limits.ForLimitsKey(limitsKey).IngestionRate, limiterBurst)
 		}
 
 		// totalN included samples, exemplars and metadata. Ingester follows this pattern when computing its ingestion rate.
@@ -1874,7 +1874,7 @@ func (d *Distributor) logLabelValueTooLongSummaries(userID string, valueTooLongS
 	}
 
 	var msg string
-	switch strategy := d.limits.LabelValueLengthOverLimitStrategy(userID); strategy {
+	switch strategy := d.limits.ForUser(userID).LabelValueLengthOverLimitStrategy; strategy {
 	case validation.LabelValueLengthOverLimitStrategyTruncate:
 		msg = truncatedLabelValueMsg
 	case validation.LabelValueLengthOverLimitStrategyDrop:
@@ -1886,7 +1886,7 @@ func (d *Distributor) logLabelValueTooLongSummaries(userID string, valueTooLongS
 	kvs := make([]any, 0, 10+len(valueTooLongSummaries.summaries)*10)
 	kvs = append(kvs,
 		"msg", msg,
-		"limit", d.limits.MaxLabelValueLength(userID),
+		"limit", d.limits.ForUser(userID).MaxLabelValueLength,
 		"total_values_exceeding_limit", valueTooLongSummaries.globalCount,
 		"user", userID,
 		"insight", true)
@@ -1976,9 +1976,9 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 			d.discardedSamplesPerUserSeriesLimit.WithLabelValues(userID, pushReq.group).Add(float64(discardedSamples))
 
 			if d.compartmentRouter != nil {
-				activeSeriesLimitedErr = newActiveSeriesLimitedInReadCompartmentsError(totalTimeseries, len(rejectedHashes), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
+				activeSeriesLimitedErr = newActiveSeriesLimitedInReadCompartmentsError(totalTimeseries, len(rejectedHashes), d.limits.ForLimitsKey(limitsKey).ActiveSeriesLimitResponseCode, int64(discardedSamples))
 			} else {
-				activeSeriesLimitedErr = newActiveSeriesLimitedError(totalTimeseries, len(rejectedHashes), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
+				activeSeriesLimitedErr = newActiveSeriesLimitedError(totalTimeseries, len(rejectedHashes), d.limits.ForLimitsKey(limitsKey).ActiveSeriesLimitResponseCode, int64(discardedSamples))
 			}
 		}
 
@@ -2149,7 +2149,7 @@ func (d *Distributor) outerMaybeDelayMiddleware(next PushFunc) PushFunc {
 
 		userID, userErr := tenant.TenantID(ctx) // Log tenant ID if available.
 		if userErr == nil {
-			if delay := d.limits.DistributorIngestionArtificialDelay(userID); delay > 0 {
+			if delay := d.limits.ForUser(userID).IngestionArtificialDelay(); delay > 0 {
 				// Target delay - time spent processing the middleware chain including the push.
 				// If the request took longer than the target delay, we don't delay at all as sleep will return immediately for a negative value.
 				if delay = delay - d.now().Sub(start); delay > 0 {
@@ -2395,7 +2395,7 @@ func (d *Distributor) limitsMiddleware(next PushFunc) PushFunc {
 		if !d.requestRateLimiter.AllowN(now, userID, 1) {
 			d.discardedRequestsRateLimited.WithLabelValues(userID).Add(1)
 
-			return newRequestRateLimitedError(d.limits.RequestRate(userID), d.limits.RequestBurstSize(userID))
+			return newRequestRateLimitedError(d.limits.ForUser(userID).RequestRate, d.limits.ForUser(userID).RequestBurstSize)
 		}
 
 		// Note that we don't enforce the per-user ingestion rate limit here since we need to apply validation
@@ -2489,7 +2489,7 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 	// Shuffle-shard each read compartment's partition ring (a single ring at index 0 when compartments
 	// are disabled).
 	if d.cfg.IngestStorageConfig.Enabled {
-		shardSize := d.limits.EffectiveIngestionPartitionsTenantWriteShardSize(userID)
+		shardSize := d.limits.ForUser(userID).EffectiveIngestionPartitionsTenantWriteShardSize()
 		partitionSubrings = make([]*ring.ActivePartitionBatchRing, d.ingesterPartitionRings.Count())
 		for c := range partitionSubrings {
 			subring, err := d.ingesterPartitionRings.PartitionRing(c).ShuffleShard(userID, shardSize)
@@ -2501,7 +2501,7 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 	}
 
 	if !d.cfg.IngestStorageConfig.Enabled || d.cfg.IngestStorageConfig.Migration.DistributorSendToIngestersEnabled {
-		ingestersSubring = d.ingestersRing.ShuffleShard(userID, d.limits.IngestionTenantShardSize(userID))
+		ingestersSubring = d.ingestersRing.ShuffleShard(userID, d.limits.ForUser(userID).IngestionTenantShardSize)
 	}
 
 	// Completion cleanup must wait for all backends, including ingester requests
@@ -3022,7 +3022,7 @@ func (d *Distributor) LabelNamesAndValues(ctx context.Context, matchers []*label
 		return nil, err
 	}
 
-	sizeLimitBytes := d.limits.LabelNamesAndValuesResultsMaxSizeBytes(userID)
+	sizeLimitBytes := d.limits.ForUser(userID).LabelNamesAndValuesResultsMaxSizeBytes
 	merger := &labelNamesAndValuesResponseMerger{result: map[string]map[string]struct{}{}, sizeLimitBytes: sizeLimitBytes}
 
 	_, err = forReplicationSets(ctx, d, replicationSets, func(ctx context.Context, client ingester_client.IngesterClient) (ingester_client.Ingester_LabelNamesAndValuesClient, error) {
@@ -3133,7 +3133,7 @@ func (d *Distributor) LabelValuesCardinality(ctx context.Context, labelNames []m
 		return 0, nil, err
 	}
 
-	lbNamesLimit := d.limits.LabelValuesMaxCardinalityLabelNamesPerRequest(userID)
+	lbNamesLimit := d.limits.ForUser(userID).LabelValuesMaxCardinalityLabelNamesPerRequest
 	if len(labelNames) > lbNamesLimit {
 		return 0, nil, httpgrpc.Errorf(http.StatusBadRequest, "label values cardinality request label names limit (limit: %d actual: %d) exceeded", lbNamesLimit, len(labelNames))
 	}
@@ -3464,7 +3464,7 @@ func (d *Distributor) deduplicateActiveSeries(ctx context.Context, matchers []*l
 	}
 
 	maxResponseSize := math.MaxInt
-	if limit := d.limits.ActiveSeriesResultsMaxSizeBytes(tenantID); limit > 0 {
+	if limit := d.limits.ForUser(tenantID).ActiveSeriesResultsMaxSizeBytes; limit > 0 {
 		maxResponseSize = limit
 	}
 	res := newActiveSeriesResponse(d.hashCollisionCount, maxResponseSize, !nativeHistograms)
@@ -3874,16 +3874,16 @@ func (d *Distributor) adjustQueryRequestLimit(ctx context.Context, userID string
 		for _, c := range d.readCompartmentsForQuery(userID, from, to, d.partitionsLookbackPeriod(userID), now, matchers) {
 			// ShuffleShardSize handles cases when a tenant has 0 or negative number of shards, or more shards than
 			// the number of active partitions in the ring.
-			shardSize += d.partitionInstanceRings.Get(c).PartitionRing().ShuffleShardSize(d.limits.IngestionPartitionsTenantShardSize(userID))
+			shardSize += d.partitionInstanceRings.Get(c).PartitionRing().ShuffleShardSize(d.limits.ForUser(userID).IngestionPartitionsTenantShardSize)
 		}
 	} else if d.cfg.IngestStorageConfig.Enabled {
 		// Get the number of active partitions in the ring. Here the ShuffleShardSize handles cases when a tenant has 0 or negative
 		// number of shards, or more shards than the number of active partitions in the ring.
-		shardSize = d.partitionInstanceRings.Get(0).PartitionRing().ShuffleShardSize(d.limits.IngestionPartitionsTenantShardSize(userID))
+		shardSize = d.partitionInstanceRings.Get(0).PartitionRing().ShuffleShardSize(d.limits.ForUser(userID).IngestionPartitionsTenantShardSize)
 	} else {
 		// The ShuffleShard filters out read-only instances, leaving us with the number of active ingesters.
 		// Note, this can be costly to compute if the ring's caching is not enabled.
-		subring := d.ingestersRing.ShuffleShard(userID, d.limits.IngestionTenantShardSize(userID))
+		subring := d.ingestersRing.ShuffleShard(userID, d.limits.ForUser(userID).IngestionTenantShardSize)
 		ingestionShardSize := subring.InstancesWithTokensCount()
 		// In classic Mimir the ingestion shard size is the number of ingesters in the shard across all zones.
 		shardSize = int(float64(ingestionShardSize) / float64(subring.ReplicationFactor()))

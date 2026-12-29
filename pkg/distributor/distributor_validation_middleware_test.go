@@ -422,7 +422,7 @@ func TestDistributor_prePushValidationMiddleware(t *testing.T) {
 			userID := cmp.Or(tc.user, defaultUser)
 			ds, _, regs, _ := prepare(t, prepConfig{
 				numDistributors: 1,
-				overrides:       func(*validation.Limits) *validation.Overrides { return overrides },
+				overrides:       func(*validation.Limits) *validation.LimitsOverrides { return overrides },
 			})
 			require.Len(t, regs, 1)
 

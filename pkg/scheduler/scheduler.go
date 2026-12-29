@@ -49,6 +49,7 @@ import (
 	"github.com/grafana/mimir/pkg/util/grpcencoding/s2"
 	"github.com/grafana/mimir/pkg/util/httpgrpcutil"
 	"github.com/grafana/mimir/pkg/util/rootqueryid"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 var errEnqueuingRequestFailed = cancellation.NewErrorf("enqueuing request failed")
@@ -371,8 +372,8 @@ func NewScheduler(cfg Config, limits Limits, log log.Logger, registerer promethe
 
 // Limits needed for the Query Scheduler - interface used for decoupling.
 type Limits interface {
-	// MaxQueriersPerUser returns max queriers to use per tenant, or 0 if shuffle sharding is disabled.
-	MaxQueriersPerUser(user string) int
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 // FrontendLoop handles connection from frontend.

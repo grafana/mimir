@@ -35,6 +35,7 @@ import (
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/limiter"
 	"github.com/grafana/mimir/pkg/util/test"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestDistributorQuerier_Select_ShouldHonorQueryIngestersWithin(t *testing.T) {
@@ -922,7 +923,8 @@ func newMockConfigProvider(duration time.Duration) *mockConfigProvider {
 	return &mockConfigProvider{queryIngestersWithin: duration}
 }
 
-func (p *mockConfigProvider) QueryIngestersWithin(userID string) time.Duration {
+func (p *mockConfigProvider) ForUser(userID string) validation.EffectiveLimits {
 	p.seenUserIDs = append(p.seenUserIDs, userID)
-	return p.queryIngestersWithin
+	l := &validation.Limits{QueryIngestersWithin: model.Duration(p.queryIngestersWithin)}
+	return validation.NewEffectiveLimits(l, l)
 }

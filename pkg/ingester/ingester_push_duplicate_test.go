@@ -481,7 +481,7 @@ func TestIngester_Push_DuplicateTimestampCostAttribution(t *testing.T) {
 				costattributionmodel.DefaultTrackerName: {Labels: costattributionmodel.Labels{{Input: "team"}}},
 			}
 			limits.MaxCostAttributionCardinality = 100
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 
 			registry := prometheus.NewRegistry()
 			caRegistry := prometheus.NewRegistry()

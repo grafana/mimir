@@ -301,7 +301,7 @@ func TestGetDefaultReadConsistency(t *testing.T) {
 		"tenant-c": {IngestStorageReadConsistency: querierapi.ReadConsistencyStrong},
 	}
 
-	ov := validation.NewOverrides(defaults, validation.NewMockTenantLimits(tenantLimits))
+	ov := validation.NewLimitsOverrides(defaults, validation.NewMockTenantLimits(tenantLimits))
 
 	tests := []struct {
 		tenantIDs []string

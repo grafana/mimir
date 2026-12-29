@@ -967,7 +967,7 @@ type Mimir struct {
 	IngesterPartitionRingWatchers       *ring.PartitionRingWatchers
 	IngesterPartitionInstanceRings      *ring.PartitionInstanceRings
 	TenantLimits                        validation.TenantLimits
-	Overrides                           *validation.Overrides
+	Overrides                           *validation.LimitsOverrides
 	QueryLimitsProvider                 streamingpromql.QueryLimitsProvider
 	ActiveGroupsCleanup                 *util.ActiveGroupsCleanupService
 	Distributor                         *distributor.Distributor

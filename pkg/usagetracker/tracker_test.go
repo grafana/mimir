@@ -833,7 +833,7 @@ func newTestUsageTrackerWithDeps(tb testing.TB, index int, zone string, ikv, pkv
 	if reg == nil {
 		reg = prometheus.NewPedanticRegistry()
 	}
-	overrides := validation.NewOverrides(validation.Limits{}, deps.tenantLimits)
+	overrides := validation.NewLimitsOverrides(validation.Limits{}, deps.tenantLimits)
 
 	instanceRing, err := NewInstanceRingClient(cfg.InstanceRing, logger, reg)
 	require.NoError(tb, err)

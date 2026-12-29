@@ -9,12 +9,12 @@ import (
 )
 
 // GroupLabel obtains the first non-empty group label from the first timeseries in the list of incoming timeseries.
-func GroupLabel(o *Overrides, userID string, timeseries []mimirpb.PreallocTimeseries) string {
+func GroupLabel(o *LimitsOverrides, userID string, timeseries []mimirpb.PreallocTimeseries) string {
 	if len(timeseries) == 0 {
 		return ""
 	}
 
-	groupLabel := o.SeparateMetricsGroupLabel(userID)
+	groupLabel := o.ForUser(userID).SeparateMetricsGroupLabel
 	if groupLabel == "" {
 		// If not set, label value will be "" and dropped by Prometheus
 		return groupLabel

@@ -487,7 +487,7 @@ func (i *Ingester) compactBlocksToReduceInMemorySeries(ctx context.Context, now 
 
 func (i *Ingester) anyUserHasEarlyHeadCompactionEnabled() bool {
 	for _, userID := range i.getTSDBUsers() {
-		if i.limits.EarlyHeadCompactionOwnedSeriesThreshold(userID) > 0 {
+		if i.limits.ForUser(userID).EarlyHeadCompactionOwnedSeriesThreshold > 0 {
 			return true
 		}
 	}
@@ -513,7 +513,7 @@ func (i *Ingester) compactBlocksToReducePerTenantOwnedSeries(ctx context.Context
 		}
 
 		// Get per-tenant limits
-		threshold := i.limits.EarlyHeadCompactionOwnedSeriesThreshold(userID)
+		threshold := i.limits.ForUser(userID).EarlyHeadCompactionOwnedSeriesThreshold
 		if threshold <= 0 {
 			continue // Per-tenant early compaction disabled for this tenant
 		}
@@ -523,7 +523,7 @@ func (i *Ingester) compactBlocksToReducePerTenantOwnedSeries(ctx context.Context
 			continue
 		}
 
-		minReductionPercentage := i.limits.EarlyHeadCompactionMinEstimatedSeriesReductionPercentage(userID)
+		minReductionPercentage := i.limits.ForUser(userID).EarlyHeadCompactionMinEstimatedSeriesReductionPercentage
 
 		// Check cooldown - don't trigger if compacted less than IdleTimeout ago
 		if lastCompaction := db.getLastEarlyCompaction(); !lastCompaction.IsZero() && now.Sub(lastCompaction) < idleTimeout {
@@ -603,7 +603,7 @@ func (i *Ingester) compactBlocksDueToNonOwnedSeries(ctx context.Context, jitter 
 		}
 
 		// Per-tenant gate.
-		threshold := i.limits.EarlyHeadCompactionOwnedSeriesThreshold(userID)
+		threshold := i.limits.ForUser(userID).EarlyHeadCompactionOwnedSeriesThreshold
 		if threshold <= 0 {
 			continue // Per-tenant early compaction disabled for this tenant.
 		}

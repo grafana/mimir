@@ -69,7 +69,7 @@ const (
 	numPartitions = 2
 )
 
-func blockBuilderConfig(t testing.TB, kafkaAddr string, tenantLimits validation.TenantLimits) (Config, *validation.Overrides) {
+func blockBuilderConfig(t testing.TB, kafkaAddr string, tenantLimits validation.TenantLimits) (Config, *validation.LimitsOverrides) {
 	cfg := Config{}
 	flagext.DefaultValues(&cfg)
 
@@ -96,7 +96,7 @@ func blockBuilderConfig(t testing.TB, kafkaAddr string, tenantLimits validation.
 	limits.OutOfOrderTimeWindow = 2 * model.Duration(time.Hour)
 	limits.OutOfOrderBlocksExternalLabelEnabled = true // Needed to reproduce a panic.
 	limits.NativeHistogramsIngestionEnabled = true
-	overrides := validation.NewOverrides(limits, tenantLimits)
+	overrides := validation.NewLimitsOverrides(limits, tenantLimits)
 
 	return cfg, overrides
 }

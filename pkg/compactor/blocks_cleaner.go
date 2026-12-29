@@ -488,7 +488,7 @@ func (c *BlocksCleaner) cleanUser(ctx context.Context, userID string, userLogger
 	if idx != nil {
 		// We do not want to stop the remaining work in the cleaner if an
 		// error occurs here. Errors are logged in the function.
-		retention := c.cfgProvider.CompactorBlocksRetentionPeriod(userID)
+		retention := c.cfgProvider.ForUser(userID).CompactorBlocksRetentionPeriod()
 		c.applyUserRetentionPeriod(ctx, idx, retention, userBucket, userLogger)
 	}
 
@@ -505,7 +505,7 @@ func (c *BlocksCleaner) cleanUser(ctx context.Context, userID string, userLogger
 	// error if the cleanup of partial blocks fail.
 	if len(partials) > 0 {
 		var partialDeletionCutoffTime time.Time // zero value, disabled.
-		if delay, valid := c.cfgProvider.CompactorPartialBlockDeletionDelay(userID); delay > 0 {
+		if delay, valid := c.cfgProvider.ForUser(userID).CompactorPartialBlockDeletionDelay(); delay > 0 {
 			// enable cleanup of partial blocks without deletion marker
 			partialDeletionCutoffTime = time.Now().Add(-delay)
 		} else if !valid {

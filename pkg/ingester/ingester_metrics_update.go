@@ -95,7 +95,7 @@ func (i *Ingester) updateActiveSeries(now time.Time) {
 			continue
 		}
 
-		oldMatcherNames := userDB.db.reloadActiveSeriesConfig(i.limits.ActiveSeriesCustomTrackersConfig(userID), i.costAttributionMgr.ActiveSeriesTracker(userID))
+		oldMatcherNames := userDB.db.reloadActiveSeriesConfig(i.limits.ForUser(userID).ActiveSeriesCustomTrackersConfig(), i.costAttributionMgr.ActiveSeriesTracker(userID))
 		names := userDB.db.activeSeriesMatcherNames()
 		counts := userDB.db.activeSeriesCounts(now)
 		allActive, allActiveOTLP, allActiveHistograms, allActiveBuckets := counts.Total, counts.OTLP, counts.NativeHistograms, counts.NativeHistogramBuckets
@@ -188,7 +188,7 @@ func (i *Ingester) updateUsageStats() {
 
 		activeSeriesCount += int64(userDB.db.activeSeriesTotal(time.Now()))
 
-		oooWindow := i.limits.OutOfOrderTimeWindow(userID)
+		oooWindow := i.limits.ForUser(userID).OutOfOrderTimeWindow()
 		if oooWindow > 0 {
 			tenantsWithOutOfOrderEnabledCount++
 

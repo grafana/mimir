@@ -298,7 +298,7 @@ func TestDistributor_Push_ShouldReturnErrorMappedTo4xxStatusCodeIfWriteRequestCo
 	limits := prepareDefaultLimits()
 	limits.MaxLabelValueLength = hugeLabelValueLength
 
-	overrides := validation.NewOverrides(*limits, nil)
+	overrides := validation.NewLimitsOverrides(*limits, nil)
 
 	testConfig := prepConfig{
 		numDistributors:         1,

@@ -40,12 +40,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/common/model"
 	"go.yaml.in/yaml/v3"
-	"golang.org/x/time/rate"
 
 	"github.com/grafana/mimir/pkg/alertmanager/alertmanagerpb"
 	"github.com/grafana/mimir/pkg/alertmanager/alertspb"
 	"github.com/grafana/mimir/pkg/alertmanager/alertstore"
 	"github.com/grafana/mimir/pkg/util"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 const (
@@ -242,51 +242,8 @@ func newMultitenantAlertmanagerMetrics(reg prometheus.Registerer) *multitenantAl
 
 // Limits defines limits used by Alertmanager.
 type Limits interface {
-	// AlertmanagerReceiversBlockCIDRNetworks returns the list of network CIDRs that should be blocked
-	// in the Alertmanager receivers for the given user.
-	AlertmanagerReceiversBlockCIDRNetworks(user string) []flagext.CIDR
-
-	// AlertmanagerReceiversBlockPrivateAddresses returns true if private addresses should be blocked
-	// in the Alertmanager receivers for the given user.
-	AlertmanagerReceiversBlockPrivateAddresses(user string) bool
-
-	// NotificationRateLimit methods return limit used by rate-limiter for given integration.
-	// If set to 0, no notifications are allowed.
-	// rate.Inf = all notifications are allowed.
-	//
-	// Note that when negative or zero values specified by user are translated to rate.Limit by Overrides,
-	// and may have different meaning there.
-	NotificationRateLimit(tenant string, integration string) rate.Limit
-
-	// NotificationBurstSize returns burst-size for rate limiter for given integration type. If 0, no notifications are allowed except
-	// when limit == rate.Inf.
-	NotificationBurstSize(tenant string, integration string) int
-
-	// AlertmanagerMaxConfigSize returns max size of configuration file that user is allowed to upload. If 0, there is no limit.
-	AlertmanagerMaxConfigSize(tenant string) int
-
-	// AlertmanagerMaxSilencesCount returns the max number of silences, including expired silences. If negative or 0, there is no limit.
-	AlertmanagerMaxSilencesCount(tenant string) int
-
-	// AlertmanagerMaxSilenceSizeBytes returns the max silence size in bytes. If negative or 0, there is no limit.
-	AlertmanagerMaxSilenceSizeBytes(tenant string) int
-
-	// AlertmanagerMaxTemplatesCount returns max number of templates that tenant can use in the configuration. 0 = no limit.
-	AlertmanagerMaxTemplatesCount(tenant string) int
-
-	// AlertmanagerMaxTemplateSize returns max size of individual template. 0 = no limit.
-	AlertmanagerMaxTemplateSize(tenant string) int
-
-	// AlertmanagerMaxDispatcherAggregationGroups returns maximum number of aggregation groups in Alertmanager's dispatcher that a tenant can have.
-	// Each aggregation group consumes single goroutine. 0 = unlimited.
-	AlertmanagerMaxDispatcherAggregationGroups(t string) int
-
-	// AlertmanagerMaxAlertsCount returns max number of alerts that tenant can have active at the same time. 0 = no limit.
-	AlertmanagerMaxAlertsCount(tenant string) int
-
-	// AlertmanagerMaxAlertsSizeBytes returns total max size of alerts that tenant can have active at the same time. 0 = no limit.
-	// Size of the alert is computed from alert labels, annotations and generator URL.
-	AlertmanagerMaxAlertsSizeBytes(tenant string) int
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 // A MultitenantAlertmanager manages Alertmanager instances for multiple

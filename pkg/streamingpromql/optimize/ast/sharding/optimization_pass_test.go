@@ -21,6 +21,7 @@ import (
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util/promqlext"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestPlannerCanonicalExpressionIsIndependentOfSharding(t *testing.T) {
@@ -347,20 +348,14 @@ type mockLimits struct {
 	splitAndMergeShards int
 }
 
-func (m *mockLimits) QueryShardingTotalShards(userID string) int {
-	return m.totalShards
-}
-
-func (m *mockLimits) QueryShardingMaxRegexpSizeBytes(userID string) int {
-	return m.regexpSizeBytes
-}
-
-func (m *mockLimits) QueryShardingMaxShardedQueries(userID string) int {
-	return m.maxShardedQueries
-}
-
-func (m *mockLimits) CompactorSplitAndMergeShards(userID string) int {
-	return m.splitAndMergeShards
+func (m *mockLimits) ForUser(string) validation.EffectiveLimits {
+	l := &validation.Limits{
+		QueryShardingTotalShards:        m.totalShards,
+		QueryShardingMaxRegexpSizeBytes: m.regexpSizeBytes,
+		QueryShardingMaxShardedQueries:  m.maxShardedQueries,
+		CompactorSplitAndMergeShards:    m.splitAndMergeShards,
+	}
+	return validation.NewEffectiveLimits(l, l)
 }
 
 func rewriteForSubquerySpinoff(ctx context.Context, expr string) (parser.Expr, error) {

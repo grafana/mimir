@@ -102,7 +102,7 @@ func StartBenchmarkIngester(rootDataDir string, opts ...IngesterConfigOption) (*
 	limits := defaultLimitsTestConfig()
 	limits.NativeHistogramsIngestionEnabled = true
 
-	overrides := validation.NewOverrides(limits, nil)
+	overrides := validation.NewLimitsOverrides(limits, nil)
 
 	logger := util_log.MakeLeveledLogger(os.Stderr, "warn")
 	ingesterCfg, closer := defaultIngesterTestConfig(logger)

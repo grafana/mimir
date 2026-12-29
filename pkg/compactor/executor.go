@@ -651,7 +651,7 @@ func (e *schedulerExecutor) executeCompactionJob(ctx context.Context, c *Multite
 
 	var splitNumShards uint32
 	if spec.Job.Split {
-		splitNumShards = uint32(c.cfgProvider.CompactorSplitAndMergeShards(userID))
+		splitNumShards = uint32(c.cfgProvider.ForUser(userID).CompactorSplitAndMergeShards)
 	}
 
 	job, err := buildCompactionJobFromMetas(userID, key.Id, jobMetas, spec, splitNumShards)
@@ -721,8 +721,8 @@ func (e *schedulerExecutor) executePlanningJob(ctx context.Context, c *Multitena
 		return nil, fmt.Errorf("creating bucket compactor: %w", err)
 	}
 
-	maxLookback := c.cfgProvider.CompactorMaxLookback(tenant)
-	if c.cfgProvider.CompactorBlockUploadEnabled(tenant) {
+	maxLookback := c.cfgProvider.ForUser(tenant).CompactorMaxLookback()
+	if c.cfgProvider.ForUser(tenant).CompactorBlockUploadEnabled {
 		maxLookback = 0
 	}
 

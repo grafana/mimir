@@ -129,7 +129,7 @@ func buildSearchTestMultiQuerier(t *testing.T, distQ, blockQ *mockSearchQuerier,
 	for _, opt := range opts {
 		opt(&limits)
 	}
-	overrides := validation.NewOverrides(limits, nil)
+	overrides := validation.NewLimitsOverrides(limits, nil)
 
 	var cfg Config
 	flagext.DefaultValues(&cfg)

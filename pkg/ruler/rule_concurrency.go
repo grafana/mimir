@@ -127,7 +127,7 @@ func (c *MultiTenantConcurrencyController) NewTenantConcurrencyControllerFor(ten
 		thresholdRuleConcurrency: c.thresholdRuleConcurrency,
 		globalConcurrency:        c.globalConcurrency,
 		tenantConcurrency: NewDynamicSemaphore(func() int64 {
-			return c.limits.RulerMaxIndependentRuleEvaluationConcurrencyPerTenant(tenantID)
+			return c.limits.ForUser(tenantID).RulerMaxIndependentRuleEvaluationConcurrencyPerTenant
 		}),
 	}
 }

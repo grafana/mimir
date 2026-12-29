@@ -31,7 +31,7 @@ const (
 type Manager struct {
 	services.Service
 	logger log.Logger
-	limits *validation.Overrides
+	limits *validation.LimitsOverrides
 
 	inactiveTimeout time.Duration
 
@@ -66,7 +66,7 @@ type individualTracker interface {
 	collectCostAttribution(out chan<- prometheus.Metric)
 }
 
-func NewManager(cleanupInterval, inactiveTimeout time.Duration, logger log.Logger, limits *validation.Overrides, reg, costAttributionReg prometheus.Registerer) (*Manager, error) {
+func NewManager(cleanupInterval, inactiveTimeout time.Duration, logger log.Logger, limits *validation.LimitsOverrides, reg, costAttributionReg prometheus.Registerer) (*Manager, error) {
 	allTrackerCreationErrors := promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 		Name: "cortex_cost_attribution_tracker_creation_errors_total",
 		Help: "The total number of errors creating cost attribution trackers for each user.",
@@ -158,8 +158,8 @@ func (m *Manager) SampleTracker(userID string) *SampleTracker {
 }
 
 // get() will retrieve a tracker, rebuilding it if config has changed.
-func (mt *managerTrackers[CT, IT]) get(userID string, limits *validation.Overrides, logger log.Logger, cleanupIfNoConfig bool) (CT, bool) {
-	configHash, has := limits.CostAttributionConfigHash(userID)
+func (mt *managerTrackers[CT, IT]) get(userID string, limits *validation.LimitsOverrides, logger log.Logger, cleanupIfNoConfig bool) (CT, bool) {
+	configHash, has := limits.ForUser(userID).CostAttributionConfigHash()
 	if !has {
 		if cleanupIfNoConfig {
 			// When purging, also check if this user _had_ trackers before.
@@ -182,11 +182,11 @@ func (mt *managerTrackers[CT, IT]) get(userID string, limits *validation.Overrid
 }
 
 // rebuild will rebuild the tracker for the userID, checking first if maybe a different call has rebuilt it.
-func (mt *managerTrackers[CT, IT]) rebuild(userID string, limits *validation.Overrides, logger log.Logger) (CT, bool) {
+func (mt *managerTrackers[CT, IT]) rebuild(userID string, limits *validation.LimitsOverrides, logger log.Logger) (CT, bool) {
 	mt.Lock()
 	defer mt.Unlock()
 
-	configHash, has := limits.CostAttributionConfigHash(userID)
+	configHash, has := limits.ForUser(userID).CostAttributionConfigHash()
 	if !has {
 		delete(mt.composite, userID)
 		var zero CT
@@ -197,7 +197,7 @@ func (mt *managerTrackers[CT, IT]) rebuild(userID string, limits *validation.Ove
 		return tracker, true
 	}
 
-	cfg := limits.CostAttributionConfig(userID)
+	cfg := limits.ForUser(userID).CostAttributionConfig()
 	// mt.composite[userID] is the zero value (a nil composite) when absent, and rebuild() handles a nil receiver.
 	composite := mt.composite[userID].rebuild(userID, cfg, configHash, logger, mt.creationErrors)
 	mt.composite[userID] = composite
@@ -257,7 +257,7 @@ func (m *Manager) purgeInactiveAttributionsUntil(now time.Time) {
 	m.sampleTrackers.purge(now, deadline, m.limits, m.logger)
 }
 
-func (mt *managerTrackers[CT, IT]) purge(now, deadline time.Time, limits *validation.Overrides, logger log.Logger) {
+func (mt *managerTrackers[CT, IT]) purge(now, deadline time.Time, limits *validation.LimitsOverrides, logger log.Logger) {
 	mt.RLock()
 	trackersByUserID := maps.Clone(mt.composite)
 	mt.RUnlock()

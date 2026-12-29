@@ -55,13 +55,13 @@ import (
 
 // costAttributionOverridesForTest canonicalizes and hashes the given per-tenant cost-attribution
 // limits and wraps them in Overrides with the provided defaults.
-func costAttributionOverridesForTest(defaults validation.Limits, tenantLimits map[string]*validation.Limits) *validation.Overrides {
+func costAttributionOverridesForTest(defaults validation.Limits, tenantLimits map[string]*validation.Limits) *validation.LimitsOverrides {
 	for _, l := range tenantLimits {
 		l.CostAttributionBaseTrackers.Canonicalize()
 		l.AdditionalCostAttributionTrackers.Canonicalize()
 		l.ComputeCostAttributionConfigHash()
 	}
-	return validation.NewOverrides(defaults, validation.NewMockTenantLimits(tenantLimits))
+	return validation.NewLimitsOverrides(defaults, validation.NewMockTenantLimits(tenantLimits))
 }
 
 func TestValidateLabels(t *testing.T) {
@@ -101,7 +101,7 @@ func TestValidateLabels(t *testing.T) {
 			costattributionmodel.DefaultTrackerName: {Labels: costattributionmodel.Labels{{Input: "team"}}},
 		}
 	}
-	overrides := func(limits *validation.Limits) *validation.Overrides {
+	overrides := func(limits *validation.Limits) *validation.LimitsOverrides {
 		return costAttributionOverridesForTest(*limits, perTenant)
 	}
 
@@ -398,7 +398,7 @@ func TestValidateLabels(t *testing.T) {
 			}
 			caseSchemes := validationSchemes
 			if c.customUserID != "" {
-				caseSchemes = []model.ValidationScheme{overrides(limits).NameValidationScheme(c.customUserID)}
+				caseSchemes = []model.ValidationScheme{overrides(limits).ForLimitsKey(c.customUserID).NameValidationScheme()}
 			}
 			for _, scheme := range caseSchemes {
 				if err := c.wantErr(scheme); err != nil {
@@ -489,7 +489,7 @@ func TestValidateLabels(t *testing.T) {
 	for _, c := range testCases {
 		caseSchemes := validationSchemes
 		if c.customUserID != "" {
-			caseSchemes = []model.ValidationScheme{overrides(limits).NameValidationScheme(c.customUserID)}
+			caseSchemes = []model.ValidationScheme{overrides(limits).ForLimitsKey(c.customUserID).NameValidationScheme()}
 		}
 
 		t.Run(c.name, func(t *testing.T) {
@@ -631,8 +631,8 @@ func TestLabelValueTooLongSummaries(t *testing.T) {
 	require.NoError(t, perTenant[truncatingUserID].LabelValueLengthOverLimitStrategy.Set("truncate"))
 	require.NoError(t, perTenant[droppingUserID].LabelValueLengthOverLimitStrategy.Set("drop"))
 
-	overrides := func(limits *validation.Limits) *validation.Overrides {
-		return validation.NewOverrides(*limits, validation.NewMockTenantLimits(perTenant))
+	overrides := func(limits *validation.Limits) *validation.LimitsOverrides {
+		return validation.NewLimitsOverrides(*limits, validation.NewMockTenantLimits(perTenant))
 	}
 	reg := prometheus.NewPedanticRegistry()
 	careg := prometheus.NewRegistry()
@@ -1851,7 +1851,7 @@ func TestNewValidationConfigFieldCompleteness(t *testing.T) {
 	limits.BlockedLabelNamesForLabelValueBytes = flagext.StringSliceCSV{"logs"}
 
 	// 3. Create overrides
-	overrides := validation.NewOverrides(*limits, nil)
+	overrides := validation.NewLimitsOverrides(*limits, nil)
 
 	// 4. Call newValidationConfig
 	cfg := newValidationConfig("test-user", "test-user", overrides)

@@ -44,10 +44,10 @@ func TestOverridesManager_GetOverrides(t *testing.T) {
 	defaults := Limits{
 		MaxLabelNamesPerSeries: 100,
 	}
-	ov := NewOverrides(defaults, NewMockTenantLimits(tenantLimits))
+	ov := NewLimitsOverrides(defaults, NewMockTenantLimits(tenantLimits))
 
-	require.Equal(t, 100, ov.MaxLabelNamesPerSeries("user1"))
-	require.Equal(t, 0, ov.MaxLabelValueLength("user1"))
+	require.Equal(t, 100, ov.ForUser("user1").MaxLabelNamesPerSeries)
+	require.Equal(t, 0, ov.ForUser("user1").MaxLabelValueLength)
 
 	// Update limits for tenant user1. We only update single field, the rest is copied from defaults.
 	// (That is how limits work when loaded from YAML)
@@ -57,12 +57,12 @@ func TestOverridesManager_GetOverrides(t *testing.T) {
 	tenantLimits["user1"] = &l
 
 	// Checking whether overrides were enforced
-	require.Equal(t, 100, ov.MaxLabelNamesPerSeries("user1"))
-	require.Equal(t, 150, ov.MaxLabelValueLength("user1"))
+	require.Equal(t, 100, ov.ForUser("user1").MaxLabelNamesPerSeries)
+	require.Equal(t, 150, ov.ForUser("user1").MaxLabelValueLength)
 
 	// Verifying user2 limits are not impacted by overrides
-	require.Equal(t, 100, ov.MaxLabelNamesPerSeries("user2"))
-	require.Equal(t, 0, ov.MaxLabelValueLength("user2"))
+	require.Equal(t, 100, ov.ForUser("user2").MaxLabelNamesPerSeries)
+	require.Equal(t, 0, ov.ForUser("user2").MaxLabelValueLength)
 }
 
 func TestLimitsLoadingFromYamlAndMap(t *testing.T) {
@@ -331,7 +331,7 @@ func TestSmallestPositiveIntPerTenant(t *testing.T) {
 	defaults := Limits{
 		MaxQueryParallelism: 0,
 	}
-	ov := NewOverrides(defaults, NewMockTenantLimits(tenantLimits))
+	ov := NewLimitsOverrides(defaults, NewMockTenantLimits(tenantLimits))
 
 	for _, tc := range []struct {
 		tenantIDs []string
@@ -345,7 +345,7 @@ func TestSmallestPositiveIntPerTenant(t *testing.T) {
 		{tenantIDs: []string{"tenant-c", "tenant-d", "tenant-e"}, expLimit: 0},
 		{tenantIDs: []string{"tenant-a", "tenant-b", "tenant-c"}, expLimit: 0},
 	} {
-		assert.Equal(t, tc.expLimit, SmallestPositiveIntPerTenant(tc.tenantIDs, ov.MaxQueryParallelism))
+		assert.Equal(t, tc.expLimit, SmallestPositiveIntPerTenant(tc.tenantIDs, func(userID string) int { return ov.ForUser(userID).MaxQueryParallelism }))
 	}
 }
 
@@ -362,7 +362,7 @@ func TestSmallestPositiveNonZeroIntPerTenant(t *testing.T) {
 	defaults := Limits{
 		MaxQueriersPerTenant: 0,
 	}
-	ov := NewOverrides(defaults, NewMockTenantLimits(tenantLimits))
+	ov := NewLimitsOverrides(defaults, NewMockTenantLimits(tenantLimits))
 
 	for _, tc := range []struct {
 		tenantIDs []string
@@ -376,7 +376,7 @@ func TestSmallestPositiveNonZeroIntPerTenant(t *testing.T) {
 		{tenantIDs: []string{"tenant-c", "tenant-d", "tenant-e"}, expLimit: 0},
 		{tenantIDs: []string{"tenant-a", "tenant-b", "tenant-c"}, expLimit: 5},
 	} {
-		assert.Equal(t, tc.expLimit, SmallestPositiveNonZeroIntPerTenant(tc.tenantIDs, ov.MaxQueriersPerUser))
+		assert.Equal(t, tc.expLimit, SmallestPositiveNonZeroIntPerTenant(tc.tenantIDs, func(userID string) int { return ov.ForUser(userID).MaxQueriersPerTenant }))
 	}
 }
 
@@ -393,7 +393,7 @@ func TestSmallestPositiveNonZeroDurationPerTenant(t *testing.T) {
 	defaults := Limits{
 		MaxPartialQueryLength: 0,
 	}
-	ov := NewOverrides(defaults, NewMockTenantLimits(tenantLimits))
+	ov := NewLimitsOverrides(defaults, NewMockTenantLimits(tenantLimits))
 
 	for _, tc := range []struct {
 		tenantIDs []string
@@ -407,7 +407,7 @@ func TestSmallestPositiveNonZeroDurationPerTenant(t *testing.T) {
 		{tenantIDs: []string{"tenant-c", "tenant-d", "tenant-e"}, expLimit: time.Duration(0)},
 		{tenantIDs: []string{"tenant-a", "tenant-b", "tenant-c"}, expLimit: time.Hour},
 	} {
-		assert.Equal(t, tc.expLimit, SmallestPositiveNonZeroDurationPerTenant(tc.tenantIDs, ov.MaxPartialQueryLength))
+		assert.Equal(t, tc.expLimit, SmallestPositiveNonZeroDurationPerTenant(tc.tenantIDs, func(userID string) time.Duration { return ov.ForUser(userID).MaxPartialQueryLength() }))
 	}
 }
 
@@ -424,7 +424,7 @@ func TestLargestPositiveNonZeroDurationPerTenant(t *testing.T) {
 	defaults := Limits{
 		MaxPartialQueryLength: 0,
 	}
-	ov := NewOverrides(defaults, NewMockTenantLimits(tenantLimits))
+	ov := NewLimitsOverrides(defaults, NewMockTenantLimits(tenantLimits))
 
 	for _, tc := range []struct {
 		tenantIDs []string
@@ -438,7 +438,7 @@ func TestLargestPositiveNonZeroDurationPerTenant(t *testing.T) {
 		{tenantIDs: []string{"tenant-c", "tenant-d", "tenant-e"}, expLimit: time.Duration(0)},
 		{tenantIDs: []string{"tenant-a", "tenant-b", "tenant-c"}, expLimit: 4 * time.Hour},
 	} {
-		assert.Equal(t, tc.expLimit, LargestPositiveNonZeroDurationPerTenant(tc.tenantIDs, ov.MaxPartialQueryLength))
+		assert.Equal(t, tc.expLimit, LargestPositiveNonZeroDurationPerTenant(tc.tenantIDs, func(userID string) time.Duration { return ov.ForUser(userID).MaxPartialQueryLength() }))
 	}
 }
 
@@ -450,7 +450,7 @@ func TestMinDurationPerTenant(t *testing.T) {
 		"tenant-c": {ResultsCacheTTLForCardinalityQuery: model.Duration(time.Hour)},
 	}
 
-	ov := NewOverrides(defaults, NewMockTenantLimits(tenantLimits))
+	ov := NewLimitsOverrides(defaults, NewMockTenantLimits(tenantLimits))
 
 	for _, tc := range []struct {
 		tenantIDs []string
@@ -465,7 +465,7 @@ func TestMinDurationPerTenant(t *testing.T) {
 		{tenantIDs: []string{"tenant-c", "tenant-d", "tenant-e"}, expLimit: time.Duration(0)},
 		{tenantIDs: []string{"tenant-c", "tenant-b", "tenant-a"}, expLimit: time.Duration(0)},
 	} {
-		assert.Equal(t, tc.expLimit, MinDurationPerTenant(tc.tenantIDs, ov.ResultsCacheTTLForCardinalityQuery))
+		assert.Equal(t, tc.expLimit, MinDurationPerTenant(tc.tenantIDs, func(userID string) time.Duration { return ov.ForUser(userID).ResultsCacheTTLForCardinalityQuery() }))
 	}
 }
 
@@ -477,7 +477,7 @@ func TestMaxTotalQueryLengthWithoutDefault(t *testing.T) {
 	}
 	defaults := Limits{}
 
-	ov := NewOverrides(defaults, NewMockTenantLimits(tenantLimits))
+	ov := NewLimitsOverrides(defaults, NewMockTenantLimits(tenantLimits))
 
 	for _, tc := range []struct {
 		tenantIDs []string
@@ -487,7 +487,7 @@ func TestMaxTotalQueryLengthWithoutDefault(t *testing.T) {
 		{tenantIDs: []string{"tenant-a"}, expLimit: 4 * time.Hour},
 		{tenantIDs: []string{"tenant-b"}, expLimit: time.Duration(0)},
 	} {
-		assert.Equal(t, tc.expLimit, SmallestPositiveNonZeroDurationPerTenant(tc.tenantIDs, ov.MaxTotalQueryLength))
+		assert.Equal(t, tc.expLimit, SmallestPositiveNonZeroDurationPerTenant(tc.tenantIDs, func(userID string) time.Duration { return ov.ForUser(userID).MaxTotalQueryLength() }))
 	}
 }
 
@@ -501,7 +501,7 @@ func TestMaxTotalQueryLengthWithDefault(t *testing.T) {
 		MaxTotalQueryLength: model.Duration(3 * time.Hour),
 	}
 
-	ov := NewOverrides(defaults, NewMockTenantLimits(tenantLimits))
+	ov := NewLimitsOverrides(defaults, NewMockTenantLimits(tenantLimits))
 
 	for _, tc := range []struct {
 		tenantIDs []string
@@ -511,7 +511,7 @@ func TestMaxTotalQueryLengthWithDefault(t *testing.T) {
 		{tenantIDs: []string{"tenant-a"}, expLimit: 4 * time.Hour},
 		{tenantIDs: []string{"tenant-b"}, expLimit: 3 * time.Hour},
 	} {
-		assert.Equal(t, tc.expLimit, SmallestPositiveNonZeroDurationPerTenant(tc.tenantIDs, ov.MaxTotalQueryLength))
+		assert.Equal(t, tc.expLimit, SmallestPositiveNonZeroDurationPerTenant(tc.tenantIDs, func(userID string) time.Duration { return ov.ForUser(userID).MaxTotalQueryLength() }))
 	}
 }
 
@@ -525,11 +525,11 @@ func TestMaxPartialQueryLengthWithDefault(t *testing.T) {
 		MaxPartialQueryLength: model.Duration(6 * time.Hour),
 	}
 
-	ov := NewOverrides(defaults, NewMockTenantLimits(tenantLimits))
+	ov := NewLimitsOverrides(defaults, NewMockTenantLimits(tenantLimits))
 
-	assert.Equal(t, 6*time.Hour, ov.MaxPartialQueryLength(""))
-	assert.Equal(t, 1*time.Hour, ov.MaxPartialQueryLength("tenant-a"))
-	assert.Equal(t, 6*time.Hour, ov.MaxPartialQueryLength("tenant-b"))
+	assert.Equal(t, 6*time.Hour, ov.ForUser("").MaxPartialQueryLength())
+	assert.Equal(t, 1*time.Hour, ov.ForUser("tenant-a").MaxPartialQueryLength())
+	assert.Equal(t, 6*time.Hour, ov.ForUser("tenant-b").MaxPartialQueryLength())
 }
 
 func TestMaxPartialQueryLengthWithoutDefault(t *testing.T) {
@@ -540,11 +540,11 @@ func TestMaxPartialQueryLengthWithoutDefault(t *testing.T) {
 	}
 	defaults := Limits{}
 
-	ov := NewOverrides(defaults, NewMockTenantLimits(tenantLimits))
+	ov := NewLimitsOverrides(defaults, NewMockTenantLimits(tenantLimits))
 
-	assert.Equal(t, time.Duration(0), ov.MaxPartialQueryLength(""))
-	assert.Equal(t, 3*time.Hour, ov.MaxPartialQueryLength("tenant-a"))
-	assert.Equal(t, time.Duration(0), ov.MaxPartialQueryLength("tenant-b"))
+	assert.Equal(t, time.Duration(0), ov.ForUser("").MaxPartialQueryLength())
+	assert.Equal(t, 3*time.Hour, ov.ForUser("tenant-a").MaxPartialQueryLength())
+	assert.Equal(t, time.Duration(0), ov.ForUser("tenant-b").MaxPartialQueryLength())
 }
 
 func TestDistributorIngestionArtificialDelay(t *testing.T) {
@@ -573,8 +573,8 @@ func TestDistributorIngestionArtificialDelay(t *testing.T) {
 			flagext.DefaultValues(tenantLimits)
 			testData.tenantLimits(tenantLimits)
 
-			ov := NewOverrides(Limits{}, NewMockTenantLimits(map[string]*Limits{testData.tenantID: tenantLimits}))
-			require.Equal(t, testData.expectedDelay, ov.DistributorIngestionArtificialDelay(testData.tenantID))
+			ov := NewLimitsOverrides(Limits{}, NewMockTenantLimits(map[string]*Limits{testData.tenantID: tenantLimits}))
+			require.Equal(t, testData.expectedDelay, ov.ForUser(testData.tenantID).IngestionArtificialDelay())
 		})
 	}
 }
@@ -635,10 +635,10 @@ alertmanager_notification_rate_limit_per_integration:
 			err := yaml.Unmarshal([]byte(tc.inputYAML), &limitsYAML)
 			require.NoError(t, err, "expected to be able to unmarshal from YAML")
 
-			ov := NewOverrides(limitsYAML, nil)
+			ov := NewLimitsOverrides(limitsYAML, nil)
 
-			require.Equal(t, tc.expectedRateLimit, ov.NotificationRateLimit("user", "email"))
-			require.Equal(t, tc.expectedBurstSize, ov.NotificationBurstSize("user", "email"))
+			require.Equal(t, tc.expectedRateLimit, ov.ForUser("user").NotificationRateLimit("email"))
+			require.Equal(t, tc.expectedBurstSize, ov.ForUser("user").NotificationBurstSize("email"))
 		})
 	}
 }
@@ -781,10 +781,10 @@ testuser:
 
 			tl := NewMockTenantLimits(overrides)
 
-			ov := NewOverrides(limitsYAML, tl)
+			ov := NewLimitsOverrides(limitsYAML, tl)
 
-			require.Equal(t, tc.expectedRateLimit, ov.NotificationRateLimit("testuser", tc.testedIntegration))
-			require.Equal(t, tc.expectedBurstSize, ov.NotificationBurstSize("testuser", tc.testedIntegration))
+			require.Equal(t, tc.expectedRateLimit, ov.ForUser("testuser").NotificationRateLimit(tc.testedIntegration))
+			require.Equal(t, tc.expectedBurstSize, ov.ForUser("testuser").NotificationBurstSize(tc.testedIntegration))
 		})
 	}
 }
@@ -829,9 +829,9 @@ ruler_max_rules_per_rule_group_by_namespace:
 			limitsYAML := Limits{}
 			require.NoError(t, yaml.Unmarshal([]byte(tt.inputYAML), &limitsYAML))
 
-			ov := NewOverrides(limitsYAML, nil)
+			ov := NewLimitsOverrides(limitsYAML, nil)
 
-			require.Equal(t, tt.expectedLimit, ov.RulerMaxRulesPerRuleGroup("user", tt.expectedNamespace))
+			require.Equal(t, tt.expectedLimit, ov.ForUser("user").RulerMaxRulesPerRuleGroup(tt.expectedNamespace))
 		})
 	}
 }
@@ -944,9 +944,9 @@ differentuser:
 			require.NoError(t, err)
 
 			tl := NewMockTenantLimits(overrides)
-			ov := NewOverrides(limitsYAML, tl)
+			ov := NewLimitsOverrides(limitsYAML, tl)
 
-			require.Equal(t, tt.expectedLimit, ov.RulerMaxRulesPerRuleGroup("testuser", tt.inputNamespace))
+			require.Equal(t, tt.expectedLimit, ov.ForUser("testuser").RulerMaxRulesPerRuleGroup(tt.inputNamespace))
 		})
 	}
 }
@@ -991,9 +991,9 @@ ruler_max_rule_groups_per_tenant_by_namespace:
 			limitsYAML := Limits{}
 			require.NoError(t, yaml.Unmarshal([]byte(tt.inputYAML), &limitsYAML))
 
-			ov := NewOverrides(limitsYAML, nil)
+			ov := NewLimitsOverrides(limitsYAML, nil)
 
-			require.Equal(t, tt.expectedLimit, ov.RulerMaxRuleGroupsPerTenant("user", tt.expectedNamespace))
+			require.Equal(t, tt.expectedLimit, ov.ForUser("user").RulerMaxRuleGroupsPerTenant(tt.expectedNamespace))
 		})
 	}
 }
@@ -1105,9 +1105,9 @@ differentuser:
 			require.NoError(t, err)
 
 			tl := NewMockTenantLimits(overrides)
-			ov := NewOverrides(limitsYAML, tl)
+			ov := NewLimitsOverrides(limitsYAML, tl)
 
-			require.Equal(t, tt.expectedLimit, ov.RulerMaxRuleGroupsPerTenant("testuser", tt.inputNamespace))
+			require.Equal(t, tt.expectedLimit, ov.ForUser("testuser").RulerMaxRuleGroupsPerTenant(tt.inputNamespace))
 		})
 	}
 }
@@ -1159,9 +1159,9 @@ user1:
 			require.NoError(t, err)
 
 			tl := NewMockTenantLimits(overrides)
-			ov := NewOverrides(LimitsYAML, tl)
+			ov := NewLimitsOverrides(LimitsYAML, tl)
 
-			require.Equal(t, tt.expectedNamespaces, ov.RulerProtectedNamespaces("user1"))
+			require.Equal(t, tt.expectedNamespaces, ov.ForUser("user1").RulerProtectedNamespaces())
 		})
 	}
 }
@@ -1213,9 +1213,9 @@ user1:
 			require.NoError(t, err)
 
 			tl := NewMockTenantLimits(overrides)
-			ov := NewOverrides(LimitsYAML, tl)
+			ov := NewLimitsOverrides(LimitsYAML, tl)
 
-			require.Equal(t, tt.expectedPerTenantConcurrency, ov.RulerMaxIndependentRuleEvaluationConcurrencyPerTenant("user1"))
+			require.Equal(t, tt.expectedPerTenantConcurrency, ov.ForUser("user1").RulerMaxIndependentRuleEvaluationConcurrencyPerTenant)
 		})
 	}
 }
@@ -1267,9 +1267,9 @@ user1:
 			require.NoError(t, err)
 
 			tl := NewMockTenantLimits(overrides)
-			ov := NewOverrides(LimitsYAML, tl)
+			ov := NewLimitsOverrides(LimitsYAML, tl)
 
-			require.Equal(t, tt.expectedMinRuleEvaluationInterval, ov.RulerMinRuleEvaluationInterval("user1"))
+			require.Equal(t, tt.expectedMinRuleEvaluationInterval, ov.ForUser("user1").RulerMinRuleEvaluationInterval())
 		})
 	}
 }
@@ -1327,9 +1327,9 @@ user1:
 			}
 
 			tl := NewMockTenantLimits(overrides)
-			ov := NewOverrides(LimitsYAML, tl)
+			ov := NewLimitsOverrides(LimitsYAML, tl)
 
-			require.Equal(t, tt.expectedLimit, ov.RulerMaxRuleEvaluationResults("user1"))
+			require.Equal(t, tt.expectedLimit, ov.ForUser("user1").RulerMaxRuleEvaluationResults)
 		})
 	}
 }
@@ -1431,11 +1431,11 @@ user1:
 			require.NoError(t, err)
 
 			tl := NewMockTenantLimits(overrides)
-			ov := NewOverrides(limitsYAML, tl)
+			ov := NewLimitsOverrides(limitsYAML, tl)
 			require.NoError(t, err)
 
-			require.Equal(t, tt.expectedConfig, ov.RulerAlertmanagerClientConfig("user1"))
-			require.True(t, tt.expectedConfig.Equal(ov.RulerAlertmanagerClientConfig("user1")))
+			require.Equal(t, tt.expectedConfig, ov.ForUser("user1").RulerAlertmanagerClientConfig)
+			require.True(t, tt.expectedConfig.Equal(ov.ForUser("user1").RulerAlertmanagerClientConfig))
 		})
 	}
 }
@@ -1497,15 +1497,15 @@ active_series_additional_custom_trackers:
 					}
 					require.NoError(t, yaml.Unmarshal([]byte(testData.cfg), &limitsYAML))
 
-					overrides := NewOverrides(limitsYAML, nil)
+					overrides := NewLimitsOverrides(limitsYAML, nil)
 
 					// We expect the pointer holder to be always initialised, either when initializing default values
 					// or by the unmarshalling.
-					require.NotNil(t, overrides.getOverridesForUser("user").activeSeriesMergedCustomTrackersConfig)
+					require.NotNil(t, overrides.ForUser("user").activeSeriesMergedCustomTrackersConfig)
 
-					assert.Equal(t, testData.expectedBaseConfig, overrides.getOverridesForUser("test").ActiveSeriesBaseCustomTrackersConfig.String())
-					assert.Equal(t, testData.expectedAdditionalConfig, overrides.getOverridesForUser("user").ActiveSeriesAdditionalCustomTrackersConfig.String())
-					assert.Equal(t, testData.expectedMergedConfig, overrides.ActiveSeriesCustomTrackersConfig("user").String())
+					assert.Equal(t, testData.expectedBaseConfig, overrides.ForUser("test").ActiveSeriesBaseCustomTrackersConfig.String())
+					assert.Equal(t, testData.expectedAdditionalConfig, overrides.ForUser("user").ActiveSeriesAdditionalCustomTrackersConfig.String())
+					assert.Equal(t, testData.expectedMergedConfig, overrides.ForUser("user").ActiveSeriesCustomTrackersConfig().String())
 				})
 			}
 		})
@@ -1531,7 +1531,7 @@ active_series_additional_custom_trackers:
 		limitsYAML := Limits{}
 		require.NoError(t, yaml.Unmarshal([]byte(cfg), &limitsYAML))
 
-		overrides := NewOverrides(limitsYAML, nil)
+		overrides := NewLimitsOverrides(limitsYAML, nil)
 
 		start := make(chan struct{})
 		wg := sync.WaitGroup{}
@@ -1542,7 +1542,7 @@ active_series_additional_custom_trackers:
 			go func() {
 				defer wg.Done()
 				<-start
-				overrides.ActiveSeriesCustomTrackersConfig("user")
+				overrides.ForUser("user").ActiveSeriesCustomTrackersConfig()
 			}()
 		}
 
@@ -2536,9 +2536,9 @@ user1:
 	err := yaml.Unmarshal([]byte(inputYAML), &overrides)
 	require.NoError(t, err)
 	tl := NewMockTenantLimits(overrides)
-	ov := NewOverrides(getDefaultLimits(), tl)
+	ov := NewLimitsOverrides(getDefaultLimits(), tl)
 
-	blockedRequests := ov.BlockedRequests("user1")
+	blockedRequests := ov.ForUser("user1").BlockedRequests()
 	require.Len(t, blockedRequests, 2)
 	require.Equal(t, BlockedRequest{
 		Path:   "/api/v1/query",
@@ -2682,9 +2682,9 @@ func TestOverrides_OTelTranslationStrategy(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			defaults := getDefaultLimits()
-			overrides := NewOverrides(defaults, NewMockTenantLimits(tc.limits))
+			overrides := NewLimitsOverrides(defaults, NewMockTenantLimits(tc.limits))
 
-			result := overrides.OTelTranslationStrategy(tc.tenantID)
+			result := overrides.ForLimitsKey(tc.tenantID).OTelTranslationStrategy()
 			assert.Equal(t, tc.expectedTranslationStrategy, result)
 		})
 	}
@@ -2699,10 +2699,10 @@ func TestOverrides_OTelTranslationStrategy(t *testing.T) {
 		}
 
 		defaults := getDefaultLimits()
-		overrides := NewOverrides(defaults, NewMockTenantLimits(limits))
+		overrides := NewLimitsOverrides(defaults, NewMockTenantLimits(limits))
 
 		assert.Panics(t, func() {
-			overrides.OTelTranslationStrategy("tenant1")
+			overrides.ForLimitsKey("tenant1").OTelTranslationStrategy()
 		})
 	})
 }
@@ -2751,9 +2751,9 @@ func TestEffectiveIngestionPartitionsTenantWriteShardSize(t *testing.T) {
 			limits.IngestionPartitionsTenantShardSize = tc.readShardSize
 			limits.IngestionPartitionsTenantWriteShardSize = tc.writeShardSize
 
-			overrides := NewOverrides(limits, nil)
+			overrides := NewLimitsOverrides(limits, nil)
 
-			assert.Equal(t, tc.expected, overrides.EffectiveIngestionPartitionsTenantWriteShardSize("test"))
+			assert.Equal(t, tc.expected, overrides.ForUser("test").EffectiveIngestionPartitionsTenantWriteShardSize())
 		})
 	}
 }
@@ -2787,46 +2787,46 @@ func TestOverridesWithMetadata(t *testing.T) {
 		},
 	}
 
-	ov := NewOverrides(defaults, NewMockTenantLimits(tenantLimits))
+	ov := NewLimitsOverrides(defaults, NewMockTenantLimits(tenantLimits))
 
 	t.Run("IngestionRate", func(t *testing.T) {
-		assert.Equal(t, float64(100), ov.IngestionRate("tenant-a"))
-		assert.Equal(t, float64(5000), ov.IngestionRate("tenant-a:source=test-run"))
-		assert.Equal(t, float64(5000), ov.IngestionRate("tenant-a:run-id=unknown:source=test-run"))
-		assert.Equal(t, float64(9999), ov.IngestionRate("tenant-a:run-id=specific:source=test-run"))
-		assert.Equal(t, float64(1000), ov.IngestionRate("unknown-tenant"))
+		assert.Equal(t, float64(100), ov.ForLimitsKey("tenant-a").IngestionRate)
+		assert.Equal(t, float64(5000), ov.ForLimitsKey("tenant-a:source=test-run").IngestionRate)
+		assert.Equal(t, float64(5000), ov.ForLimitsKey("tenant-a:run-id=unknown:source=test-run").IngestionRate)
+		assert.Equal(t, float64(9999), ov.ForLimitsKey("tenant-a:run-id=specific:source=test-run").IngestionRate)
+		assert.Equal(t, float64(1000), ov.ForLimitsKey("unknown-tenant").IngestionRate)
 	})
 
 	t.Run("MaxActiveOrGlobalSeriesPerUser", func(t *testing.T) {
-		assert.Equal(t, 1000, ov.MaxActiveOrGlobalSeriesPerUser("tenant-a"))
-		assert.Equal(t, 50000, ov.MaxActiveOrGlobalSeriesPerUser("tenant-a:source=test-run"))
-		assert.Equal(t, 50000, ov.MaxActiveOrGlobalSeriesPerUser("tenant-a:run-id=unknown:source=test-run"))
-		assert.Equal(t, 99999, ov.MaxActiveOrGlobalSeriesPerUser("tenant-a:run-id=specific:source=test-run"))
-		assert.Equal(t, 10000, ov.MaxActiveOrGlobalSeriesPerUser("unknown-tenant"))
+		assert.Equal(t, 1000, ov.ForLimitsKey("tenant-a").MaxActiveOrGlobalSeriesPerUser())
+		assert.Equal(t, 50000, ov.ForLimitsKey("tenant-a:source=test-run").MaxActiveOrGlobalSeriesPerUser())
+		assert.Equal(t, 50000, ov.ForLimitsKey("tenant-a:run-id=unknown:source=test-run").MaxActiveOrGlobalSeriesPerUser())
+		assert.Equal(t, 99999, ov.ForLimitsKey("tenant-a:run-id=specific:source=test-run").MaxActiveOrGlobalSeriesPerUser())
+		assert.Equal(t, 10000, ov.ForLimitsKey("unknown-tenant").MaxActiveOrGlobalSeriesPerUser())
 	})
 
 	t.Run("IngestionBurstSize", func(t *testing.T) {
-		assert.Equal(t, 10000, ov.IngestionBurstSize("tenant-a"))
-		assert.Equal(t, 50000, ov.IngestionBurstSize("tenant-a:source=test-run"))
-		assert.Equal(t, 50000, ov.IngestionBurstSize("tenant-a:run-id=unknown:source=test-run"))
-		assert.Equal(t, 99999, ov.IngestionBurstSize("tenant-a:run-id=specific:source=test-run"))
-		assert.Equal(t, 100000, ov.IngestionBurstSize("unknown-tenant"))
+		assert.Equal(t, 10000, ov.ForLimitsKey("tenant-a").IngestionBurstSize)
+		assert.Equal(t, 50000, ov.ForLimitsKey("tenant-a:source=test-run").IngestionBurstSize)
+		assert.Equal(t, 50000, ov.ForLimitsKey("tenant-a:run-id=unknown:source=test-run").IngestionBurstSize)
+		assert.Equal(t, 99999, ov.ForLimitsKey("tenant-a:run-id=specific:source=test-run").IngestionBurstSize)
+		assert.Equal(t, 100000, ov.ForLimitsKey("unknown-tenant").IngestionBurstSize)
 	})
 
 	t.Run("IngestionBurstFactor", func(t *testing.T) {
-		assert.Equal(t, 2.0, ov.IngestionBurstFactor("tenant-a"))
-		assert.Equal(t, 5.0, ov.IngestionBurstFactor("tenant-a:source=test-run"))
-		assert.Equal(t, 5.0, ov.IngestionBurstFactor("tenant-a:run-id=unknown:source=test-run"))
-		assert.Equal(t, 9.0, ov.IngestionBurstFactor("tenant-a:run-id=specific:source=test-run"))
-		assert.Equal(t, 1.5, ov.IngestionBurstFactor("unknown-tenant"))
+		assert.Equal(t, 2.0, ov.ForLimitsKey("tenant-a").IngestionBurstFactor())
+		assert.Equal(t, 5.0, ov.ForLimitsKey("tenant-a:source=test-run").IngestionBurstFactor())
+		assert.Equal(t, 5.0, ov.ForLimitsKey("tenant-a:run-id=unknown:source=test-run").IngestionBurstFactor())
+		assert.Equal(t, 9.0, ov.ForLimitsKey("tenant-a:run-id=specific:source=test-run").IngestionBurstFactor())
+		assert.Equal(t, 1.5, ov.ForLimitsKey("unknown-tenant").IngestionBurstFactor())
 	})
 
 	t.Run("OTelMetricSuffixesEnabled", func(t *testing.T) {
-		assert.False(t, ov.OTelMetricSuffixesEnabled("tenant-a"))
-		assert.True(t, ov.OTelMetricSuffixesEnabled("tenant-a:source=test-run"))
-		assert.True(t, ov.OTelMetricSuffixesEnabled("tenant-a:run-id=unknown:source=test-run"))
-		assert.True(t, ov.OTelMetricSuffixesEnabled("tenant-a:run-id=specific:source=test-run"))
-		assert.False(t, ov.OTelMetricSuffixesEnabled("unknown-tenant"))
+		assert.False(t, ov.ForLimitsKey("tenant-a").OTelMetricSuffixesEnabled())
+		assert.True(t, ov.ForLimitsKey("tenant-a:source=test-run").OTelMetricSuffixesEnabled())
+		assert.True(t, ov.ForLimitsKey("tenant-a:run-id=unknown:source=test-run").OTelMetricSuffixesEnabled())
+		assert.True(t, ov.ForLimitsKey("tenant-a:run-id=specific:source=test-run").OTelMetricSuffixesEnabled())
+		assert.False(t, ov.ForLimitsKey("unknown-tenant").OTelMetricSuffixesEnabled())
 	})
 }
 
@@ -3012,9 +3012,9 @@ func TestGetOverridesForUserWithMetadata(t *testing.T) {
 			if tc.tenantLimits != nil {
 				tl = NewMockTenantLimits(tc.tenantLimits)
 			}
-			ov := NewOverrides(defaults, tl)
+			ov := NewLimitsOverrides(defaults, tl)
 
-			got := ov.getOverridesForLimitsKey(tc.userID)
+			got := ov.ForLimitsKey(tc.userID).Limits
 			assert.Equal(t, tc.expectedRate, got.IngestionRate)
 			assert.Equal(t, tc.expectedSeries, got.MaxActiveSeriesPerUser)
 			assert.Equal(t, tc.expectedBurstSize, got.IngestionBurstSize)
@@ -3163,10 +3163,10 @@ func TestOverrides_FloatChunkEncoding(t *testing.T) {
 		tenantLimits["user1"] = &Limits{FloatChunkEncoding: "xor2"}
 	})
 
-	assert.Equal(t, chunkenc.EncXOR2, overrides.FloatChunkEncoding("user1"))
+	assert.Equal(t, chunkenc.EncXOR2, overrides.ForUser("user1").FloatChunkEncoding())
 
 	// A tenant without an override gets the default encoding.
-	assert.Equal(t, chunkenc.EncXOR, overrides.FloatChunkEncoding("user2"))
+	assert.Equal(t, chunkenc.EncXOR, overrides.ForUser("user2").FloatChunkEncoding())
 }
 
 func TestLimitsLoading_FloatChunkEncoding(t *testing.T) {
@@ -3254,11 +3254,11 @@ func TestOverrides_FloatChunkEncodingValue(t *testing.T) {
 		tenantLimits["user3"] = &Limits{FloatChunkEncoding: "nope"}
 	})
 
-	assert.Equal(t, "xor2", overrides.FloatChunkEncodingValue("user1"))
+	assert.Equal(t, "xor2", overrides.ForUser("user1").FloatChunkEncodingValue())
 
 	// Never the empty string: ApplyConfig() would read it as "keep the startup encoding".
-	assert.Equal(t, "xor", overrides.FloatChunkEncodingValue("user2"))
-	assert.Equal(t, "xor", overrides.FloatChunkEncodingValue("user3"))
+	assert.Equal(t, "xor", overrides.ForUser("user2").FloatChunkEncodingValue())
+	assert.Equal(t, "xor", overrides.ForUser("user3").FloatChunkEncodingValue())
 }
 
 func TestOverrides_HistogramSTEncodingEnabled(t *testing.T) {
@@ -3266,10 +3266,10 @@ func TestOverrides_HistogramSTEncodingEnabled(t *testing.T) {
 		tenantLimits["user1"] = &Limits{HistogramChunkEncoding: "histogram_st"}
 	})
 
-	assert.True(t, overrides.HistogramSTEncodingEnabled("user1"))
+	assert.True(t, overrides.ForUser("user1").HistogramSTEncodingEnabled())
 
 	// A tenant without an override gets the default encoding.
-	assert.False(t, overrides.HistogramSTEncodingEnabled("user2"))
+	assert.False(t, overrides.ForUser("user2").HistogramSTEncodingEnabled())
 }
 
 func TestHistogramChunkEncodingValues(t *testing.T) {
@@ -3322,16 +3322,16 @@ func TestOverrides_UsageTrackerReceivedSeriesEstimationEnabled(t *testing.T) {
 	disabled.UsageTrackerReceivedSeriesEstimationEnabled = false
 	enabled := getDefaultLimits()
 
-	ov := NewOverrides(getDefaultLimits(), NewMockTenantLimits(map[string]*Limits{
+	ov := NewLimitsOverrides(getDefaultLimits(), NewMockTenantLimits(map[string]*Limits{
 		"disabled": &disabled,
 		// The tenant's value applies to all its tenant metadata: an override of the metadata doesn't change it.
 		"disabled:source=test-run": &enabled,
 	}))
 
-	assert.True(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("other"))
-	assert.True(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("other:source=test-run"))
-	assert.False(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("disabled"))
-	assert.False(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("disabled:source=test-run"))
+	assert.True(t, ov.ForLimitsKey("other").UsageTrackerReceivedSeriesEstimationEnabled)
+	assert.True(t, ov.ForLimitsKey("other:source=test-run").UsageTrackerReceivedSeriesEstimationEnabled)
+	assert.False(t, ov.ForLimitsKey("disabled").UsageTrackerReceivedSeriesEstimationEnabled)
+	assert.False(t, ov.ForLimitsKey("disabled:source=test-run").UsageTrackerReceivedSeriesEstimationEnabled)
 }
 
 func TestOverrides_OTelTranslationStrategyImpliesSchemeAndSuffixes(t *testing.T) {
@@ -3393,9 +3393,9 @@ func TestOverrides_OTelTranslationStrategyImpliesSchemeAndSuffixes(t *testing.T)
 			limits.OTelMetricSuffixesEnabled = tc.limits.OTelMetricSuffixesEnabled
 			require.NoError(t, limits.Validate())
 
-			overrides := NewOverrides(getDefaultLimits(), NewMockTenantLimits(map[string]*Limits{"tenant1": &limits}))
-			assert.Equal(t, tc.expectedScheme, overrides.NameValidationScheme("tenant1"))
-			assert.Equal(t, tc.expectedSuffixes, overrides.OTelMetricSuffixesEnabled("tenant1"))
+			overrides := NewLimitsOverrides(getDefaultLimits(), NewMockTenantLimits(map[string]*Limits{"tenant1": &limits}))
+			assert.Equal(t, tc.expectedScheme, overrides.ForLimitsKey("tenant1").NameValidationScheme())
+			assert.Equal(t, tc.expectedSuffixes, overrides.ForLimitsKey("tenant1").OTelMetricSuffixesEnabled())
 		})
 	}
 }

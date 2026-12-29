@@ -38,113 +38,8 @@ var errExecutingParallelQueriesFinished = cancellation.NewErrorf("executing para
 // Limits allows us to specify per-tenant runtime limits on the behavior of
 // the query handling code.
 type Limits interface {
-	// MaxQueryLookback returns the max lookback period of queries.
-	MaxQueryLookback(userID string) time.Duration
-
-	// MaxTotalQueryLength returns the limit of the length (in time) of a query.
-	MaxTotalQueryLength(userID string) time.Duration
-
-	// MaxQueryParallelism returns the limit to the number of split queries the
-	// frontend will process in parallel.
-	MaxQueryParallelism(userID string) int
-
-	// MaxQueryExpressionSizeBytes returns the limit of the max number of bytes long a raw
-	// query may be. 0 means "unlimited".
-	MaxQueryExpressionSizeBytes(userID string) int
-
-	// MaxEstimatedMemoryConsumptionPerQuery returns the maximum estimated memory
-	// a single query can consume, in bytes. 0 to disable.
-	MaxEstimatedMemoryConsumptionPerQuery(userID string) uint64
-
-	// MaxCacheFreshness returns the period after which results are cacheable,
-	// to prevent caching of very recent results.
-	MaxCacheFreshness(userID string) time.Duration
-
-	// QueryShardingTotalShards returns the number of shards to use for a given tenant.
-	QueryShardingTotalShards(userID string) int
-
-	// QueryShardingMaxShardedQueries returns the max number of sharded queries that can
-	// be run for a given received query. 0 to disable limit.
-	QueryShardingMaxShardedQueries(userID string) int
-
-	// QueryShardingMaxRegexpSizeBytes returns the limit to the max number of bytes allowed
-	// for a regexp matcher in a shardable query. If a query contains a regexp matcher longer
-	// than this limit, the query will not be sharded. 0 to disable limit.
-	QueryShardingMaxRegexpSizeBytes(userID string) int
-
-	// CardinalityShardingMaxShardedQueries returns the max number of sharded queries that can
-	// be run for a cardinality (active series and active native histogram metrics) request.
-	// 0 to fall back to QueryShardingMaxShardedQueries.
-	CardinalityShardingMaxShardedQueries(userID string) int
-
-	// CompactorSplitAndMergeShards returns the number of shards to use when splitting blocks
-	// This method is copied from compactor.ConfigProvider.
-	CompactorSplitAndMergeShards(userID string) int
-
-	// CompactorBlocksRetentionPeriod returns the retention period for a given user.
-	CompactorBlocksRetentionPeriod(userID string) time.Duration
-
-	// OutOfOrderTimeWindow returns the out-of-order time window for the user.
-	OutOfOrderTimeWindow(userID string) time.Duration
-
-	// NativeHistogramsIngestionEnabled returns whether to ingest native histograms in the ingester
-	NativeHistogramsIngestionEnabled(userID string) bool
-
-	// ResultsCacheTTL returns TTL for cached results for query that doesn't fall into out of order window, or
-	// if out of order ingestion is disabled.
-	ResultsCacheTTL(userID string) time.Duration
-
-	// ResultsCacheTTLForOutOfOrderTimeWindow returns TTL for cached results for query that falls into out-of-order ingestion window.
-	ResultsCacheTTLForOutOfOrderTimeWindow(userID string) time.Duration
-
-	// ResultsCacheTTLForCardinalityQuery returns TTL for cached results for cardinality queries.
-	ResultsCacheTTLForCardinalityQuery(userID string) time.Duration
-
-	// ResultsCacheTTLForLabelsQuery returns TTL for cached results for label names and values queries.
-	ResultsCacheTTLForLabelsQuery(userID string) time.Duration
-
-	// MetadataDefaultTimeRange returns the time range that the querier uses for series, label names, label values and
-	// search requests that do not specify both start and end.
-	MetadataDefaultTimeRange(userID string) time.Duration
-
-	// ResultsCacheTTLForErrors returns TTL for cached non-transient errors.
-	ResultsCacheTTLForErrors(userID string) time.Duration
-
-	// ResultsCacheForUnalignedQueryEnabled returns whether to cache results for queries that are not step-aligned
-	ResultsCacheForUnalignedQueryEnabled(userID string) bool
-
-	// EnabledPromQLExperimentalFunctions returns the names of PromQL experimental functions allowed for the tenant.
-	EnabledPromQLExperimentalFunctions(userID string) []string
-
-	// EnabledPromQLBinopFillModifiers returns the names of PromQL binary operation fill modifiers allowed for the tenant (i.e., fill, fill_left, fill_right).
-	EnabledPromQLBinopFillModifiers(userID string) []string
-
-	// Prom2RangeCompat returns if Prometheus 2/3 range compatibility fixes are enabled for the tenant.
-	Prom2RangeCompat(userID string) bool
-
-	// BlockedQueries returns the blocked queries.
-	BlockedQueries(userID string) []validation.BlockedQuery
-
-	// BlockedRequests returns the blocked http requests.
-	BlockedRequests(userID string) []validation.BlockedRequest
-
-	// LimitedQueries returns the limited queries.
-	LimitedQueries(userID string) []validation.LimitedQuery
-
-	// AlignQueriesWithStep returns if queries should be adjusted to be step-aligned
-	AlignQueriesWithStep(userID string) bool
-
-	// QueryIngestersWithin returns the maximum lookback beyond which queries are not sent to ingester.
-	QueryIngestersWithin(userID string) time.Duration
-
-	// IngestStorageReadConsistency returns the default read consistency for the tenant.
-	IngestStorageReadConsistency(userID string) string
-
-	// SubquerySpinOffEnabled returns if the feature of spinning off subqueries from instant queries as range queries is enabled.
-	SubquerySpinOffEnabled(userID string) bool
-
-	// LabelsQueryOptimizerEnabled returns whether labels query optimizations are enabled.
-	LabelsQueryOptimizerEnabled(userID string) bool
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 type limitsMiddleware struct {
@@ -174,8 +69,8 @@ func (l limitsMiddleware) Do(ctx context.Context, r MetricsQueryRequest) (Respon
 	}
 
 	// Clamp the time range based on the max query lookback and block retention period.
-	blocksRetentionPeriod := validation.LargestPositiveNonZeroDurationPerTenant(tenantIDs, l.CompactorBlocksRetentionPeriod)
-	maxQueryLookback := validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, l.MaxQueryLookback)
+	blocksRetentionPeriod := validation.LargestPositiveNonZeroDurationPerTenant(tenantIDs, func(userID string) time.Duration { return l.ForUser(userID).CompactorBlocksRetentionPeriod() })
+	maxQueryLookback := validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, func(userID string) time.Duration { return l.ForUser(userID).MaxQueryLookback() })
 	maxLookback := smallestPositiveNonZeroDuration(blocksRetentionPeriod, maxQueryLookback)
 	if maxLookback > 0 {
 		minStartTime := util.TimeToMillis(time.Now().Add(-maxLookback))
@@ -210,7 +105,7 @@ func (l limitsMiddleware) Do(ctx context.Context, r MetricsQueryRequest) (Respon
 	}
 
 	// Enforce max query size, in bytes.
-	if maxQuerySize := validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, l.MaxQueryExpressionSizeBytes); maxQuerySize > 0 {
+	if maxQuerySize := validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, func(userID string) int { return l.ForUser(userID).MaxQueryExpressionSizeBytes }); maxQuerySize > 0 {
 		querySize := len(r.GetQuery())
 		if querySize > maxQuerySize {
 			return nil, newMaxQueryExpressionSizeBytesError(querySize, maxQuerySize)
@@ -218,7 +113,7 @@ func (l limitsMiddleware) Do(ctx context.Context, r MetricsQueryRequest) (Respon
 	}
 
 	// Enforce the max query length.
-	if maxQueryLength := validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, l.MaxTotalQueryLength); maxQueryLength > 0 {
+	if maxQueryLength := validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, func(userID string) time.Duration { return l.ForUser(userID).MaxTotalQueryLength() }); maxQueryLength > 0 {
 		// For range queries, use the explicit start/end for backwards compatibility.
 		// For instant queries (start == end), use GetMinT/GetMaxT which account for range selectors,
 		// subqueries, offsets, and lookback delta, so that queries like [30d:1m] are also checked.
@@ -244,7 +139,8 @@ type limitedParallelismRoundTripper struct {
 }
 
 type LimitedParallelismLimits interface {
-	MaxQueryParallelism(userID string) int
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 // NewLimitedParallelismRoundTripper creates a new roundtripper that enforces MaxQueryParallelism to the `MetricsQueryHandler` across `middlewares`.
@@ -283,7 +179,7 @@ func (rt limitedParallelismRoundTripper) RoundTrip(r *http.Request) (*http.Respo
 	}
 
 	// Limit the number of parallel sub-requests according to the MaxQueryParallelism tenant setting.
-	maxParallelism := validation.SmallestPositiveIntPerTenant(tenantIDs, rt.limits.MaxQueryParallelism)
+	maxParallelism := validation.SmallestPositiveIntPerTenant(tenantIDs, func(userID string) int { return rt.limits.ForUser(userID).MaxQueryParallelism })
 	limiter := NewParallelismLimiter(maxParallelism)
 	ctx = ContextWithParallelismLimiter(ctx, limiter)
 

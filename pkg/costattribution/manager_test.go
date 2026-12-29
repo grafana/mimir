@@ -73,13 +73,13 @@ func defaultTrackerConfig(lbls costattributionmodel.Labels) costattributionmodel
 }
 
 // costAttributionOverrides canonicalizes and hashes the per-tenant cost-attribution config and wraps it in Overrides.
-func costAttributionOverrides(tenantLimits map[string]*validation.Limits) *validation.Overrides {
+func costAttributionOverrides(tenantLimits map[string]*validation.Limits) *validation.LimitsOverrides {
 	for _, l := range tenantLimits {
 		l.CostAttributionBaseTrackers.Canonicalize()
 		l.AdditionalCostAttributionTrackers.Canonicalize()
 		l.ComputeCostAttributionConfigHash()
 	}
-	return validation.NewOverrides(validation.Limits{}, validation.NewMockTenantLimits(tenantLimits))
+	return validation.NewLimitsOverrides(validation.Limits{}, validation.NewMockTenantLimits(tenantLimits))
 }
 
 // newManagerWithLimits builds a Manager whose tenants use the given per-tenant cost-attribution limits.
@@ -1109,7 +1109,7 @@ func TestManager_ActiveSeriesTrackerReplacedAfterOverflowRecovery(t *testing.T) 
 func TestManager_ActiveSeriesTrackerRebuiltFreshOnConfigReload(t *testing.T) {
 	const userID = "u"
 
-	buildLimits := func(l *validation.Limits) *validation.Overrides {
+	buildLimits := func(l *validation.Limits) *validation.LimitsOverrides {
 		return costAttributionOverrides(map[string]*validation.Limits{userID: l})
 	}
 

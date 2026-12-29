@@ -21,7 +21,7 @@ var (
 
 // IsNamespaceProtected returns true if the namespace is protected for the given user.
 func (r *Ruler) IsNamespaceProtected(userID string, namespace string) bool {
-	namespaces := r.limits.RulerProtectedNamespaces(userID)
+	namespaces := r.limits.ForUser(userID).RulerProtectedNamespaces()
 	for _, ns := range namespaces {
 		if namespace == ns {
 			return true

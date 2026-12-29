@@ -102,11 +102,11 @@ func isOOOBlock(b *block.Meta) bool {
 // OOO blocks use CompactorOOOSplitAndMergeShards if > 0, otherwise they fall back to CompactorSplitAndMergeShards.
 func effectiveShardCount(blocks []*block.Meta, userID string, cfgProvider ConfigProvider) uint32 {
 	if len(blocks) > 0 && isOOOBlock(blocks[0]) {
-		if oooShardCount := cfgProvider.CompactorOOOSplitAndMergeShards(userID); oooShardCount > 0 {
+		if oooShardCount := cfgProvider.ForUser(userID).CompactorOOOSplitAndMergeShards(); oooShardCount > 0 {
 			return uint32(oooShardCount)
 		}
 	}
-	return uint32(cfgProvider.CompactorSplitAndMergeShards(userID))
+	return uint32(cfgProvider.ForUser(userID).CompactorSplitAndMergeShards)
 }
 
 // planCompaction analyzes the input blocks and returns a list of compaction jobs that can be
@@ -125,7 +125,7 @@ func planCompaction(userID string, blocks []*block.Meta, ranges []int64, cfgProv
 		mainGroups[key] = append(mainGroups[key], b)
 	}
 
-	splitGroups := uint32(cfgProvider.CompactorSplitGroups(userID))
+	splitGroups := uint32(cfgProvider.ForUser(userID).CompactorSplitGroups)
 
 	for _, mainBlocks := range mainGroups {
 		// Sort blocks by min time.

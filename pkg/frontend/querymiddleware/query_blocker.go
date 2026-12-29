@@ -53,7 +53,7 @@ func (qb *queryBlockerMiddleware) Do(ctx context.Context, req MetricsQueryReques
 }
 
 func (qb *queryBlockerMiddleware) isBlocked(tenant string, req MetricsQueryRequest) (bool, string) {
-	blocks := qb.limits.BlockedQueries(tenant)
+	blocks := qb.limits.ForUser(tenant).BlockedQueries()
 	if len(blocks) <= 0 {
 		return false, ""
 	}

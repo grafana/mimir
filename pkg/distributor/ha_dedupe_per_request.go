@@ -22,7 +22,7 @@ import (
 // based on the HA labels of the first series only. This is the legacy behavior
 // and assumes all series in a request share the same cluster/replica labels.
 type perRequestDedupe struct {
-	limits                            *validation.Overrides
+	limits                            *validation.LimitsOverrides
 	haTracker                         haTracker
 	dedupedSamples                    *prometheus.CounterVec
 	nonHASamples                      *prometheus.CounterVec
@@ -42,7 +42,7 @@ func (p *perRequestDedupe) dedupe(ctx context.Context, pushReq *Request, req *mi
 	)
 
 	sampleTimestamp := timestamp.FromTime(now)
-	if p.limits.HATrackerUseSampleTimeForFailover(userID) {
+	if p.limits.ForUser(userID).HATrackerUseSampleTimeForFailover() {
 		sampleTimestamp = getEarliestSampleTimestamp(req, sampleTimestamp)
 	}
 

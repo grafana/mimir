@@ -2632,7 +2632,7 @@ func BenchmarkDistributor_Push(b *testing.B) {
 							})
 
 							caCase.cfg(&limits)
-							overrides := validation.NewOverrides(limits, nil)
+							overrides := validation.NewLimitsOverrides(limits, nil)
 
 							// Initialize the cost attribution manager
 							var cam *costattribution.Manager
@@ -6363,7 +6363,7 @@ type prepConfig struct {
 	pushDelay                 time.Duration
 	shuffleShardSize          int
 	limits                    *validation.Limits
-	overrides                 func(*validation.Limits) *validation.Overrides
+	overrides                 func(*validation.Limits) *validation.LimitsOverrides
 	reg                       *prometheus.Registry
 	costAttributionMgr        *costattribution.Manager
 	logger                    log.Logger
@@ -6834,11 +6834,11 @@ func prepare(t testing.TB, cfg prepConfig) ([]*Distributor, []*mockIngester, []*
 			}
 		}
 
-		var overrides *validation.Overrides
+		var overrides *validation.LimitsOverrides
 		if cfg.overrides != nil {
 			overrides = cfg.overrides(cfg.limits)
 		} else {
-			overrides = validation.NewOverrides(*cfg.limits, nil)
+			overrides = validation.NewLimitsOverrides(*cfg.limits, nil)
 		}
 		reg := cfg.reg
 		if reg == nil {
@@ -10176,7 +10176,7 @@ func Test_outerMaybeDelayMiddleware(t *testing.T) {
 					IngestionArtificialDelay: model.Duration(tc.delay),
 				},
 			})
-			overrides := validation.NewOverrides(*prepareDefaultLimits(), limits)
+			overrides := validation.NewLimitsOverrides(*prepareDefaultLimits(), limits)
 
 			// Mock to capture sleep and advance time.
 			timeSource := &MockTimeSource{CurrentTime: time.Now()}

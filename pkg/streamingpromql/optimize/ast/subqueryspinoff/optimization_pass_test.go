@@ -21,6 +21,7 @@ import (
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/ast/subqueryspinoff"
 	"github.com/grafana/mimir/pkg/streamingpromql/planning"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestOptimizationPass(t *testing.T) {
@@ -156,4 +157,7 @@ type mockLimits struct {
 	enabled bool
 }
 
-func (m mockLimits) SubquerySpinOffEnabled(string) bool { return m.enabled }
+func (m mockLimits) ForUser(string) validation.EffectiveLimits {
+	l := &validation.Limits{SubquerySpinOffEnabled: m.enabled}
+	return validation.NewEffectiveLimits(l, l)
+}

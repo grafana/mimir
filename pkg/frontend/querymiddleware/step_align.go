@@ -65,7 +65,7 @@ func (s *stepAlignMiddleware) Do(ctx context.Context, r MetricsQueryRequest) (Re
 
 	s.notAligned.Inc()
 	// If any tenant doesn't have the setting to force alignment enabled, just run the next handler.
-	if !validation.AllTrueBooleansPerTenant(tenants, s.limits.AlignQueriesWithStep) {
+	if !validation.AllTrueBooleansPerTenant(tenants, func(userID string) bool { return s.limits.ForUser(userID).AlignQueriesWithStep }) {
 		return s.next.Do(ctx, r)
 	}
 

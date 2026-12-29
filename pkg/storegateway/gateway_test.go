@@ -381,7 +381,7 @@ func TestStoreGateway_InitialSyncWithWaitRingTokensStability(t *testing.T) {
 				gatewayCfg.ShardingRing.WaitStabilityMaxDuration = 30 * time.Second
 				limits.StoreGatewayTenantShardSize = testData.tenantShardSize
 
-				overrides := validation.NewOverrides(limits, nil)
+				overrides := validation.NewLimitsOverrides(limits, nil)
 				reg := prometheus.NewPedanticRegistry()
 				g, err := newStoreGateway(gatewayCfg, storageCfg, bucketClient, ringStore, overrides, log.NewNopLogger(), reg, nil)
 				require.NoError(t, err)
@@ -471,7 +471,7 @@ func TestStoreGateway_BlocksSyncWithDefaultSharding_RingTopologyChangedAfterScal
 		gatewayCfg.ShardingRing.WaitStabilityMinDuration = waitStabilityMin
 		gatewayCfg.ShardingRing.WaitStabilityMaxDuration = 30 * time.Second
 
-		overrides := validation.NewOverrides(limits, nil)
+		overrides := validation.NewLimitsOverrides(limits, nil)
 		reg := prometheus.NewPedanticRegistry()
 		g, err := newStoreGateway(gatewayCfg, storageCfg, bucketClient, ringStore, overrides, log.NewNopLogger(), reg, nil)
 		require.NoError(t, err)
@@ -1506,7 +1506,7 @@ func TestStoreGateway_SeriesQueryingShouldEnforceMaxChunksPerQueryLimit(t *testi
 					// Customise the limits.
 					limits := defaultLimitsConfig()
 					limits.MaxChunksPerQuery = testData.limit
-					overrides := validation.NewOverrides(limits, nil)
+					overrides := validation.NewLimitsOverrides(limits, nil)
 
 					// Create a store-gateway used to query back the series from the blocks.
 					gatewayCfg := mockGatewayConfig()
@@ -1704,8 +1704,8 @@ func defaultLimitsConfig() validation.Limits {
 	return limits
 }
 
-func defaultLimitsOverrides(_ *testing.T) *validation.Overrides {
-	return validation.NewOverrides(defaultLimitsConfig(), nil)
+func defaultLimitsOverrides(_ *testing.T) *validation.LimitsOverrides {
+	return validation.NewLimitsOverrides(defaultLimitsConfig(), nil)
 }
 
 type mockShardingStrategy struct {

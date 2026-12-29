@@ -31,7 +31,7 @@ import (
 )
 
 // LabelNamesCardinalityHandler creates handler for label names cardinality endpoint.
-func LabelNamesCardinalityHandler(d Distributor, limits *validation.Overrides) http.Handler {
+func LabelNamesCardinalityHandler(d Distributor, limits *validation.LimitsOverrides) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		tenantID, err := tenant.TenantID(ctx)
@@ -39,12 +39,12 @@ func LabelNamesCardinalityHandler(d Distributor, limits *validation.Overrides) h
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if !limits.CardinalityAnalysisEnabled(tenantID) {
+		if !limits.ForUser(tenantID).CardinalityAnalysisEnabled {
 			http.Error(w, fmt.Sprintf("cardinality analysis is disabled for the tenant: %v", tenantID), http.StatusBadRequest)
 			return
 		}
 
-		tenantMaxLimit := limits.CardinalityAnalysisMaxResults(tenantID)
+		tenantMaxLimit := limits.ForUser(tenantID).CardinalityAnalysisMaxResults
 		cardinalityRequest, err := cardinality.DecodeLabelNamesRequest(r, tenantMaxLimit)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -65,7 +65,7 @@ func LabelNamesCardinalityHandler(d Distributor, limits *validation.Overrides) h
 }
 
 // LabelValuesCardinalityHandler creates handler for label values cardinality endpoint.
-func LabelValuesCardinalityHandler(d Distributor, limits *validation.Overrides) http.Handler {
+func LabelValuesCardinalityHandler(d Distributor, limits *validation.LimitsOverrides) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		// Guarantee request's context is for a single tenant id
@@ -74,11 +74,11 @@ func LabelValuesCardinalityHandler(d Distributor, limits *validation.Overrides) 
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if !limits.CardinalityAnalysisEnabled(tenantID) {
+		if !limits.ForUser(tenantID).CardinalityAnalysisEnabled {
 			http.Error(w, fmt.Sprintf("cardinality analysis is disabled for the tenant: %v", tenantID), http.StatusBadRequest)
 			return
 		}
-		tenantMaxLimit := limits.CardinalityAnalysisMaxResults(tenantID)
+		tenantMaxLimit := limits.ForUser(tenantID).CardinalityAnalysisMaxResults
 		cardinalityRequest, err := cardinality.DecodeLabelValuesRequest(r, tenantMaxLimit)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -99,7 +99,7 @@ func LabelValuesCardinalityHandler(d Distributor, limits *validation.Overrides) 
 	})
 }
 
-func ActiveSeriesCardinalityHandler(d Distributor, limits *validation.Overrides, logger log.Logger) http.Handler {
+func ActiveSeriesCardinalityHandler(d Distributor, limits *validation.LimitsOverrides, logger log.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		// Guarantee request's context is for a single tenant id
@@ -109,7 +109,7 @@ func ActiveSeriesCardinalityHandler(d Distributor, limits *validation.Overrides,
 			return
 		}
 
-		if !limits.CardinalityAnalysisEnabled(tenantID) {
+		if !limits.ForUser(tenantID).CardinalityAnalysisEnabled {
 			http.Error(w, fmt.Sprintf("cardinality analysis is disabled for the tenant: %v", tenantID), http.StatusBadRequest)
 			return
 		}
@@ -201,7 +201,7 @@ func writeActiveSeriesFramedResponse(w http.ResponseWriter, series []labels.Labe
 	return nil
 }
 
-func ActiveNativeHistogramMetricsHandler(d Distributor, limits *validation.Overrides) http.Handler {
+func ActiveNativeHistogramMetricsHandler(d Distributor, limits *validation.LimitsOverrides) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		// Guarantee request's context is for a single tenant id
@@ -211,7 +211,7 @@ func ActiveNativeHistogramMetricsHandler(d Distributor, limits *validation.Overr
 			return
 		}
 
-		if !limits.CardinalityAnalysisEnabled(tenantID) {
+		if !limits.ForUser(tenantID).CardinalityAnalysisEnabled {
 			http.Error(w, fmt.Sprintf("cardinality analysis is disabled for the tenant: %v", tenantID), http.StatusBadRequest)
 			return
 		}

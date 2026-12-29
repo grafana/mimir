@@ -301,9 +301,8 @@ func (requestHintsCardinalityEstimator) EstimateSeriesCount(ctx context.Context,
 }
 
 type ShardingLimits interface {
-	QueryShardingTotalShards(userID string) int
-	QueryShardingMaxRegexpSizeBytes(userID string) int
-	QueryShardingMaxShardedQueries(userID string) int
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 func NewQuerySharder(
@@ -397,13 +396,13 @@ func (s *QuerySharder) shardQuery(ctx context.Context, expr parser.Expr, totalSh
 // getShardsForQuery calculates and return the number of shards that should be used to run the query.
 func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string, queryExpr parser.Expr, originalExpression string, timeRange types.QueryTimeRange, lookbackDelta time.Duration, requestedShardCount int, totalQueries int32, spanLog *spanlogger.SpanLogger) (int, error) {
 	// Check the default number of shards configured for the given tenant.
-	totalShards := validation.SmallestPositiveIntPerTenant(tenantIDs, s.limit.QueryShardingTotalShards)
+	totalShards := validation.SmallestPositiveIntPerTenant(tenantIDs, func(userID string) int { return s.limit.ForUser(userID).QueryShardingTotalShards })
 	if totalShards <= 1 {
 		return 1, nil
 	}
 
 	// Ensure there's no regexp matcher longer than the configured limit.
-	maxRegexpSizeBytes := validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, s.limit.QueryShardingMaxRegexpSizeBytes)
+	maxRegexpSizeBytes := validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, func(userID string) int { return s.limit.ForUser(userID).QueryShardingMaxRegexpSizeBytes })
 	if maxRegexpSizeBytes > 0 {
 		if longest := longestRegexpMatcherBytes(queryExpr); longest > maxRegexpSizeBytes {
 			spanLog.DebugLog(
@@ -472,7 +471,7 @@ func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string
 
 	// If total queries is provided through hints, then we adjust the number of shards for the query
 	// based on the configured max sharded queries limit.
-	if maxShardedQueries := validation.SmallestPositiveIntPerTenant(tenantIDs, s.limit.QueryShardingMaxShardedQueries); maxShardedQueries > 0 {
+	if maxShardedQueries := validation.SmallestPositiveIntPerTenant(tenantIDs, func(userID string) int { return s.limit.ForUser(userID).QueryShardingMaxShardedQueries }); maxShardedQueries > 0 {
 		prevTotalShards := totalShards
 		totalShards = max(1, min(totalShards, (maxShardedQueries/int(totalQueries))/numShardableLegs))
 

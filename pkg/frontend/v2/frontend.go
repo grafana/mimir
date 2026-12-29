@@ -138,8 +138,8 @@ func (cfg *Config) IsSchedulerConfigured() bool {
 }
 
 type Limits interface {
-	// QueryIngestersWithin returns the maximum lookback beyond which queries are not sent to ingester.
-	QueryIngestersWithin(user string) time.Duration
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 // Frontend implements GrpcRoundTripper. It queues HTTP requests,
@@ -1195,7 +1195,7 @@ func (f *Frontend) extractTouchedQueryComponentsForHTTPRequest(
 func (f *Frontend) queryComponentQueueDimensionFromTimeParams(
 	tenantIDs []string, queryStartUnixMs, queryEndUnixMs int64, now time.Time, useStrongConsistentReadQueue bool,
 ) []string {
-	longestQueryIngestersWithinWindow := validation.MaxDurationPerTenant(tenantIDs, f.limits.QueryIngestersWithin)
+	longestQueryIngestersWithinWindow := validation.MaxDurationPerTenant(tenantIDs, func(userID string) time.Duration { return f.limits.ForUser(userID).QueryIngestersWithin() })
 	shouldQueryIngesters := querier.ShouldQueryIngesters(
 		longestQueryIngestersWithinWindow, now, queryEndUnixMs,
 	)

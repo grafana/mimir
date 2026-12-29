@@ -1042,7 +1042,7 @@ func checkSearchLimit(ctx context.Context, req *searchRequest, maxLimit func(use
 }
 
 // SearchLabelNamesHandler returns the handler for GET/POST /api/v1/search/label_names.
-func SearchLabelNamesHandler(queryable storage.Queryable, querierCfg Config, limits *validation.Overrides) http.Handler {
+func SearchLabelNamesHandler(queryable storage.Queryable, querierCfg Config, limits *validation.LimitsOverrides) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !querierCfg.ExperimentalSearchAPIEnabled {
 			writeSearchFeatureDisabled(w)
@@ -1053,7 +1053,7 @@ func SearchLabelNamesHandler(queryable storage.Queryable, querierCfg Config, lim
 			writeSearchBadRequest(w, err)
 			return
 		}
-		if err := checkSearchLimit(r.Context(), req, limits.MaxSearchLimit); err != nil {
+		if err := checkSearchLimit(r.Context(), req, func(userID string) int { return limits.ForUser(userID).MaxSearchLimit }); err != nil {
 			writeSearchBadRequest(w, err)
 			return
 		}
@@ -1084,7 +1084,7 @@ func SearchLabelNamesHandler(queryable storage.Queryable, querierCfg Config, lim
 }
 
 // SearchLabelValuesHandler returns the handler for GET/POST /api/v1/search/label_values.
-func SearchLabelValuesHandler(queryable storage.Queryable, querierCfg Config, limits *validation.Overrides) http.Handler {
+func SearchLabelValuesHandler(queryable storage.Queryable, querierCfg Config, limits *validation.LimitsOverrides) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !querierCfg.ExperimentalSearchAPIEnabled {
 			writeSearchFeatureDisabled(w)
@@ -1095,7 +1095,7 @@ func SearchLabelValuesHandler(queryable storage.Queryable, querierCfg Config, li
 			writeSearchBadRequest(w, err)
 			return
 		}
-		if err := checkSearchLimit(r.Context(), req, limits.MaxSearchLimit); err != nil {
+		if err := checkSearchLimit(r.Context(), req, func(userID string) int { return limits.ForUser(userID).MaxSearchLimit }); err != nil {
 			writeSearchBadRequest(w, err)
 			return
 		}
@@ -1126,7 +1126,7 @@ func SearchLabelValuesHandler(queryable storage.Queryable, querierCfg Config, li
 }
 
 // SearchMetricNamesHandler returns the handler for /api/v1/search/metric_names.
-func SearchMetricNamesHandler(queryable storage.Queryable, querierCfg Config, limits *validation.Overrides, logger log.Logger) http.Handler {
+func SearchMetricNamesHandler(queryable storage.Queryable, querierCfg Config, limits *validation.LimitsOverrides, logger log.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !querierCfg.ExperimentalSearchAPIEnabled {
 			writeSearchFeatureDisabled(w)
@@ -1138,7 +1138,7 @@ func SearchMetricNamesHandler(queryable storage.Queryable, querierCfg Config, li
 			writeSearchBadRequest(w, err)
 			return
 		}
-		if err := checkSearchLimit(r.Context(), req, limits.MaxSearchLimit); err != nil {
+		if err := checkSearchLimit(r.Context(), req, func(userID string) int { return limits.ForUser(userID).MaxSearchLimit }); err != nil {
 			writeSearchBadRequest(w, err)
 			return
 		}
@@ -1216,7 +1216,7 @@ func newSearchMetricNameRecord(r storage.SearchResult) searchMetricNameRecord {
 // SearchMetadataHandler returns the handler for GET/POST /api/v1/search/metadata. Prometheus has no such endpoint.
 // It returns the metric names whose name and HELP text, searched together, match the search, with their metadata.
 // Only ingesters hold metric metadata, so it queries the distributor and not the queryable.
-func SearchMetadataHandler(distributor Distributor, querierCfg Config, limits *validation.Overrides, logger log.Logger) http.Handler {
+func SearchMetadataHandler(distributor Distributor, querierCfg Config, limits *validation.LimitsOverrides, logger log.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !querierCfg.ExperimentalSearchAPIEnabled {
 			writeSearchFeatureDisabled(w)
@@ -1236,7 +1236,7 @@ func SearchMetadataHandler(distributor Distributor, querierCfg Config, limits *v
 			writeSearchBadRequest(w, err)
 			return
 		}
-		if err := checkSearchLimit(ctx, req, limits.MaxSearchLimit); err != nil {
+		if err := checkSearchLimit(ctx, req, func(userID string) int { return limits.ForUser(userID).MaxSearchLimit }); err != nil {
 			writeSearchBadRequest(w, err)
 			return
 		}

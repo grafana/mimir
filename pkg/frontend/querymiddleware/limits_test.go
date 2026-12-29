@@ -366,7 +366,7 @@ func TestLimitsMiddleware_MaxQueryLookback_TenantFederation(t *testing.T) {
 
 	for testName, testData := range tests {
 		t.Run(testName, func(t *testing.T) {
-			limits := validation.NewOverrides(defaults, validation.NewMockTenantLimits(tenantLimits))
+			limits := validation.NewLimitsOverrides(defaults, validation.NewMockTenantLimits(tenantLimits))
 
 			middleware := newLimitsMiddleware(limits, log.NewNopLogger())
 
@@ -671,140 +671,9 @@ type multiTenantMockLimits struct {
 	byTenant map[string]mockLimits
 }
 
-func (m multiTenantMockLimits) MaxQueryLookback(userID string) time.Duration {
-	return m.byTenant[userID].maxQueryLookback
-}
-
-func (m multiTenantMockLimits) MaxQueryLength(userID string) time.Duration {
-	return m.byTenant[userID].maxQueryLength
-}
-
-func (m multiTenantMockLimits) MaxTotalQueryLength(userID string) time.Duration {
-	return m.byTenant[userID].maxTotalQueryLength
-}
-
-func (m multiTenantMockLimits) MaxQueryExpressionSizeBytes(userID string) int {
-	return m.byTenant[userID].maxQueryExpressionSizeBytes
-}
-
-func (m multiTenantMockLimits) MaxEstimatedMemoryConsumptionPerQuery(userID string) uint64 {
-	return m.byTenant[userID].maxEstimatedMemoryConsumptionPerQuery
-}
-
-func (m multiTenantMockLimits) MaxQueryParallelism(userID string) int {
-	return m.byTenant[userID].maxQueryParallelism
-}
-
-func (m multiTenantMockLimits) MaxCacheFreshness(userID string) time.Duration {
-	return m.byTenant[userID].maxCacheFreshness
-}
-
-func (m multiTenantMockLimits) QueryShardingTotalShards(userID string) int {
-	return m.byTenant[userID].totalShards
-}
-
-func (m multiTenantMockLimits) QueryShardingMaxShardedQueries(userID string) int {
-	return m.byTenant[userID].maxShardedQueries
-}
-
-func (m multiTenantMockLimits) CardinalityShardingMaxShardedQueries(userID string) int {
-	return m.byTenant[userID].cardinalityMaxShardedQueries
-}
-
-func (m multiTenantMockLimits) QueryShardingMaxRegexpSizeBytes(userID string) int {
-	return m.byTenant[userID].maxRegexpSizeBytes
-}
-
-func (m multiTenantMockLimits) CompactorSplitAndMergeShards(userID string) int {
-	return m.byTenant[userID].compactorShards
-}
-
-func (m multiTenantMockLimits) CompactorBlocksRetentionPeriod(userID string) time.Duration {
-	return m.byTenant[userID].compactorBlocksRetentionPeriod
-}
-
-func (m multiTenantMockLimits) OutOfOrderTimeWindow(userID string) time.Duration {
-	return m.byTenant[userID].outOfOrderTimeWindow
-}
-
-func (m multiTenantMockLimits) ResultsCacheTTL(userID string) time.Duration {
-	return m.byTenant[userID].resultsCacheTTL
-}
-
-func (m multiTenantMockLimits) ResultsCacheTTLForOutOfOrderTimeWindow(userID string) time.Duration {
-	return m.byTenant[userID].resultsCacheOutOfOrderWindowTTL
-}
-
-func (m multiTenantMockLimits) ResultsCacheTTLForCardinalityQuery(userID string) time.Duration {
-	return m.byTenant[userID].resultsCacheTTLForCardinalityQuery
-}
-
-func (m multiTenantMockLimits) ResultsCacheTTLForLabelsQuery(userID string) time.Duration {
-	return m.byTenant[userID].resultsCacheTTLForLabelsQuery
-}
-
-func (m multiTenantMockLimits) MetadataDefaultTimeRange(userID string) time.Duration {
-	return m.byTenant[userID].metadataDefaultTimeRange
-}
-
-func (m multiTenantMockLimits) ResultsCacheTTLForErrors(userID string) time.Duration {
-	return m.byTenant[userID].resultsCacheTTLForErrors
-}
-
-func (m multiTenantMockLimits) ResultsCacheForUnalignedQueryEnabled(userID string) bool {
-	return m.byTenant[userID].resultsCacheForUnalignedQueryEnabled
-}
-
-func (m multiTenantMockLimits) EnabledPromQLExperimentalFunctions(userID string) []string {
-	return m.byTenant[userID].enabledPromQLExperimentalFunctions
-}
-
-func (m multiTenantMockLimits) EnabledPromQLBinopFillModifiers(userID string) []string {
-	return m.byTenant[userID].enabledPromQLBinopFillModifiers
-}
-
-func (m multiTenantMockLimits) Prom2RangeCompat(userID string) bool {
-	return m.byTenant[userID].prom2RangeCompat
-}
-
-func (m multiTenantMockLimits) BlockedQueries(userID string) []validation.BlockedQuery {
-	return m.byTenant[userID].blockedQueries
-}
-
-func (m multiTenantMockLimits) LimitedQueries(userID string) []validation.LimitedQuery {
-	return m.byTenant[userID].limitedQueries
-}
-
-func (m multiTenantMockLimits) CreationGracePeriod(userID string) time.Duration {
-	return m.byTenant[userID].creationGracePeriod
-}
-
-func (m multiTenantMockLimits) NativeHistogramsIngestionEnabled(userID string) bool {
-	return m.byTenant[userID].nativeHistogramsIngestionEnabled
-}
-
-func (m multiTenantMockLimits) AlignQueriesWithStep(userID string) bool {
-	return m.byTenant[userID].alignQueriesWithStep
-}
-
-func (m multiTenantMockLimits) QueryIngestersWithin(userID string) time.Duration {
-	return m.byTenant[userID].queryIngestersWithin
-}
-
-func (m multiTenantMockLimits) IngestStorageReadConsistency(userID string) string {
-	return m.byTenant[userID].ingestStorageReadConsistency
-}
-
-func (m multiTenantMockLimits) BlockedRequests(userID string) []validation.BlockedRequest {
-	return m.byTenant[userID].blockedRequests
-}
-
-func (m multiTenantMockLimits) SubquerySpinOffEnabled(userID string) bool {
-	return m.byTenant[userID].subquerySpinOffEnabled
-}
-
-func (m multiTenantMockLimits) LabelsQueryOptimizerEnabled(userID string) bool {
-	return m.byTenant[userID].labelsQueryOptimizerEnabled
+func (m multiTenantMockLimits) ForUser(userID string) validation.EffectiveLimits {
+	l := m.byTenant[userID].rawLimits()
+	return validation.NewEffectiveLimits(l, l)
 }
 
 type mockLimits struct {
@@ -844,142 +713,54 @@ type mockLimits struct {
 	labelsQueryOptimizerEnabled           bool
 }
 
-func (m mockLimits) MaxQueryLookback(string) time.Duration {
-	return m.maxQueryLookback
-}
-
-func (m mockLimits) MaxTotalQueryLength(string) time.Duration {
-	if m.maxTotalQueryLength == time.Duration(0) {
-		return m.maxQueryLength
+func (m mockLimits) ForUser(string) validation.EffectiveLimits {
+	l := m.rawLimits()
+	if l.MaxTotalQueryLength == 0 {
+		l.MaxTotalQueryLength = model.Duration(m.maxQueryLength)
 	}
-	return m.maxTotalQueryLength
-}
-
-func (m mockLimits) MaxQueryExpressionSizeBytes(string) int {
-	return m.maxQueryExpressionSizeBytes
-}
-
-func (m mockLimits) MaxEstimatedMemoryConsumptionPerQuery(string) uint64 {
-	return m.maxEstimatedMemoryConsumptionPerQuery
-}
-
-func (m mockLimits) MaxQueryParallelism(string) int {
-	if m.maxQueryParallelism == 0 {
-		return 14 // Flag default.
+	if l.MaxQueryParallelism == 0 {
+		l.MaxQueryParallelism = 14 // Flag default.
 	}
-	return m.maxQueryParallelism
+	return validation.NewEffectiveLimits(l, l)
 }
 
-func (m mockLimits) MaxCacheFreshness(string) time.Duration {
-	return m.maxCacheFreshness
-}
-
-func (m mockLimits) QueryShardingTotalShards(string) int {
-	return m.totalShards
-}
-
-func (m mockLimits) QueryShardingMaxShardedQueries(string) int {
-	return m.maxShardedQueries
-}
-
-func (m mockLimits) QueryShardingMaxRegexpSizeBytes(string) int {
-	return m.maxRegexpSizeBytes
-}
-
-func (m mockLimits) CardinalityShardingMaxShardedQueries(string) int {
-	return m.cardinalityMaxShardedQueries
-}
-
-func (m mockLimits) CompactorSplitAndMergeShards(string) int {
-	return m.compactorShards
-}
-
-func (m mockLimits) CompactorBlocksRetentionPeriod(string) time.Duration {
-	return m.compactorBlocksRetentionPeriod
-}
-
-func (m mockLimits) OutOfOrderTimeWindow(string) time.Duration {
-	return m.outOfOrderTimeWindow
-}
-
-func (m mockLimits) ResultsCacheTTL(string) time.Duration {
-	return m.resultsCacheTTL
-}
-
-func (m mockLimits) ResultsCacheTTLForOutOfOrderTimeWindow(string) time.Duration {
-	return m.resultsCacheOutOfOrderWindowTTL
-}
-
-func (m mockLimits) ResultsCacheTTLForErrors(string) time.Duration {
-	return m.resultsCacheTTLForErrors
-}
-
-func (m mockLimits) ResultsCacheTTLForCardinalityQuery(string) time.Duration {
-	return m.resultsCacheTTLForCardinalityQuery
-}
-
-func (m mockLimits) BlockedQueries(string) []validation.BlockedQuery {
-	return m.blockedQueries
-}
-
-func (m mockLimits) LimitedQueries(userID string) []validation.LimitedQuery {
-	return m.limitedQueries
-}
-
-func (m mockLimits) ResultsCacheTTLForLabelsQuery(string) time.Duration {
-	return m.resultsCacheTTLForLabelsQuery
-}
-
-func (m mockLimits) MetadataDefaultTimeRange(string) time.Duration {
-	return m.metadataDefaultTimeRange
-}
-
-func (m mockLimits) ResultsCacheForUnalignedQueryEnabled(string) bool {
-	return m.resultsCacheForUnalignedQueryEnabled
-}
-
-func (m mockLimits) EnabledPromQLExperimentalFunctions(string) []string {
-	return m.enabledPromQLExperimentalFunctions
-}
-
-func (m mockLimits) EnabledPromQLBinopFillModifiers(string) []string {
-	return m.enabledPromQLBinopFillModifiers
-}
-
-func (m mockLimits) Prom2RangeCompat(string) bool {
-	return m.prom2RangeCompat
-}
-
-func (m mockLimits) CreationGracePeriod(string) time.Duration {
-	return m.creationGracePeriod
-}
-
-func (m mockLimits) NativeHistogramsIngestionEnabled(string) bool {
-	return m.nativeHistogramsIngestionEnabled
-}
-
-func (m mockLimits) AlignQueriesWithStep(string) bool {
-	return m.alignQueriesWithStep
-}
-
-func (m mockLimits) QueryIngestersWithin(string) time.Duration {
-	return m.queryIngestersWithin
-}
-
-func (m mockLimits) IngestStorageReadConsistency(string) string {
-	return m.ingestStorageReadConsistency
-}
-
-func (m mockLimits) BlockedRequests(string) []validation.BlockedRequest {
-	return m.blockedRequests
-}
-
-func (m mockLimits) SubquerySpinOffEnabled(string) bool {
-	return m.subquerySpinOffEnabled
-}
-
-func (m mockLimits) LabelsQueryOptimizerEnabled(string) bool {
-	return m.labelsQueryOptimizerEnabled
+// rawLimits returns the limits as set in the mock, without the defaults that ForUser adds.
+func (m mockLimits) rawLimits() *validation.Limits {
+	return &validation.Limits{
+		MaxQueryLookback:                       model.Duration(m.maxQueryLookback),
+		MaxTotalQueryLength:                    model.Duration(m.maxTotalQueryLength),
+		MaxQueryExpressionSizeBytes:            m.maxQueryExpressionSizeBytes,
+		MaxEstimatedMemoryConsumptionPerQuery:  m.maxEstimatedMemoryConsumptionPerQuery,
+		MaxCacheFreshness:                      model.Duration(m.maxCacheFreshness),
+		MaxQueryParallelism:                    m.maxQueryParallelism,
+		QueryShardingMaxShardedQueries:         m.maxShardedQueries,
+		CardinalityShardingMaxShardedQueries:   m.cardinalityMaxShardedQueries,
+		QueryShardingMaxRegexpSizeBytes:        m.maxRegexpSizeBytes,
+		QueryShardingTotalShards:               m.totalShards,
+		CompactorSplitAndMergeShards:           m.compactorShards,
+		CompactorBlocksRetentionPeriod:         model.Duration(m.compactorBlocksRetentionPeriod),
+		OutOfOrderTimeWindow:                   model.Duration(m.outOfOrderTimeWindow),
+		CreationGracePeriod:                    model.Duration(m.creationGracePeriod),
+		NativeHistogramsIngestionEnabled:       m.nativeHistogramsIngestionEnabled,
+		ResultsCacheTTL:                        model.Duration(m.resultsCacheTTL),
+		ResultsCacheTTLForOutOfOrderTimeWindow: model.Duration(m.resultsCacheOutOfOrderWindowTTL),
+		ResultsCacheTTLForCardinalityQuery:     model.Duration(m.resultsCacheTTLForCardinalityQuery),
+		ResultsCacheTTLForLabelsQuery:          model.Duration(m.resultsCacheTTLForLabelsQuery),
+		MetadataDefaultTimeRange:               model.Duration(m.metadataDefaultTimeRange),
+		ResultsCacheTTLForErrors:               model.Duration(m.resultsCacheTTLForErrors),
+		ResultsCacheForUnalignedQueryEnabled:   m.resultsCacheForUnalignedQueryEnabled,
+		EnabledPromQLExperimentalFunctions:     m.enabledPromQLExperimentalFunctions,
+		EnabledPromQLBinopFillModifiers:        m.enabledPromQLBinopFillModifiers,
+		Prom2RangeCompat:                       m.prom2RangeCompat,
+		BlockedQueries:                         m.blockedQueries,
+		LimitedQueries:                         m.limitedQueries,
+		BlockedRequests:                        m.blockedRequests,
+		AlignQueriesWithStep:                   m.alignQueriesWithStep,
+		QueryIngestersWithin:                   model.Duration(m.queryIngestersWithin),
+		IngestStorageReadConsistency:           m.ingestStorageReadConsistency,
+		SubquerySpinOffEnabled:                 m.subquerySpinOffEnabled,
+		LabelsQueryOptimizerEnabled:            m.labelsQueryOptimizerEnabled,
+	}
 }
 
 // mockQueryLimits implements QueryLimitsProvider

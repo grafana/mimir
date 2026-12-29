@@ -65,7 +65,7 @@ func Handler(
 	sourceIPs *middleware.SourceIPExtractor,
 	allowSkipLabelNameValidation bool,
 	allowSkipLabelCountValidation bool,
-	limits *validation.Overrides,
+	limits *validation.LimitsOverrides,
 	retryCfg retryafter.Config,
 	push PushFunc,
 	pushMetrics *PushMetrics,
@@ -123,7 +123,7 @@ func handler(
 	sourceIPs *middleware.SourceIPExtractor,
 	allowSkipLabelNameValidation bool,
 	allowSkipLabelCountValidation bool,
-	limits *validation.Overrides,
+	limits *validation.LimitsOverrides,
 	retryCfg retryafter.Config,
 	push PushFunc,
 	logger log.Logger,
@@ -160,7 +160,7 @@ func handler(
 			}
 
 			// userID might be empty if none was in the ctx, in this case just use the default setting.
-			if limits.MaxGlobalExemplarsPerUser(userID) == 0 {
+			if limits.ForUser(userID).MaxGlobalExemplarsPerUser == 0 {
 				// The user is not allowed to send exemplars, so there is no need to unmarshal them.
 				// Optimization to avoid the allocations required for unmarshaling exemplars.
 				req.SkipUnmarshalingExemplars = true

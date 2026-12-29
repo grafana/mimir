@@ -129,9 +129,9 @@ func (s *splitAndCacheMiddleware) Do(ctx context.Context, req MetricsQueryReques
 	defer s.memoryConsumptionTrackerFactory.Deregister(memoryTracker)
 
 	isCacheEnabled := s.cacheEnabled && (s.shouldCacheReq == nil || s.shouldCacheReq(req))
-	maxCacheFreshness := validation.MaxDurationPerTenant(tenantIDs, s.limits.MaxCacheFreshness)
+	maxCacheFreshness := validation.MaxDurationPerTenant(tenantIDs, func(userID string) time.Duration { return s.limits.ForUser(userID).MaxCacheFreshness() })
 	maxCacheTime := int64(model.Now().Add(-maxCacheFreshness))
-	cacheUnalignedRequests := validation.AllTrueBooleansPerTenant(tenantIDs, s.limits.ResultsCacheForUnalignedQueryEnabled)
+	cacheUnalignedRequests := validation.AllTrueBooleansPerTenant(tenantIDs, func(userID string) bool { return s.limits.ForUser(userID).ResultsCacheForUnalignedQueryEnabled })
 
 	// Split the input requests by the configured interval (eg. day).
 	// Returns the input request if splitting is disabled.
@@ -457,9 +457,11 @@ func (s *splitAndCacheMiddleware) fetchCacheExtents(ctx context.Context, now tim
 }
 
 func (s *splitAndCacheMiddleware) getCacheOptions(tenantIDs []string) (ttl, ttlInOOO, oooWindow time.Duration) {
-	ttl = validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, s.limits.ResultsCacheTTL)
-	ttlInOOO = validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, s.limits.ResultsCacheTTLForOutOfOrderTimeWindow)
-	oooWindow = validation.MaxDurationPerTenant(tenantIDs, s.limits.OutOfOrderTimeWindow)
+	ttl = validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, func(userID string) time.Duration { return s.limits.ForUser(userID).ResultsCacheTTL() })
+	ttlInOOO = validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, func(userID string) time.Duration {
+		return s.limits.ForUser(userID).ResultsCacheTTLForOutOfOrderTimeWindow()
+	})
+	oooWindow = validation.MaxDurationPerTenant(tenantIDs, func(userID string) time.Duration { return s.limits.ForUser(userID).OutOfOrderTimeWindow() })
 	return
 }
 

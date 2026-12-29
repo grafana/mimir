@@ -38,7 +38,7 @@ func (q *distributorQuerier) SearchLabelNames(
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
-	queryIngestersWithin := q.cfgProvider.QueryIngestersWithin(tenantID)
+	queryIngestersWithin := q.cfgProvider.ForUser(tenantID).QueryIngestersWithin()
 
 	if !ShouldQueryIngesters(queryIngestersWithin, time.Now(), q.maxt) {
 		spanLog.DebugLog("msg", "not querying ingesters; query time range ends before the query-ingesters-within limit")
@@ -66,7 +66,7 @@ func (q *distributorQuerier) SearchLabelValues(
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
-	queryIngestersWithin := q.cfgProvider.QueryIngestersWithin(tenantID)
+	queryIngestersWithin := q.cfgProvider.ForUser(tenantID).QueryIngestersWithin()
 
 	if !ShouldQueryIngesters(queryIngestersWithin, time.Now(), q.maxt) {
 		spanLog.DebugLog("msg", "not querying ingesters; query time range ends before the query-ingesters-within limit")

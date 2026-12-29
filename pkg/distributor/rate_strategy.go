@@ -28,7 +28,7 @@ type ReadLifecycler interface {
 }
 
 type globalIngestionStrategyWithBurstFactor struct {
-	limits    *validation.Overrides
+	limits    *validation.LimitsOverrides
 	ring      ReadLifecycler
 	zoneAware bool
 }
@@ -43,7 +43,7 @@ type globalIngestionStrategyWithBurstFactor struct {
 // zone might differ. Therefore, the effective limit is first divided by zones
 // and then by number of healthy instances, i.e.:
 // limit = maxRate / healthyInstancesInZone / ringZones
-func newGlobalRateStrategyWithBurstFactor(limits *validation.Overrides, ring ReadLifecycler, zoneAware bool) limiter.RateLimiterStrategy {
+func newGlobalRateStrategyWithBurstFactor(limits *validation.LimitsOverrides, ring ReadLifecycler, zoneAware bool) limiter.RateLimiterStrategy {
 	return &globalIngestionStrategyWithBurstFactor{
 		limits:    limits,
 		ring:      ring,
@@ -52,7 +52,7 @@ func newGlobalRateStrategyWithBurstFactor(limits *validation.Overrides, ring Rea
 }
 
 func (s *globalIngestionStrategyWithBurstFactor) Limit(limitsKey string) float64 {
-	limit := s.limits.IngestionRate(limitsKey)
+	limit := s.limits.ForLimitsKey(limitsKey).IngestionRate
 	var numDistributorsInZone, ringZones int
 	if s.zoneAware {
 		numDistributorsInZone = s.ring.HealthyInstancesInZoneCount()
@@ -68,7 +68,7 @@ func (s *globalIngestionStrategyWithBurstFactor) Limit(limitsKey string) float64
 }
 
 func (s *globalIngestionStrategyWithBurstFactor) Burst(limitsKey string) int {
-	burstFactor := s.limits.IngestionBurstFactor(limitsKey)
+	burstFactor := s.limits.ForLimitsKey(limitsKey).IngestionBurstFactor()
 	if burstFactor > 0 {
 		limit := s.Limit(limitsKey)
 		burstByFactor := burstFactor * limit
@@ -78,7 +78,7 @@ func (s *globalIngestionStrategyWithBurstFactor) Burst(limitsKey string) int {
 		}
 		return int(math.Ceil(burstByFactor))
 	}
-	return s.limits.IngestionBurstSize(limitsKey)
+	return s.limits.ForLimitsKey(limitsKey).IngestionBurstSize
 }
 
 type globalStrategy struct {
@@ -114,28 +114,28 @@ func (s *globalStrategy) Burst(tenantID string) int {
 }
 
 type requestRateStrategy struct {
-	limits *validation.Overrides
+	limits *validation.LimitsOverrides
 }
 
-func newRequestRateStrategy(limits *validation.Overrides) limiter.RateLimiterStrategy {
+func newRequestRateStrategy(limits *validation.LimitsOverrides) limiter.RateLimiterStrategy {
 	return &requestRateStrategy{
 		limits: limits,
 	}
 }
 
 func (s *requestRateStrategy) Limit(tenantID string) float64 {
-	if lm := s.limits.RequestRate(tenantID); lm > 0 {
+	if lm := s.limits.ForUser(tenantID).RequestRate; lm > 0 {
 		return lm
 	}
 	return float64(rate.Inf)
 }
 
 func (s *requestRateStrategy) Burst(tenantID string) int {
-	if s.limits.RequestRate(tenantID) <= 0 {
+	if s.limits.ForUser(tenantID).RequestRate <= 0 {
 		// Burst is ignored when limit = rate.Inf
 		return 0
 	}
-	if lm := s.limits.RequestBurstSize(tenantID); lm > 0 {
+	if lm := s.limits.ForUser(tenantID).RequestBurstSize; lm > 0 {
 		return lm
 	}
 	return math.MaxInt

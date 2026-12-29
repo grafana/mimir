@@ -18,7 +18,6 @@ import (
 	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/notifier"
@@ -31,7 +30,6 @@ import (
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/querier"
 	querier_stats "github.com/grafana/mimir/pkg/querier/stats"
-	notifierCfg "github.com/grafana/mimir/pkg/ruler/notifier"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/globalerror"
 	"github.com/grafana/mimir/pkg/util/limiter"
@@ -197,21 +195,10 @@ func (t *NoopAppendable) AppenderV2(_ context.Context) storage.AppenderV2 {
 
 // RulesLimits defines limits used by Ruler.
 type RulesLimits interface {
-	RulerEvaluationDelay(userID string) time.Duration
-	RulerEvaluationConsistencyMaxDelay(userID string) time.Duration
-	RulerTenantShardSize(userID string) int
-	RulerMaxRuleGroupsPerTenant(userID, namespace string) int
-	RulerMaxRuleGroupsPerTenantByNamespaceConfigured(userID, namespace string) bool
-	RulerMaxRulesPerRuleGroup(userID, namespace string) int
-	RulerRecordingRulesEvaluationEnabled(userID string) bool
-	RulerAlertingRulesEvaluationEnabled(userID string) bool
-	RulerSyncRulesOnChangesEnabled(userID string) bool
-	RulerProtectedNamespaces(userID string) []string
-	RulerMaxIndependentRuleEvaluationConcurrencyPerTenant(userID string) int64
-	RulerAlertmanagerClientConfig(userID string) notifierCfg.AlertmanagerClientConfig
-	RulerMinRuleEvaluationInterval(userID string) time.Duration
-	RulerMaxRuleEvaluationResults(userID string) int
-	NameValidationScheme(userID string) model.ValidationScheme
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
+	// ForLimitsKey returns the limits of a limits key: a tenant ID, optionally with metadata.
+	ForLimitsKey(limitsKey string) validation.EffectiveLimits
 }
 
 // EngineQueryFunc returns a rules.QueryFunc that executes instant PromQL
@@ -493,7 +480,7 @@ func DefaultTenantManagerFactory(
 			DefaultRuleQueryOffset: func() time.Duration {
 				// Delay the evaluation of all rules by a set interval to give a buffer
 				// to metric that haven't been forwarded to Mimir yet.
-				return overrides.RulerEvaluationDelay(userID)
+				return overrides.ForUser(userID).RulerEvaluationDelay()
 			},
 			RuleConcurrencyController:           concurrencyController.NewTenantConcurrencyControllerFor(userID),
 			OperatorControllableErrorClassifier: NewRulerErrorClassifier(remoteQuerier),

@@ -531,7 +531,7 @@ func (i *Ingester) QueryStream(req *client.QueryRequest, stream client.Ingester_
 	// the requested from/through range. PromQL engine can handle it.
 	selectHints = configSelectHintsWithDisabledTrimming(selectHints)
 
-	unordered := i.limits.OutOfOrderTimeWindow(db.userID) > 0
+	unordered := i.limits.ForUser(db.userID).OutOfOrderTimeWindow() > 0
 	stats, err := db.engine().queryStream(selectHints, matchers, unordered, req.StreamingChunksBatchSize, stream)
 	if err != nil {
 		return err
@@ -826,7 +826,7 @@ func (i *Ingester) enforceReadConsistency(ctx context.Context, tenantID string) 
 	if c, ok := api.ReadConsistencyLevelFromContext(ctx); ok {
 		level = c
 	} else {
-		level = i.limits.IngestStorageReadConsistency(tenantID)
+		level = i.limits.ForUser(tenantID).IngestStorageReadConsistency
 	}
 
 	spanLog := spanlogger.FromContext(ctx, i.logger)

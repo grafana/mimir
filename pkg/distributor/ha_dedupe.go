@@ -39,7 +39,7 @@ func (d *Distributor) prePushHaDedupeMiddleware(next PushFunc) PushFunc {
 			return err
 		}
 
-		if len(req.Timeseries) == 0 || !d.limits.AcceptHASamples(userID) {
+		if len(req.Timeseries) == 0 || !d.limits.ForUser(userID).AcceptHASamples {
 			return next(ctx, pushReq)
 		}
 
@@ -49,8 +49,8 @@ func (d *Distributor) prePushHaDedupeMiddleware(next PushFunc) PushFunc {
 			return next(ctx, pushReq)
 		}
 
-		haReplicaLabel := d.limits.HAReplicaLabel(userID)
-		haClusterLabel := d.limits.HAClusterLabel(userID)
+		haReplicaLabel := d.limits.ForUser(userID).HAReplicaLabel
+		haClusterLabel := d.limits.ForUser(userID).HAClusterLabel
 
 		now := time.Now()
 		group := d.activeGroups.UpdateActiveGroupTimestamp(userID, validation.GroupLabel(d.limits, userID, req.Timeseries), now)
@@ -61,7 +61,7 @@ func (d *Distributor) prePushHaDedupeMiddleware(next PushFunc) PushFunc {
 
 // haDedupeStrategy returns the HA dedupe strategy configured for the given tenant.
 func (d *Distributor) haDedupeStrategy(userID string) haDedupeStrategy {
-	if d.limits.HATrackerPerSampleDedupe(userID) {
+	if d.limits.ForUser(userID).HATrackerPerSampleDedupe {
 		return d.perSample
 	}
 	return d.perRequest

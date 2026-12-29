@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -30,6 +31,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/model"
 	prom_tsdb "github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/stretchr/testify/assert"
@@ -830,7 +832,7 @@ func TestBlocksCleaner_ShouldCleanUpFilesWhenNoMoreBlocksRemain(t *testing.T) {
 }
 
 func TestBlocksCleaner_ShouldRemovePartialBlocksOutsideDelayPeriod(t *testing.T) {
-	bucketClient, _ := mimir_testutil.PrepareFilesystemBucket(t)
+	bucketClient, bucketDir := mimir_testutil.PrepareFilesystemBucket(t)
 	bucketClient = block.BucketWithGlobalMarkers(bucketClient)
 
 	now := time.Now()
@@ -869,9 +871,10 @@ func TestBlocksCleaner_ShouldRemovePartialBlocksOutsideDelayPeriod(t *testing.T)
 	checkBlock(t, "user-1", bucketClient, block1, false, false)
 	checkBlock(t, "user-1", bucketClient, block2, true, false)
 
-	// Test that partial block does get marked for deletion
-	// The delay time must be very short since these temporary files were just created
-	cfgProvider.userPartialBlockDelay["user-1"] = 1 * time.Nanosecond
+	// Test that partial block does get marked for deletion. The delay can't be shorter than
+	// the minimum, so the files of the partial block are backdated.
+	backdateBlockFiles(t, bucketDir, "user-1", block1, now.Add(-2*validation.MinCompactorPartialBlockDeletionDelay))
+	cfgProvider.userPartialBlockDelay["user-1"] = validation.MinCompactorPartialBlockDeletionDelay
 
 	require.NoError(t, cleaner.cleanUser(ctx, "user-1", logger))
 
@@ -900,7 +903,7 @@ func TestBlocksCleaner_ShouldRemovePartialBlocksOutsideDelayPeriod(t *testing.T)
 func TestBlocksCleaner_ShouldRemovePartiallyDeletedBlocksWithMarkerOutsideDelayPeriod(t *testing.T) {
 
 	deletionDelay := time.Hour
-	parentClient, _ := mimir_testutil.PrepareFilesystemBucket(t)
+	parentClient, bucketDir := mimir_testutil.PrepareFilesystemBucket(t)
 	bucketClient := block.BucketWithGlobalMarkers(parentClient)
 
 	now := time.Now()
@@ -920,7 +923,9 @@ func TestBlocksCleaner_ShouldRemovePartiallyDeletedBlocksWithMarkerOutsideDelayP
 	logger := test.NewTestingLogger(t)
 	reg := prometheus.NewPedanticRegistry()
 	cfgProvider := newMockConfigProvider()
-	cfgProvider.userPartialBlockDelay["user-1"] = 1 * time.Nanosecond
+	// The delay can't be shorter than the minimum, so the files of the block are backdated.
+	backdateBlockFiles(t, bucketDir, "user-1", block1, now.Add(-2*validation.MinCompactorPartialBlockDeletionDelay))
+	cfgProvider.userPartialBlockDelay["user-1"] = validation.MinCompactorPartialBlockDeletionDelay
 
 	makeInconsistentBlockDeletionMarkers := func(cl objstore.Bucket, user string, blockID ulid.ULID) {
 		err := cl.Delete(ctx, path.Join(user, blockID.String(), block.DeletionMarkFilename))
@@ -2034,6 +2039,17 @@ func (b *hookedBucket) Iter(ctx context.Context, dir string, f func(string) erro
 	return next()
 }
 
+// backdateBlockFiles sets the modification time of the files of a block in a filesystem bucket.
+func backdateBlockFiles(t *testing.T, bucketDir, user string, blockID ulid.ULID, modTime time.Time) {
+	t.Helper()
+	require.NoError(t, filepath.WalkDir(filepath.Join(bucketDir, user, blockID.String()), func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		return os.Chtimes(path, modTime, modTime)
+	}))
+}
+
 func tsOffset(dt time.Time, hours int) int64 {
 	return dt.Add(time.Duration(hours)*time.Hour).Unix() * 1000
 }
@@ -2137,92 +2153,40 @@ func newMockConfigProvider() *mockConfigProvider {
 	}
 }
 
-func (m *mockConfigProvider) CompactorBlocksRetentionPeriod(user string) time.Duration {
-	if result, ok := m.userRetentionPeriods[user]; ok {
-		return result
+func (m *mockConfigProvider) ForUser(user string) validation.EffectiveLimits {
+	l := &validation.Limits{
+		CompactorBlocksRetentionPeriod:        model.Duration(m.userRetentionPeriods[user]),
+		CompactorSplitAndMergeShards:          m.splitAndMergeShards[user],
+		CompactorOOOSplitAndMergeShards:       m.oooSplitAndMergeShards[user],
+		CompactorSplitGroups:                  m.splitGroups[user],
+		CompactorTenantShardSize:              m.instancesShardSize[user],
+		CompactorBlockUploadEnabled:           m.blockUploadEnabled[user],
+		CompactorBlockUploadValidationEnabled: m.blockUploadValidationEnabled[user],
+		CompactorBlockUploadVerifyChunks:      m.verifyChunks[user],
+		CompactorBlockUploadMaxBlockSizeBytes: m.blockUploadMaxBlockSizeBytes[user],
+		CompactorMaxLookback:                  model.Duration(m.maxLookback[user]),
+		CompactorMaxPerBlockUploadConcurrency: 1,
+		CompactorPartialBlockDeletionDelay:    model.Duration(m.userPartialBlockDelay[user]),
 	}
-	return 0
-}
 
-func (m *mockConfigProvider) CompactorSplitAndMergeShards(user string) int {
-	if result, ok := m.splitAndMergeShards[user]; ok {
-		return result
+	if result, ok := m.maxPerBlockUploadConcurrency[user]; ok {
+		l.CompactorMaxPerBlockUploadConcurrency = result
 	}
-	return 0
-}
 
-func (m *mockConfigProvider) CompactorOOOSplitAndMergeShards(user string) int {
-	if result, ok := m.oooSplitAndMergeShards[user]; ok {
-		return result
+	// EffectiveLimits.CompactorPartialBlockDeletionDelay reports delays below the minimum as invalid.
+	if m.userPartialBlockDelayInvalid[user] {
+		l.CompactorPartialBlockDeletionDelay = model.Duration(time.Nanosecond)
 	}
-	return m.CompactorSplitAndMergeShards(user)
-}
 
-func (m *mockConfigProvider) CompactorSplitGroups(user string) int {
-	if result, ok := m.splitGroups[user]; ok {
-		return result
+	if enc, ok := m.floatChunkEncodings[user]; ok {
+		for _, value := range validation.FloatChunkEncodingValues {
+			if validation.ParseFloatChunkEncoding(value) == enc {
+				l.FloatChunkEncoding = value
+			}
+		}
 	}
-	return 0
-}
 
-func (m *mockConfigProvider) CompactorTenantShardSize(user string) int {
-	if result, ok := m.instancesShardSize[user]; ok {
-		return result
-	}
-	return 0
-}
-
-func (m *mockConfigProvider) CompactorBlockUploadEnabled(tenantID string) bool {
-	return m.blockUploadEnabled[tenantID]
-}
-
-func (m *mockConfigProvider) CompactorBlockUploadValidationEnabled(tenantID string) bool {
-	return m.blockUploadValidationEnabled[tenantID]
-}
-
-func (m *mockConfigProvider) CompactorPartialBlockDeletionDelay(user string) (time.Duration, bool) {
-	return m.userPartialBlockDelay[user], !m.userPartialBlockDelayInvalid[user]
-}
-
-func (m *mockConfigProvider) CompactorBlockUploadVerifyChunks(tenantID string) bool {
-	return m.verifyChunks[tenantID]
-}
-
-func (m *mockConfigProvider) CompactorBlockUploadMaxBlockSizeBytes(user string) int64 {
-	return m.blockUploadMaxBlockSizeBytes[user]
-}
-
-func (m *mockConfigProvider) FloatChunkEncoding(userID string) chunkenc.Encoding {
-	if result, ok := m.floatChunkEncodings[userID]; ok {
-		return result
-	}
-	return validation.ParseFloatChunkEncoding(validation.DefaultFloatChunkEncodingValue)
-}
-
-func (m *mockConfigProvider) S3SSEType(string) string {
-	return ""
-}
-
-func (m *mockConfigProvider) S3SSEKMSKeyID(string) string {
-	return ""
-}
-
-func (m *mockConfigProvider) S3SSEKMSEncryptionContext(string) string {
-	return ""
-}
-
-func (m *mockConfigProvider) CompactorMaxPerBlockUploadConcurrency(userID string) int {
-	if result, ok := m.maxPerBlockUploadConcurrency[userID]; ok {
-		return result
-	}
-	return 1
-}
-
-func (m *mockConfigProvider) CompactorMaxLookback(user string) time.Duration {
-	if result, ok := m.maxLookback[user]; ok {
-		return result
-	}
-	return 0
+	return validation.NewEffectiveLimits(l, l)
 }
 
 func (c *BlocksCleaner) runCleanupWithErr(ctx context.Context) error {

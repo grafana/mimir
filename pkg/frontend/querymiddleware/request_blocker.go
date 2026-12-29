@@ -50,7 +50,7 @@ func (rb *requestBlocker) isBlocked(r *http.Request) error {
 	}
 
 	for _, tenant := range tenants {
-		blockedRequests := rb.limits.BlockedRequests(tenant)
+		blockedRequests := rb.limits.ForUser(tenant).BlockedRequests()
 
 		for _, blockedRequest := range blockedRequests {
 			if blockedPath := blockedRequest.Path; blockedPath != "" && blockedPath != r.URL.Path {

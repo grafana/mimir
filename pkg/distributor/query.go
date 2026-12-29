@@ -138,7 +138,7 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, fr
 		// that have been inactive for longer than the lookback period.
 		shardSize := 0
 		if d.cfg.ShuffleShardingEnabled {
-			shardSize = d.limits.IngestionPartitionsTenantShardSize(userID)
+			shardSize = d.limits.ForUser(userID).IngestionPartitionsTenantShardSize
 		}
 
 		lookbackPeriod := d.partitionsLookbackPeriod(userID)
@@ -178,7 +178,7 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, fr
 	}
 
 	// Lookup ingesters ring because ingest storage is disabled.
-	shardSize := d.limits.IngestionTenantShardSize(userID)
+	shardSize := d.limits.ForUser(userID).IngestionTenantShardSize
 	r := d.ingestersRing
 
 	// If tenant uses shuffle sharding, we should only query ingesters which are part of the tenant's subring.
@@ -201,7 +201,7 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, fr
 //   - 0 means unbounded, so it only tightens the bound when set and below the lookback period.
 func (d *Distributor) partitionsLookbackPeriod(userID string) time.Duration {
 	lookbackPeriod := d.cfg.IngestersLookbackPeriod
-	if queryIngestersWithin := d.limits.QueryIngestersWithin(userID); queryIngestersWithin > 0 && queryIngestersWithin < lookbackPeriod {
+	if queryIngestersWithin := d.limits.ForUser(userID).QueryIngestersWithin(); queryIngestersWithin > 0 && queryIngestersWithin < lookbackPeriod {
 		lookbackPeriod = queryIngestersWithin
 	}
 	return lookbackPeriod
@@ -219,7 +219,7 @@ func (d *Distributor) readCompartmentsForQuery(userID string, from, to model.Tim
 	// The ingesters reject samples after now + the creation grace period, so the compartment epochs
 	// that start after it have no samples yet. Without this limit, a query without a time range,
 	// which passes model.Latest, would also read their compartments.
-	maxT = min(maxT, now.Add(d.limits.CreationGracePeriod(userID)).UnixMilli())
+	maxT = min(maxT, now.Add(d.limits.ForUser(userID).CreationGracePeriod()).UnixMilli())
 	return d.compartmentQueryRouters().CompartmentsForMatchers(userID, minT, maxT, matchers)
 }
 

@@ -119,7 +119,7 @@ func main() {
 	}()
 
 	// Create the usage-tracker client.
-	stubLimits := validation.NewOverrides(validation.Limits{}, validation.NewMockTenantLimits(nil))
+	stubLimits := validation.NewLimitsOverrides(validation.Limits{}, validation.NewMockTenantLimits(nil))
 	client := usagetrackerclient.NewUsageTrackerClient("load-generator", cfg.Client, partitionRing, instanceRing, stubLimits, logger, prometheus.DefaultRegisterer, &noOpUsageTrackerRejectionObserver{})
 	assertNoError(services.StartAndAwaitRunning(ctx, client))
 

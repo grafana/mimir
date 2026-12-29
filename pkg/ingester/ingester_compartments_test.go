@@ -57,7 +57,7 @@ func TestIngester_Compartments_RegistersPartitionInReadCompartmentRing(t *testin
 	cfg.Compartments.Write.NumCompartments = 1
 	cfg.ReadCompartmentID = readCompartmentID
 
-	overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+	overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 	ingester, _, _ := createTestCompartmentsIngester(t, &cfg, overrides, nil, util_test.NewTestingLogger(t))
 
 	require.NoError(t, services.StartAndAwaitRunning(ctx, ingester))
@@ -138,7 +138,7 @@ func TestIngester_Compartments_ShouldConsumeReadCompartmentTopicAtStartup(t *tes
 	cfg.minCompactionLoopDelay = 0
 
 	// Create the ingester, consuming the read compartment's topic from one Kafka cluster per write compartment.
-	overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+	overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 	ingester, kafkaClusters, watcher := createTestCompartmentsIngester(t, &cfg, overrides, reg, util_test.NewTestingLogger(t))
 	require.Len(t, kafkaClusters, numWriteCompartments)
 
@@ -368,7 +368,7 @@ func TestIngester_Compartments_QueryStream_ReadConsistency(t *testing.T) {
 			cfg.ReadCompartmentID = 1
 
 			// Create the ingester.
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 			ingester, kafkaClusters, _ := createTestCompartmentsIngester(t, &cfg, overrides, reg, util_test.NewTestingLogger(t))
 			require.Len(t, kafkaClusters, numWriteCompartments)
 
@@ -457,7 +457,7 @@ func TestIngester_Compartments_QueryStream_ReadConsistency(t *testing.T) {
 // compartment's topic from one Kafka cluster per write compartment. It returns the ingester, the
 // per-write-compartment Kafka clusters (indexed by write compartment ID), and the read compartment
 // partition ring watcher.
-func createTestCompartmentsIngester(t *testing.T, ingesterCfg *Config, overrides *validation.Overrides, reg prometheus.Registerer, logger log.Logger) (*Ingester, []*kfake.Cluster, *ring.PartitionRingWatcher) {
+func createTestCompartmentsIngester(t *testing.T, ingesterCfg *Config, overrides *validation.LimitsOverrides, reg prometheus.Registerer, logger log.Logger) (*Ingester, []*kfake.Cluster, *ring.PartitionRingWatcher) {
 	ctx := context.Background()
 	defaultConfig := defaultIngesterTestConfig(t)
 

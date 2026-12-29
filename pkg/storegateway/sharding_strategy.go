@@ -16,6 +16,7 @@ import (
 
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 const (
@@ -40,8 +41,8 @@ type ShardingStrategy interface {
 // ShardingLimits is the interface that should be implemented by the limits provider,
 // limiting the scope of the limits to the ones required by sharding strategies.
 type ShardingLimits interface {
-	StoreGatewayTenantShardSize(userID string) int
-	StoreGatewayTenantShardSizePerZone(userID string) int
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 // ShuffleShardingStrategy is a shuffle sharding strategy, based on the hash ring formed by store-gateways,
@@ -177,7 +178,7 @@ func GetShuffleShardingSubring(ring *ring.Ring, userID string, limits ShardingLi
 	// When set, the total shard size is computed as per-zone shard size * number of zones.
 	// This is useful during zone migrations (e.g., RF 3 -> RF 4) because it ensures the
 	// shard size scales with the number of zones, preventing block reshuffling in existing zones.
-	if shardSizePerZone := limits.StoreGatewayTenantShardSizePerZone(userID); shardSizePerZone > 0 {
+	if shardSizePerZone := limits.ForUser(userID).StoreGatewayTenantShardSizePerZone; shardSizePerZone > 0 {
 		zonesCount := ring.ZonesCount()
 		if zonesCount == 0 {
 			// ZonesCount() returns 0 only if there are no instances in the ring.
@@ -187,7 +188,7 @@ func GetShuffleShardingSubring(ring *ring.Ring, userID string, limits ShardingLi
 		}
 		shardSize = shardSizePerZone * zonesCount
 	} else {
-		shardSize = limits.StoreGatewayTenantShardSize(userID)
+		shardSize = limits.ForUser(userID).StoreGatewayTenantShardSize
 	}
 
 	// A shard size of 0 means shuffle sharding is disabled for this specific user,

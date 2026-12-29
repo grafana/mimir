@@ -239,7 +239,7 @@ func TestQuerier(t *testing.T) {
 			distributor := &mockDistributor{}
 			distributor.On("QueryStream", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(client.CombinedQueryStreamResponse{}, nil)
 
-			overrides := validation.NewOverrides(defaultLimitsConfig(), nil)
+			overrides := validation.NewLimitsOverrides(defaultLimitsConfig(), nil)
 
 			planner, err := streamingpromql.NewQueryPlanner(cfg.EngineConfig.MimirQueryEngine, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
 			require.NoError(t, err)
@@ -344,7 +344,7 @@ func TestQuerier_QueryableReturnsChunksOutsideQueriedRange(t *testing.T) {
 
 	limits := defaultLimitsConfig()
 	limits.QueryIngestersWithin = 0 // Always query ingesters in this test.
-	overrides := validation.NewOverrides(limits, nil)
+	overrides := validation.NewLimitsOverrides(limits, nil)
 
 	engine := promql.NewEngine(promql.EngineOpts{
 		Logger:     util_log.SlogFromGoKit(logger),
@@ -392,7 +392,7 @@ func TestBatchMergeChunks(t *testing.T) {
 
 	limits := defaultLimitsConfig()
 	limits.QueryIngestersWithin = 0 // Always query ingesters in this test.
-	overrides := validation.NewOverrides(limits, nil)
+	overrides := validation.NewLimitsOverrides(limits, nil)
 
 	s1 := []mimirpb.Sample{}
 	s2 := []mimirpb.Sample{}
@@ -592,7 +592,7 @@ func TestQuerier_QueryIngestersWithinConfig(t *testing.T) {
 
 			limits := defaultLimitsConfig()
 			limits.QueryIngestersWithin = model.Duration(c.queryIngestersWithin)
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 
 			queryable, _, _, _, err := New(cfg, overrides, distributor, nil, prometheus.NewRegistry(), log.NewNopLogger(), nil, nil, unlimitedQueryLimitsProvider())
 			require.NoError(t, err)
@@ -670,7 +670,7 @@ func TestQuerier_ValidateQueryTimeRange(t *testing.T) {
 
 			distributor.On("QueryStream", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(client.CombinedQueryStreamResponse{}, nil)
 
-			overrides := validation.NewOverrides(defaultLimitsConfig(), nil)
+			overrides := validation.NewLimitsOverrides(defaultLimitsConfig(), nil)
 
 			planner, err := streamingpromql.NewQueryPlanner(cfg.EngineConfig.MimirQueryEngine, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
 			require.NoError(t, err)
@@ -738,7 +738,7 @@ func TestQuerier_ValidateQueryTimeRange_MaxQueryLength(t *testing.T) {
 
 			limits := defaultLimitsConfig()
 			limits.MaxPartialQueryLength = model.Duration(maxQueryLength)
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 
 			ctx := user.InjectOrgID(context.Background(), "test")
 			memoryTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
@@ -866,7 +866,7 @@ func TestQuerier_ValidateQueryTimeRange_MaxQueryLookback(t *testing.T) {
 			limits := defaultLimitsConfig()
 			limits.MaxQueryLookback = testData.maxQueryLookback
 			limits.QueryIngestersWithin = 0 // Always query ingesters in this test.
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 
 			t.Run("query range", func(t *testing.T) {
 				memoryTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
@@ -1076,7 +1076,7 @@ func TestQuerier_ValidateQueryTimeRange_MaxLabelsQueryRange(t *testing.T) {
 			limits.MaxPartialQueryLength = testData.maxLabelsQueryLength
 			limits.MaxTotalQueryLength = testData.maxLabelsQueryLength
 			limits.QueryIngestersWithin = 0 // Always query ingesters in this test.
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 
 			distributor := &mockDistributor{}
 			distributor.On("MetricsForLabelMatchers", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]labels.Labels{}, nil)
@@ -1194,7 +1194,7 @@ func TestQuerier_ValidateQuery_MaxSeriesQueryLimit(t *testing.T) {
 			limits.MaxQueryLookback = model.Duration(thirtyDays * 2)
 			limits.MaxSeriesQueryLimit = testData.maxSeriesQueryLimit
 			limits.QueryIngestersWithin = 0 // Always query ingesters in this test.
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 
 			distributor := &mockDistributor{}
 			distributor.On("MetricsForLabelMatchers", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]labels.Labels{}, nil)
@@ -1293,7 +1293,7 @@ func TestQuerier_ValidateQuery_MaxLabelNamesLimit(t *testing.T) {
 			limits := defaultLimitsConfig()
 			limits.MaxLabelNamesLimit = testData.maxLabelNamesLimit
 			limits.QueryIngestersWithin = 0 // Always query ingesters in this test.
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 
 			distributor := &mockDistributor{}
 			distributor.On("LabelNames", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{}, nil)
@@ -1386,7 +1386,7 @@ func TestQuerier_ValidateQuery_MaxLabelValuesLimit(t *testing.T) {
 			limits := defaultLimitsConfig()
 			limits.MaxLabelValuesLimit = testData.maxLabelValuesLimit
 			limits.QueryIngestersWithin = 0 // Always query ingesters in this test.
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 
 			distributor := &mockDistributor{}
 			distributor.On("LabelValuesForLabelName", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{}, nil)
@@ -1570,7 +1570,7 @@ func TestQuerier_QueryStoreAfterConfig(t *testing.T) {
 
 			limits := defaultLimitsConfig()
 			limits.QueryIngestersWithin = model.Duration(c.queryIngestersWithin)
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 
 			// Mock the blocks storage to return an empty SeriesSet (we just need to check whether
 			// it was hit or not).
@@ -1889,7 +1889,7 @@ func TestTenantQueryLimitsProvider_MaxEstimatedMemoryConsumptionPerQuery(t *test
 		},
 	}
 
-	overrides := validation.NewOverrides(defaultLimitsConfig(), tenantLimits)
+	overrides := validation.NewLimitsOverrides(defaultLimitsConfig(), tenantLimits)
 	provider := NewTenantQueryLimitsProvider(overrides)
 
 	testCases := map[string]struct {
@@ -1951,7 +1951,7 @@ func TestTenantQueryLimitsProvider_EnableDelayedNameRemoval(t *testing.T) {
 		},
 	}
 
-	overrides := validation.NewOverrides(defaultLimitsConfig(), tenantLimits)
+	overrides := validation.NewLimitsOverrides(defaultLimitsConfig(), tenantLimits)
 	provider := NewTenantQueryLimitsProvider(overrides)
 
 	testCases := map[string]struct {

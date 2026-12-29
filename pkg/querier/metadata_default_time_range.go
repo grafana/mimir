@@ -30,13 +30,13 @@ type metadataDefaultTimeRangeWarningKey struct{}
 // MetadataDefaultTimeRange returns the default time range for series, label names, label values and search requests
 // that do not specify both start and end. A request for many tenants uses the smallest non-zero value of the tenants.
 // It returns 0 when no default applies, or when the context has no tenant.
-func MetadataDefaultTimeRange(ctx context.Context, limits *validation.Overrides) time.Duration {
+func MetadataDefaultTimeRange(ctx context.Context, limits *validation.LimitsOverrides) time.Duration {
 	tenantIDs, err := tenant.TenantIDs(ctx)
 	if err != nil {
 		// The handler reports the missing tenant.
 		return 0
 	}
-	return validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, limits.MetadataDefaultTimeRange)
+	return validation.SmallestPositiveNonZeroDurationPerTenant(tenantIDs, func(userID string) time.Duration { return limits.ForUser(userID).MetadataDefaultTimeRange() })
 }
 
 // applyMetadataDefaultTimeRange replaces a missing start or end with the rules of the Prometheus
@@ -60,7 +60,7 @@ func newMetadataDefaultTimeRangeWarning(startMs, endMs int64) error {
 // NewMetadataDefaultTimeRangeMiddleware sets the per-tenant default start and end on series, label names and label
 // values requests that do not specify them. Prometheus has the same feature, but it uses one value for all tenants.
 // The middleware puts the warning in the request context. NewMetadataDefaultTimeRangeQueryable adds it to the response.
-func NewMetadataDefaultTimeRangeMiddleware(limits *validation.Overrides) middleware.Interface {
+func NewMetadataDefaultTimeRangeMiddleware(limits *validation.LimitsOverrides) middleware.Interface {
 	return middleware.Func(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			d := MetadataDefaultTimeRange(r.Context(), limits)

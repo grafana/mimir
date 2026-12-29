@@ -1952,7 +1952,7 @@ func TestHandlerOTLPPush(t *testing.T) {
 				NameValidationScheme:          model.LegacyValidation,
 				OTelMetricSuffixesEnabled:     boolPtr(false),
 			}
-			limits := validation.NewOverrides(
+			limits := validation.NewLimitsOverrides(
 				validation.Limits{},
 				validation.NewMockTenantLimits(map[string]*validation.Limits{
 					"test": testLimits,
@@ -2332,7 +2332,7 @@ func TestOTLPHandler_TranslationHeaders(t *testing.T) {
 				OTelMetricSuffixesEnabled: tt.tenantSuffixesEnabled,
 				OTelTranslationStrategy:   tt.tenantStrategy,
 			}
-			limits := validation.NewOverrides(
+			limits := validation.NewLimitsOverrides(
 				validation.Limits{},
 				validation.NewMockTenantLimits(map[string]*validation.Limits{
 					"test": testLimits,
@@ -2419,7 +2419,7 @@ func TestHandler_otlpDroppedMetricsPanic(t *testing.T) {
 	metric2.SetName(name)
 	metric2.SetEmptyGauge()
 
-	limits := validation.NewOverrides(
+	limits := validation.NewLimitsOverrides(
 		validation.Limits{
 			NameValidationScheme:    model.LegacyValidation,
 			OTelTranslationStrategy: validation.OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithoutSuffixes),
@@ -2864,7 +2864,7 @@ func TestOTLPResponseContentType(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			limits := validation.NewOverrides(
+			limits := validation.NewLimitsOverrides(
 				validation.Limits{},
 				validation.NewMockTenantLimits(map[string]*validation.Limits{
 					"test": {NameValidationScheme: model.LegacyValidation, OTelMetricSuffixesEnabled: boolPtr(false)},
@@ -2953,8 +2953,9 @@ type fakeResourceAttributePromotionConfig struct {
 	promote []string
 }
 
-func (c fakeResourceAttributePromotionConfig) PromoteOTelResourceAttributes(string) []string {
-	return c.promote
+func (c fakeResourceAttributePromotionConfig) ForUser(string) validation.EffectiveLimits {
+	l := &validation.Limits{PromoteOTelResourceAttributes: c.promote}
+	return validation.NewEffectiveLimits(l, l)
 }
 
 func boolPtr(b bool) *bool {

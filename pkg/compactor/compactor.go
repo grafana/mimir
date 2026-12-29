@@ -28,7 +28,6 @@ import (
 	"github.com/grafana/dskit/services"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/thanos-io/objstore"
 	"go.uber.org/atomic"
 
@@ -38,6 +37,7 @@ import (
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/util"
 	util_log "github.com/grafana/mimir/pkg/util/log"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 const (
@@ -254,53 +254,8 @@ func (cfg *Config) Validate(compartmentsCfg compartments.Config, logger log.Logg
 
 // ConfigProvider defines the per-tenant config provider for the MultitenantCompactor.
 type ConfigProvider interface {
-	bucket.TenantConfigProvider
-
-	// CompactorBlocksRetentionPeriod returns the retention period for a given user.
-	CompactorBlocksRetentionPeriod(user string) time.Duration
-
-	// CompactorSplitAndMergeShards returns the number of shards to use when splitting blocks.
-	CompactorSplitAndMergeShards(userID string) int
-
-	// CompactorOOOSplitAndMergeShards returns the number of shards to use when splitting out-of-order blocks.
-	// Only applies to blocks/jobs with the out-of-order external label.
-	// If the value is 0 or not set, it falls back to CompactorSplitAndMergeShards.
-	CompactorOOOSplitAndMergeShards(userID string) int
-
-	// CompactorSplitGroups returns the number of groups that blocks used for splitting should
-	// be grouped into. Different groups are then split by different jobs.
-	CompactorSplitGroups(userID string) int
-
-	// CompactorTenantShardSize returns the number of compactors that this user can use. 0 = all compactors.
-	CompactorTenantShardSize(userID string) int
-
-	// CompactorPartialBlockDeletionDelay returns the partial block delay time period for a given user,
-	// and whether the configured value is valid. If the value isn't valid, the returned delay is the default one
-	// and the caller is responsible for warning the Mimir operator about it.
-	CompactorPartialBlockDeletionDelay(userID string) (delay time.Duration, valid bool)
-
-	// CompactorBlockUploadEnabled returns whether block upload is enabled for a given tenant.
-	CompactorBlockUploadEnabled(tenantID string) bool
-
-	// CompactorBlockUploadValidationEnabled returns whether block upload validation is enabled for a given tenant.
-	CompactorBlockUploadValidationEnabled(tenantID string) bool
-
-	// CompactorBlockUploadVerifyChunks returns whether chunk verification is enabled for a given tenant.
-	CompactorBlockUploadVerifyChunks(tenantID string) bool
-
-	// CompactorBlockUploadMaxBlockSizeBytes returns the maximum size in bytes of a block that is allowed to be uploaded or validated for a given user.
-	CompactorBlockUploadMaxBlockSizeBytes(userID string) int64
-
-	// CompactorMaxLookback returns the duration of the compactor lookback period, blocks uploaded before the lookback period aren't
-	// considered in compactor cycles
-	CompactorMaxLookback(userID string) time.Duration
-
-	// CompactorMaxPerBlockUploadConcurrency returns the maximum number of TSDB files that can be uploaded concurrently for each block.
-	CompactorMaxPerBlockUploadConcurrency(userID string) int
-
-	// FloatChunkEncoding returns the encoding to use for float chunks written for a given user.
-	// An encoding that no -blocks-storage.tsdb.float-chunk-encoding value selects is treated as the default.
-	FloatChunkEncoding(userID string) chunkenc.Encoding
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 // MultitenantCompactor is a multi-tenant TSDB block compactor based on Thanos.
@@ -895,8 +850,8 @@ func (c *MultitenantCompactor) createMetaSyncerForUser(userID string, userBucket
 
 	// Disable maxLookback (set to 0s) when block upload is enabled, block upload enabled implies there will be blocks
 	// beyond the lookback period, we don't want the compactor to skip these
-	var maxLookback = c.cfgProvider.CompactorMaxLookback(userID)
-	if c.cfgProvider.CompactorBlockUploadEnabled(userID) {
+	var maxLookback = c.cfgProvider.ForUser(userID).CompactorMaxLookback()
+	if c.cfgProvider.ForUser(userID).CompactorBlockUploadEnabled {
 		maxLookback = 0
 	}
 
@@ -968,7 +923,7 @@ func (c *MultitenantCompactor) newBucketCompactor(ctx context.Context, userID st
 		c.compactorCfg.BlockHealthValidationConcurrency,
 		c.bucketCompactorMetrics,
 		c.compactorCfg.SparseIndexHeadersSamplingRate,
-		c.cfgProvider.CompactorMaxPerBlockUploadConcurrency(userID),
+		c.cfgProvider.ForUser(userID).CompactorMaxPerBlockUploadConcurrency,
 	)
 }
 
@@ -1035,7 +990,7 @@ func (s *splitAndMergeShardingStrategy) blocksCleanerOwnsUser(userID string) (bo
 		return false, nil
 	}
 
-	r := s.ring.ShuffleShard(userID, s.configProvider.CompactorTenantShardSize(userID))
+	r := s.ring.ShuffleShard(userID, s.configProvider.ForUser(userID).CompactorTenantShardSize)
 
 	return instanceOwnsTokenInRing(r, s.ringLifecycler.GetInstanceAddr(), userID)
 }
@@ -1046,7 +1001,7 @@ func (s *splitAndMergeShardingStrategy) compactorOwnsUser(userID string) (bool, 
 		return false, nil
 	}
 
-	r := s.ring.ShuffleShard(userID, s.configProvider.CompactorTenantShardSize(userID))
+	r := s.ring.ShuffleShard(userID, s.configProvider.ForUser(userID).CompactorTenantShardSize)
 
 	return r.HasInstance(s.ringLifecycler.GetInstanceID()), nil
 }
@@ -1058,13 +1013,13 @@ func (s *splitAndMergeShardingStrategy) ownJob(job *Job) (bool, error) {
 		return ok, err
 	}
 
-	r := s.ring.ShuffleShard(job.UserID(), s.configProvider.CompactorTenantShardSize(job.UserID()))
+	r := s.ring.ShuffleShard(job.UserID(), s.configProvider.ForUser(job.UserID()).CompactorTenantShardSize)
 
 	return instanceOwnsTokenInRing(r, s.ringLifecycler.GetInstanceAddr(), job.ShardingKey())
 }
 
 func (s *splitAndMergeShardingStrategy) instanceOwningJob(job *Job) (ring.InstanceDesc, error) {
-	r := s.ring.ShuffleShard(job.UserID(), s.configProvider.CompactorTenantShardSize(job.UserID()))
+	r := s.ring.ShuffleShard(job.UserID(), s.configProvider.ForUser(job.UserID()).CompactorTenantShardSize)
 
 	rs, err := instancesForKey(r, job.ShardingKey())
 	if err != nil {

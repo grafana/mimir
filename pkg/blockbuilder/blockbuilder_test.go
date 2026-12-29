@@ -310,7 +310,7 @@ func TestConsumeJob_FailsWhenAClusterFetchFails(t *testing.T) {
 // cluster per addr, each from its own Kafka cluster, ready for consumeJob/consumeMultiCluster to be
 // driven directly. The full service path can't set this up because several distinct broker
 // addresses can't be produced from one templated address.
-func newMultiClusterBlockBuilder(t *testing.T, fetchConcurrencyMax int, addrs ...string) (*BlockBuilder, Config, *validation.Overrides) {
+func newMultiClusterBlockBuilder(t *testing.T, fetchConcurrencyMax int, addrs ...string) (*BlockBuilder, Config, *validation.LimitsOverrides) {
 	t.Helper()
 
 	cfg, overrides := blockBuilderConfig(t, addrs[0], nil)

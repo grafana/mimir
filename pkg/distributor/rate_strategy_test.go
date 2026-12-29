@@ -17,7 +17,7 @@ import (
 
 func TestIngestionRateStrategy(t *testing.T) {
 	t.Run("rate limiter should share the limit across the number of distributors", func(t *testing.T) {
-		overrides := validation.NewOverrides(validation.Limits{
+		overrides := validation.NewLimitsOverrides(validation.Limits{
 			IngestionRate:      float64(1000),
 			IngestionBurstSize: 10000,
 		}, nil)
@@ -35,7 +35,7 @@ func TestIngestionRateStrategy(t *testing.T) {
 		assert.Equal(t, 0, strategy.Burst("test"))
 	})
 	t.Run("Burst factor should be 3x the per distributor limit", func(t *testing.T) {
-		overrides := validation.NewOverrides(validation.Limits{
+		overrides := validation.NewLimitsOverrides(validation.Limits{
 			IngestionRate:        float64(1000),
 			IngestionBurstFactor: 3,
 		}, nil)
@@ -46,7 +46,7 @@ func TestIngestionRateStrategy(t *testing.T) {
 		assert.Equal(t, 1500, strategy.Burst("test"))
 	})
 	t.Run("Burst factor should be set to max int if limit is too large", func(t *testing.T) {
-		overrides := validation.NewOverrides(validation.Limits{
+		overrides := validation.NewLimitsOverrides(validation.Limits{
 			IngestionRate:        float64(math.MaxInt),
 			IngestionBurstFactor: 3,
 		}, nil)
@@ -57,7 +57,7 @@ func TestIngestionRateStrategy(t *testing.T) {
 		assert.Equal(t, math.MaxInt, strategy.Burst("test"))
 	})
 	t.Run("Burst factor should be set to max int if limit is rate.inf", func(t *testing.T) {
-		overrides := validation.NewOverrides(validation.Limits{
+		overrides := validation.NewLimitsOverrides(validation.Limits{
 			IngestionRate:        math.MaxFloat64,
 			IngestionBurstFactor: 3,
 		}, nil)
@@ -69,7 +69,7 @@ func TestIngestionRateStrategy(t *testing.T) {
 	})
 
 	t.Run("zone-aware: limit is divided by zone count and distributors in zone", func(t *testing.T) {
-		overrides := validation.NewOverrides(validation.Limits{
+		overrides := validation.NewLimitsOverrides(validation.Limits{
 			IngestionRate:      float64(100000),
 			IngestionBurstSize: 200000,
 		}, nil)
@@ -85,7 +85,7 @@ func TestIngestionRateStrategy(t *testing.T) {
 	})
 
 	t.Run("zone-aware: 3 zones with burst factor", func(t *testing.T) {
-		overrides := validation.NewOverrides(validation.Limits{
+		overrides := validation.NewLimitsOverrides(validation.Limits{
 			IngestionRate:        float64(9000),
 			IngestionBurstFactor: 2,
 		}, nil)
@@ -96,7 +96,7 @@ func TestIngestionRateStrategy(t *testing.T) {
 		assert.Equal(t, 600, strategy.Burst("test"))
 	})
 	t.Run("zone-aware: no healthy distributors returns global limit", func(t *testing.T) {
-		overrides := validation.NewOverrides(validation.Limits{
+		overrides := validation.NewLimitsOverrides(validation.Limits{
 			IngestionRate:      float64(1000),
 			IngestionBurstSize: 10000,
 		}, nil)

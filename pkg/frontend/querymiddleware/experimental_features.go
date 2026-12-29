@@ -56,7 +56,7 @@ func (m *experimentalFeaturesMiddleware) Do(ctx context.Context, req MetricsQuer
 	allExperimentalFunctionsEnabled := true
 	for _, tenantID := range tenantIDs {
 		// note that this includes both functions and aggregations (ie limitk, limit_ratio)
-		enabled := m.limits.EnabledPromQLExperimentalFunctions(tenantID)
+		enabled := m.limits.ForUser(tenantID).EnabledPromQLExperimentalFunctions()
 		enabledExperimentalFunctions[tenantID] = enabled
 		if len(enabled) == 0 || enabled[0] != allExperimentalFeatures {
 			allExperimentalFunctionsEnabled = false
@@ -66,7 +66,7 @@ func (m *experimentalFeaturesMiddleware) Do(ctx context.Context, req MetricsQuer
 	enabledBinopFillModifiers := make(map[string][]string, len(tenantIDs))
 	allBinopFillModifiersEnabled := true
 	for _, tenantID := range tenantIDs {
-		enabled := m.limits.EnabledPromQLBinopFillModifiers(tenantID)
+		enabled := m.limits.ForUser(tenantID).EnabledPromQLBinopFillModifiers()
 		enabledBinopFillModifiers[tenantID] = enabled
 		if len(enabled) == 0 || enabled[0] != allExperimentalFeatures {
 			allBinopFillModifiersEnabled = false

@@ -360,9 +360,9 @@ func runLimiterMaxFunctionTest(
 			limits := validation.Limits{IngestionTenantShardSize: testData.shardSize}
 			applyLimits(&limits, testData.globalLimit)
 
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 
-			strategy := newIngesterRingLimiterStrategy(ring, testData.ringReplicationFactor, testData.ringZoneAwarenessEnabled, "zone", overrides.IngestionTenantShardSize)
+			strategy := newIngesterRingLimiterStrategy(ring, testData.ringReplicationFactor, testData.ringZoneAwarenessEnabled, "zone", func(userID string) int { return overrides.ForUser(userID).IngestionTenantShardSize })
 			limiter := NewLimiter(overrides, strategy)
 			actual := runMaxFn(limiter)
 			assert.Equal(t, testData.expectedValue, actual)
@@ -435,9 +435,9 @@ func runLimiterMaxFunctionTestWithPartitionsRing(
 			limits := validation.Limits{IngestionPartitionsTenantShardSize: testData.tenantPartitionsShardSize}
 			applyLimits(&limits, testData.globalLimit)
 
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 
-			strategy := newPartitionRingLimiterStrategy(h, overrides.IngestionPartitionsTenantShardSize)
+			strategy := newPartitionRingLimiterStrategy(h, func(userID string) int { return overrides.ForUser(userID).IngestionPartitionsTenantShardSize })
 			limiter := NewLimiter(overrides, strategy)
 			actual := runMaxFn(limiter)
 			assert.Equal(t, testData.expectedValue, actual)
@@ -497,10 +497,10 @@ func TestLimiter_IsWithinMaxSeriesPerMetric(t *testing.T) {
 			ring := &ringCountMock{instancesCount: testData.ringIngesterCount, zonesCount: 1}
 
 			// Mock limits
-			limits := validation.NewOverrides(validation.Limits{
+			limits := validation.NewLimitsOverrides(validation.Limits{
 				MaxGlobalSeriesPerMetric: testData.maxGlobalSeriesPerMetric,
 			}, nil)
-			strategy := newIngesterRingLimiterStrategy(ring, testData.ringReplicationFactor, false, "", limits.IngestionTenantShardSize)
+			strategy := newIngesterRingLimiterStrategy(ring, testData.ringReplicationFactor, false, "", func(userID string) int { return limits.ForUser(userID).IngestionTenantShardSize })
 			limiter := NewLimiter(limits, strategy)
 			actual := limiter.IsWithinMaxSeriesPerMetric("test", testData.series)
 
@@ -540,8 +540,8 @@ func TestLimiter_IsWithinMaxSeriesPerMetric_WithPartitionsRing(t *testing.T) {
 		t.Run(testName, func(t *testing.T) {
 			pr := buildPartitionRingFromPartitionStates(t, testData.partitionStates...)
 
-			limits := validation.NewOverrides(validation.Limits{MaxGlobalSeriesPerMetric: testData.maxGlobalSeriesPerMetric}, nil)
-			strategy := newPartitionRingLimiterStrategy(&partitionRingHolder{pr: pr}, limits.IngestionTenantShardSize)
+			limits := validation.NewLimitsOverrides(validation.Limits{MaxGlobalSeriesPerMetric: testData.maxGlobalSeriesPerMetric}, nil)
+			strategy := newPartitionRingLimiterStrategy(&partitionRingHolder{pr: pr}, func(userID string) int { return limits.ForUser(userID).IngestionTenantShardSize })
 			limiter := NewLimiter(limits, strategy)
 			actual := limiter.IsWithinMaxSeriesPerMetric("test", testData.series)
 
@@ -587,10 +587,10 @@ func TestLimiter_IsWithinMaxMetadataPerMetric(t *testing.T) {
 			ring := &ringCountMock{instancesCount: testData.ringIngesterCount, zonesCount: 1}
 
 			// Mock limits
-			limits := validation.NewOverrides(validation.Limits{
+			limits := validation.NewLimitsOverrides(validation.Limits{
 				MaxGlobalMetadataPerMetric: testData.maxGlobalMetadataPerMetric,
 			}, nil)
-			strategy := newIngesterRingLimiterStrategy(ring, testData.ringReplicationFactor, false, "", limits.IngestionTenantShardSize)
+			strategy := newIngesterRingLimiterStrategy(ring, testData.ringReplicationFactor, false, "", func(userID string) int { return limits.ForUser(userID).IngestionTenantShardSize })
 			limiter := NewLimiter(limits, strategy)
 			actual := limiter.IsWithinMaxMetadataPerMetric("test", testData.metadata)
 
@@ -630,8 +630,8 @@ func TestLimiter_IsWithinMaxMetadataPerMetric_WithPartitionsRing(t *testing.T) {
 		t.Run(testName, func(t *testing.T) {
 			pr := buildPartitionRingFromPartitionStates(t, testData.partitionStates...)
 
-			limits := validation.NewOverrides(validation.Limits{MaxGlobalMetadataPerMetric: testData.maxGlobalMetadataPerMetric}, nil)
-			strategy := newPartitionRingLimiterStrategy(&partitionRingHolder{pr: pr}, limits.IngestionTenantShardSize)
+			limits := validation.NewLimitsOverrides(validation.Limits{MaxGlobalMetadataPerMetric: testData.maxGlobalMetadataPerMetric}, nil)
+			strategy := newPartitionRingLimiterStrategy(&partitionRingHolder{pr: pr}, func(userID string) int { return limits.ForUser(userID).IngestionTenantShardSize })
 			limiter := NewLimiter(limits, strategy)
 			actual := limiter.IsWithinMaxMetadataPerMetric("test", testData.metadata)
 
@@ -711,11 +711,11 @@ func TestLimiter_IsWithinMaxSeriesPerUser(t *testing.T) {
 			ring := &ringCountMock{instancesCount: testData.ringIngesterCount, zonesCount: 1}
 
 			// Mock limits
-			limits := validation.NewOverrides(validation.Limits{
+			limits := validation.NewLimitsOverrides(validation.Limits{
 				MaxGlobalSeriesPerUser:   testData.maxGlobalSeriesPerUser,
 				IngestionTenantShardSize: testData.tenantShardSize,
 			}, nil)
-			strategy := newIngesterRingLimiterStrategy(ring, testData.ringReplicationFactor, false, "", limits.IngestionTenantShardSize)
+			strategy := newIngesterRingLimiterStrategy(ring, testData.ringReplicationFactor, false, "", func(userID string) int { return limits.ForUser(userID).IngestionTenantShardSize })
 			limiter := NewLimiter(limits, strategy)
 			actual := limiter.IsWithinMaxSeriesPerUser("test", testData.series, testData.minLocalLimit)
 
@@ -785,8 +785,8 @@ func TestLimiter_IsWithinMaxSeriesPerUser_WithPartitionsRing(t *testing.T) {
 		t.Run(testName, func(t *testing.T) {
 			pr := buildPartitionRingFromPartitionStates(t, testData.partitionStates...)
 
-			limits := validation.NewOverrides(validation.Limits{MaxGlobalSeriesPerUser: testData.maxGlobalSeriesPerUser, IngestionPartitionsTenantShardSize: testData.tenantShardSize}, nil)
-			strategy := newPartitionRingLimiterStrategy(&partitionRingHolder{pr: pr}, limits.IngestionPartitionsTenantShardSize)
+			limits := validation.NewLimitsOverrides(validation.Limits{MaxGlobalSeriesPerUser: testData.maxGlobalSeriesPerUser, IngestionPartitionsTenantShardSize: testData.tenantShardSize}, nil)
+			strategy := newPartitionRingLimiterStrategy(&partitionRingHolder{pr: pr}, func(userID string) int { return limits.ForUser(userID).IngestionPartitionsTenantShardSize })
 			limiter := NewLimiter(limits, strategy)
 			actual := limiter.IsWithinMaxSeriesPerUser("test", testData.series, testData.minLocalLimit)
 
@@ -832,10 +832,10 @@ func TestLimiter_IsWithinMaxMetricsWithMetadataPerUser(t *testing.T) {
 			ring := &ringCountMock{instancesCount: testData.ringIngesterCount, zonesCount: 1}
 
 			// Mock limits
-			limits := validation.NewOverrides(validation.Limits{
+			limits := validation.NewLimitsOverrides(validation.Limits{
 				MaxGlobalMetricsWithMetadataPerUser: testData.maxGlobalMetadataPerUser,
 			}, nil)
-			strategy := newIngesterRingLimiterStrategy(ring, testData.ringReplicationFactor, false, "", limits.IngestionTenantShardSize)
+			strategy := newIngesterRingLimiterStrategy(ring, testData.ringReplicationFactor, false, "", func(userID string) int { return limits.ForUser(userID).IngestionTenantShardSize })
 			limiter := NewLimiter(limits, strategy)
 			actual := limiter.IsWithinMaxMetricsWithMetadataPerUser("test", testData.metadata)
 
@@ -875,8 +875,8 @@ func TestLimiter_IsWithinMaxMetricsWithMetadataPerUser_WithPartitionsRing(t *tes
 		t.Run(testName, func(t *testing.T) {
 			pr := buildPartitionRingFromPartitionStates(t, testData.partitionStates...)
 
-			limits := validation.NewOverrides(validation.Limits{MaxGlobalMetricsWithMetadataPerUser: testData.maxGlobalMetadataPerUser}, nil)
-			strategy := newPartitionRingLimiterStrategy(&partitionRingHolder{pr: pr}, limits.IngestionTenantShardSize)
+			limits := validation.NewLimitsOverrides(validation.Limits{MaxGlobalMetricsWithMetadataPerUser: testData.maxGlobalMetadataPerUser}, nil)
+			strategy := newPartitionRingLimiterStrategy(&partitionRingHolder{pr: pr}, func(userID string) int { return limits.ForUser(userID).IngestionTenantShardSize })
 			limiter := NewLimiter(limits, strategy)
 			actual := limiter.IsWithinMaxMetricsWithMetadataPerUser("test", testData.metadata)
 
@@ -917,8 +917,8 @@ func TestLimiter_labelValueBytesMetricThreshold_WithPartitionsRing(t *testing.T)
 		t.Run(testName, func(t *testing.T) {
 			pr := buildPartitionRingFromPartitionStates(t, ring.PartitionActive, ring.PartitionActive, ring.PartitionActive)
 
-			limits := validation.NewOverrides(validation.Limits{LabelValueBytesMetricThreshold: testData.tenantThreshold}, nil)
-			strategy := newPartitionRingLimiterStrategy(&partitionRingHolder{pr: pr}, limits.IngestionPartitionsTenantShardSize)
+			limits := validation.NewLimitsOverrides(validation.Limits{LabelValueBytesMetricThreshold: testData.tenantThreshold}, nil)
+			strategy := newPartitionRingLimiterStrategy(&partitionRingHolder{pr: pr}, func(userID string) int { return limits.ForUser(userID).IngestionPartitionsTenantShardSize })
 			limiter := NewLimiter(limits, strategy)
 			threshold, enabled := limiter.labelValueBytesMetricThreshold("test", testData.fallback)
 

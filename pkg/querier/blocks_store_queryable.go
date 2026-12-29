@@ -55,6 +55,7 @@ import (
 	"github.com/grafana/mimir/pkg/util/limiter"
 	util_log "github.com/grafana/mimir/pkg/util/log"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 var errAlreadyClosed = errors.New("querier already closed")
@@ -100,13 +101,8 @@ type BlocksStoreClient interface {
 
 // BlocksStoreLimits is the interface that should be implemented by the limits provider.
 type BlocksStoreLimits interface {
-	bucket.TenantConfigProvider
-
-	MaxLabelsQueryLength(userID string) time.Duration
-	MaxChunksPerQuery(userID string) int
-	MaxBlocksPerStoreRequest(userID string) int
-	StoreGatewayTenantShardSize(userID string) int
-	StoreGatewayTenantShardSizePerZone(userID string) int
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 type blocksStoreQueryableMetrics struct {
@@ -520,7 +516,7 @@ func (q *blocksStoreQuerier) LabelNames(ctx context.Context, hints *storage.Labe
 		util.TimeFromMillis(maxT).UTC().String(), "matchers", util.MatchersStringer(matchers))
 
 	// Clamp minT; we cannot push this down into queryWithConsistencyCheck as not all its callers need to clamp minT
-	maxQueryLength := q.limits.MaxLabelsQueryLength(tenantID)
+	maxQueryLength := q.limits.ForUser(tenantID).MaxLabelsQueryLength()
 	if maxQueryLength != 0 {
 		minT = clampToMaxLabelQueryLength(spanLog, minT, maxT, time.Now().UnixMilli(), maxQueryLength.Milliseconds())
 	}
@@ -569,7 +565,7 @@ func (q *blocksStoreQuerier) LabelValues(ctx context.Context, name string, hints
 		util.TimeFromMillis(maxT).UTC().String(), "matchers", util.MatchersStringer(matchers))
 
 	// Clamp minT; we cannot push this down into queryWithConsistencyCheck as not all its callers need to clamp minT
-	maxQueryLength := q.limits.MaxLabelsQueryLength(tenantID)
+	maxQueryLength := q.limits.ForUser(tenantID).MaxLabelsQueryLength()
 	if maxQueryLength != 0 {
 		minT = clampToMaxLabelQueryLength(spanLog, minT, maxT, time.Now().UnixMilli(), maxQueryLength.Milliseconds())
 	}

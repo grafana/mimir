@@ -254,28 +254,28 @@ type validationConfig struct {
 // newValidationConfig builds a validationConfig based on the passed overrides.
 // TODO: This could still be more efficient, as each overrides call performs an atomic pointer retrieval and a lookup in a map,
 // TODO: but it's already better than the previous implementation, which was doing this per-sample and per-series.
-func newValidationConfig(userID, limitsKey string, overrides *validation.Overrides) validationConfig {
+func newValidationConfig(userID, limitsKey string, overrides *validation.LimitsOverrides) validationConfig {
 	return validationConfig{
 		samples: sampleValidationConfig{
-			creationGracePeriod:                 overrides.CreationGracePeriod(userID),
-			pastGracePeriod:                     overrides.PastGracePeriod(userID),
-			enforceOOOWindowOnDistributor:       overrides.EnforceOOOWindowOnDistributor(userID),
-			maxNativeHistogramBuckets:           overrides.MaxNativeHistogramBuckets(userID),
-			reduceNativeHistogramOverMaxBuckets: overrides.ReduceNativeHistogramOverMaxBuckets(userID),
-			outOfOrderTimeWindow:                overrides.OutOfOrderTimeWindow(userID),
+			creationGracePeriod:                 overrides.ForUser(userID).CreationGracePeriod(),
+			pastGracePeriod:                     overrides.ForUser(userID).PastGracePeriod(),
+			enforceOOOWindowOnDistributor:       overrides.ForUser(userID).EnforceOOOWindowOnDistributor,
+			maxNativeHistogramBuckets:           overrides.ForUser(userID).MaxNativeHistogramBuckets,
+			reduceNativeHistogramOverMaxBuckets: overrides.ForUser(userID).ReduceNativeHistogramOverMaxBuckets,
+			outOfOrderTimeWindow:                overrides.ForUser(userID).OutOfOrderTimeWindow(),
 		},
 		labels: labelValidationConfig{
-			maxLabelNamesPerSeries:              overrides.MaxLabelNamesPerSeries(userID),
-			maxLabelNamesPerInfoSeries:          overrides.MaxLabelNamesPerInfoSeries(userID),
-			maxLabelNameLength:                  overrides.MaxLabelNameLength(userID),
-			maxLabelValueLength:                 overrides.MaxLabelValueLength(userID),
-			labelValueLengthOverLimitStrategy:   overrides.LabelValueLengthOverLimitStrategy(userID),
-			nameValidationScheme:                overrides.NameValidationScheme(limitsKey),
-			blockedLabelNamesForLabelValueBytes: newBlockedLabelNames(overrides.BlockedLabelNamesForLabelValueBytes(userID)),
+			maxLabelNamesPerSeries:              overrides.ForUser(userID).MaxLabelNamesPerSeries,
+			maxLabelNamesPerInfoSeries:          overrides.ForUser(userID).MaxLabelNamesPerInfoSeries,
+			maxLabelNameLength:                  overrides.ForUser(userID).MaxLabelNameLength,
+			maxLabelValueLength:                 overrides.ForUser(userID).MaxLabelValueLength,
+			labelValueLengthOverLimitStrategy:   overrides.ForUser(userID).LabelValueLengthOverLimitStrategy,
+			nameValidationScheme:                overrides.ForLimitsKey(limitsKey).NameValidationScheme(),
+			blockedLabelNamesForLabelValueBytes: newBlockedLabelNames(overrides.ForUser(userID).BlockedLabelNamesForLabelValueBytes()),
 		},
 		metadata: metadataValidationConfig{
-			enforceMetadataMetricName: overrides.EnforceMetadataMetricName(userID),
-			maxMetadataLength:         overrides.MaxMetadataLength(userID),
+			enforceMetadataMetricName: overrides.ForUser(userID).EnforceMetadataMetricName,
+			maxMetadataLength:         overrides.ForUser(userID).MaxMetadataLength,
 		},
 	}
 }

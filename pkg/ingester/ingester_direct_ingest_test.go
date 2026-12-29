@@ -111,7 +111,7 @@ func TestIngester_IngestRecordByteLimit(t *testing.T) {
 		return &InstanceLimits{MaxInflightPushRequestsBytes: maxPushBytes.Load()}
 	}
 	r := createAndStartRing(t, cfg.IngesterRing.ToRingConfig())
-	i, _, _ := createTestIngesterWithIngestStorage(t, &cfg, validation.NewOverrides(defaultLimitsTestConfig(), nil), r, nil, nil)
+	i, _, _ := createTestIngesterWithIngestStorage(t, &cfg, validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil), r, nil, nil)
 	startAndWaitHealthy(t, i, r)
 
 	now := time.Now().UnixMilli()
@@ -271,7 +271,7 @@ func (r *testDirectIngestRecord) numSeries() int                          { retu
 func (r *testDirectIngestRecord) metadata() []*mimirpb.MetricMetadata     { return r.decoded.Metadata }
 func (r *testDirectIngestRecord) minTimestamp() int64                     { return r.decoded.MinTimestamp() }
 func (r *testDirectIngestRecord) source() mimirpb.WriteRequest_SourceEnum { return r.decoded.Source }
-func (r *testDirectIngestRecord) groupLabel(limits *validation.Overrides, userID string) string {
+func (r *testDirectIngestRecord) groupLabel(limits *validation.LimitsOverrides, userID string) string {
 	return validation.GroupLabel(limits, userID, r.decoded.Timeseries)
 }
 

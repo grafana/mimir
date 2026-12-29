@@ -18,7 +18,6 @@ import (
 	"github.com/grafana/dskit/flagext"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/timestamp"
-	"github.com/prometheus/prometheus/tsdb/chunkenc"
 
 	"github.com/grafana/mimir/pkg/compactor"
 	"github.com/grafana/mimir/pkg/storage/bucket"
@@ -137,25 +136,13 @@ type staticConfigProvider struct {
 	splitGroupsCount int
 }
 
-func (c *staticConfigProvider) CompactorBlocksRetentionPeriod(_ string) time.Duration { return 0 }
-func (c *staticConfigProvider) CompactorSplitAndMergeShards(_ string) int             { return c.shardCount }
-func (c *staticConfigProvider) CompactorOOOSplitAndMergeShards(_ string) int          { return c.oooShardCount }
-func (c *staticConfigProvider) CompactorSplitGroups(_ string) int                     { return c.splitGroupsCount }
-func (c *staticConfigProvider) CompactorTenantShardSize(_ string) int                 { return 0 }
-func (c *staticConfigProvider) CompactorPartialBlockDeletionDelay(_ string) (time.Duration, bool) {
-	return 0, true
-}
-func (c *staticConfigProvider) CompactorBlockUploadEnabled(_ string) bool           { return false }
-func (c *staticConfigProvider) CompactorBlockUploadValidationEnabled(_ string) bool { return false }
-func (c *staticConfigProvider) CompactorBlockUploadVerifyChunks(_ string) bool      { return false }
-func (c *staticConfigProvider) CompactorBlockUploadMaxBlockSizeBytes(_ string) int64 {
-	return 0
-}
-func (c *staticConfigProvider) CompactorMaxLookback(_ string) time.Duration        { return 0 }
-func (c *staticConfigProvider) CompactorMaxPerBlockUploadConcurrency(_ string) int { return 0 }
-func (c *staticConfigProvider) S3SSEType(_ string) string                          { return "" }
-func (c *staticConfigProvider) S3SSEKMSKeyID(_ string) string                      { return "" }
-func (c *staticConfigProvider) S3SSEKMSEncryptionContext(_ string) string          { return "" }
-func (c *staticConfigProvider) FloatChunkEncoding(_ string) chunkenc.Encoding {
-	return validation.ParseFloatChunkEncoding(validation.DefaultFloatChunkEncodingValue)
+func (c *staticConfigProvider) ForUser(string) validation.EffectiveLimits {
+	// Limits that aren't set here are zero, which disables them. The float
+	// chunk encoding falls back to the default one.
+	l := &validation.Limits{
+		CompactorSplitAndMergeShards:    c.shardCount,
+		CompactorOOOSplitAndMergeShards: c.oooShardCount,
+		CompactorSplitGroups:            c.splitGroupsCount,
+	}
+	return validation.NewEffectiveLimits(l, l)
 }

@@ -39,7 +39,7 @@ import (
 // * The current XOR2 encoding setting, enabling or disabling XOR2 chunk encoding for new float sample chunks.
 func (i *Ingester) applyTSDBSettings() {
 	for _, userID := range i.getTSDBUsers() {
-		oooTW := i.limits.OutOfOrderTimeWindow(userID)
+		oooTW := i.limits.ForUser(userID).OutOfOrderTimeWindow()
 		if oooTW < 0 {
 			oooTW = 0
 		}
@@ -47,7 +47,7 @@ func (i *Ingester) applyTSDBSettings() {
 		settings := engineSettings{
 			OutOfOrderTimeWindow: oooTW.Milliseconds(),
 			MaxExemplars:         int64(i.limiter.maxExemplarsPerUser(userID)),
-			FloatChunkEncoding:   i.limits.FloatChunkEncodingValue(userID),
+			FloatChunkEncoding:   i.limits.ForUser(userID).FloatChunkEncodingValue(),
 		}
 		db := i.getTSDB(userID)
 		if db == nil {
@@ -164,7 +164,7 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 		userDB.offsetCatalogue = newOffsetCatalogue(userLogger, i.offsetCatalogueMetrics, udir, userID, i.ingestPartitionID)
 	}
 
-	oooTW := i.limits.OutOfOrderTimeWindow(userID)
+	oooTW := i.limits.ForUser(userID).OutOfOrderTimeWindow()
 	tsdbOpts := &tsdb.Options{
 		RetentionDuration:                    i.cfg.BlocksStorageConfig.TSDB.Retention.Milliseconds(),
 		MinBlockDuration:                     blockRanges[0],
@@ -186,11 +186,11 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 		EnableBiggerOOOBlockForOldSamples:    i.cfg.BlocksStorageConfig.TSDB.BiggerOutOfOrderBlocksForOldSamples,
 		IsolationDisabled:                    true,
 		HeadChunksWriteQueueSize:             i.cfg.BlocksStorageConfig.TSDB.HeadChunksWriteQueueSize,
-		EnableOverlappingCompaction:          false,                               // always false since Mimir only uploads lvl 1 compacted blocks
-		EnableSharding:                       true,                                // Always enable query sharding support.
-		OutOfOrderTimeWindow:                 oooTW.Milliseconds(),                // The unit must be same as our timestamps.
-		FloatChunkEncoding:                   i.limits.FloatChunkEncoding(userID), // Seeds the encoding at open; updated per tenant via applyTSDBSettings.
-		EnableHistogramSTEncoding:            i.limits.HistogramSTEncodingEnabled(userID),
+		EnableOverlappingCompaction:          false,                                         // always false since Mimir only uploads lvl 1 compacted blocks
+		EnableSharding:                       true,                                          // Always enable query sharding support.
+		OutOfOrderTimeWindow:                 oooTW.Milliseconds(),                          // The unit must be same as our timestamps.
+		FloatChunkEncoding:                   i.limits.ForUser(userID).FloatChunkEncoding(), // Seeds the encoding at open; updated per tenant via applyTSDBSettings.
+		EnableHistogramSTEncoding:            i.limits.ForUser(userID).HistogramSTEncodingEnabled(),
 		OutOfOrderCapMax:                     int64(i.cfg.BlocksStorageConfig.TSDB.OutOfOrderCapacityMax),
 		TimelyCompaction:                     i.cfg.BlocksStorageConfig.TSDB.TimelyHeadCompaction,
 		SharedPostingsForMatchersCache:       i.cfg.BlocksStorageConfig.TSDB.SharedPostingsForMatchersCache,

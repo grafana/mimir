@@ -78,7 +78,7 @@ func (q *blocksStoreQuerier) SearchLabelNames(
 		util.TimeFromMillis(maxT).UTC().String(), "matchers", util.MatchersStringer(matchers))
 
 	// Clamp minT to MaxLabelsQueryLength; mirrors blocksStoreQuerier.LabelNames.
-	maxQueryLength := q.limits.MaxLabelsQueryLength(tenantID)
+	maxQueryLength := q.limits.ForUser(tenantID).MaxLabelsQueryLength()
 	if maxQueryLength != 0 {
 		minT = clampToMaxLabelQueryLength(spanLog, minT, maxT, time.Now().UnixMilli(), maxQueryLength.Milliseconds())
 	}
@@ -131,7 +131,7 @@ func (q *blocksStoreQuerier) SearchLabelValues(
 		util.TimeFromMillis(maxT).UTC().String(), "matchers", util.MatchersStringer(matchers))
 
 	// Clamp minT to MaxLabelsQueryLength; mirrors blocksStoreQuerier.LabelValues.
-	maxQueryLength := q.limits.MaxLabelsQueryLength(tenantID)
+	maxQueryLength := q.limits.ForUser(tenantID).MaxLabelsQueryLength()
 	if maxQueryLength != 0 {
 		minT = clampToMaxLabelQueryLength(spanLog, minT, maxT, time.Now().UnixMilli(), maxQueryLength.Milliseconds())
 	}

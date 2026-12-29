@@ -25,6 +25,7 @@ import (
 	"github.com/grafana/dskit/test"
 	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
@@ -383,7 +384,7 @@ func createIngesterQueryable(t testing.TB, address string) storage.Queryable {
 	limits := defaultLimitsTestConfig()
 	limits.NativeHistogramsIngestionEnabled = true
 
-	overrides := validation.NewOverrides(limits, nil)
+	overrides := validation.NewLimitsOverrides(limits, nil)
 
 	d, err := distributor.New(distributorCfg, clientCfg, overrides, nil, nil, ingestersRing, nil, nil, false, false, nil, nil, nil, logger)
 	require.NoError(t, err)
@@ -395,6 +396,7 @@ func createIngesterQueryable(t testing.TB, address string) storage.Queryable {
 
 type alwaysQueryIngestersConfigProvider struct{}
 
-func (a alwaysQueryIngestersConfigProvider) QueryIngestersWithin(string) time.Duration {
-	return time.Duration(math.MaxInt64)
+func (a alwaysQueryIngestersConfigProvider) ForUser(string) validation.EffectiveLimits {
+	l := &validation.Limits{QueryIngestersWithin: model.Duration(math.MaxInt64)}
+	return validation.NewEffectiveLimits(l, l)
 }

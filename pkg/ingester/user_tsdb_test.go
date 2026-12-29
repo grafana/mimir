@@ -503,8 +503,8 @@ func TestGetSeriesCountAndMinLocalLimit(t *testing.T) {
 
 func TestRecomputeOwnedSeries(t *testing.T) {
 	limits := validation.Limits{MaxGlobalSeriesPerUser: 0}
-	overrides := validation.NewOverrides(limits, nil)
-	limiter := NewLimiter(overrides, newIngesterRingLimiterStrategy(nil, 3, true, "zone", overrides.IngestionTenantShardSize))
+	overrides := validation.NewLimitsOverrides(limits, nil)
+	limiter := NewLimiter(overrides, newIngesterRingLimiterStrategy(nil, 3, true, "zone", func(userID string) int { return overrides.ForUser(userID).IngestionTenantShardSize }))
 
 	t.Run("happy path", func(t *testing.T) {
 		db := userTSDB{userID: "test", limiter: limiter}

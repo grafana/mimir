@@ -226,8 +226,8 @@ func New(cfg *Config, reg *prometheus.Registry) (*Alertmanager, error) {
 		SnapshotFile: silencesFile,
 		Retention:    cfg.Retention,
 		Limits: silence.Limits{
-			MaxSilences:         func() int { return cfg.Limits.AlertmanagerMaxSilencesCount(cfg.UserID) },
-			MaxSilenceSizeBytes: func() int { return cfg.Limits.AlertmanagerMaxSilenceSizeBytes(cfg.UserID) },
+			MaxSilences:         func() int { return cfg.Limits.ForUser(cfg.UserID).AlertmanagerMaxSilencesCount },
+			MaxSilenceSizeBytes: func() int { return cfg.Limits.ForUser(cfg.UserID).AlertmanagerMaxSilenceSizeBytes },
 		},
 		Logger:  utillog.SlogFromGoKit(log.With(am.logger, "component", "silences")),
 		Metrics: am.registry,
@@ -688,11 +688,11 @@ func newFirewallDialerConfigProvider(userID string, limits Limits) firewallDiale
 }
 
 func (p firewallDialerConfigProvider) BlockCIDRNetworks() []flagext.CIDR {
-	return p.limits.AlertmanagerReceiversBlockCIDRNetworks(p.userID)
+	return p.limits.ForUser(p.userID).AlertmanagerReceiversBlockCIDRNetworks()
 }
 
 func (p firewallDialerConfigProvider) BlockPrivateAddresses() bool {
-	return p.limits.AlertmanagerReceiversBlockPrivateAddresses(p.userID)
+	return p.limits.ForUser(p.userID).AlertmanagerReceiversBlockPrivateAddresses
 }
 
 type tenantRateLimits struct {
@@ -702,11 +702,11 @@ type tenantRateLimits struct {
 }
 
 func (t *tenantRateLimits) RateLimit() rate.Limit {
-	return t.limits.NotificationRateLimit(t.tenant, t.integration)
+	return t.limits.ForUser(t.tenant).NotificationRateLimit(t.integration)
 }
 
 func (t *tenantRateLimits) Burst() int {
-	return t.limits.NotificationBurstSize(t.tenant, t.integration)
+	return t.limits.ForUser(t.tenant).NotificationBurstSize(t.integration)
 }
 
 type dispatcherLimits struct {
@@ -715,7 +715,7 @@ type dispatcherLimits struct {
 }
 
 func (g *dispatcherLimits) MaxNumberOfAggregationGroups() int {
-	return g.limits.AlertmanagerMaxDispatcherAggregationGroups(g.tenant)
+	return g.limits.ForUser(g.tenant).AlertmanagerMaxDispatcherAggregationGroups
 }
 
 var (
@@ -775,8 +775,8 @@ func (a *alertsLimiter) PreStore(alert *amalert.Alert, existing bool) error {
 
 	fp := alert.Fingerprint()
 
-	countLimit := a.limits.AlertmanagerMaxAlertsCount(a.tenant)
-	sizeLimit := a.limits.AlertmanagerMaxAlertsSizeBytes(a.tenant)
+	countLimit := a.limits.ForUser(a.tenant).AlertmanagerMaxAlertsCount
+	sizeLimit := a.limits.ForUser(a.tenant).AlertmanagerMaxAlertsSizeBytes
 
 	sizeDiff := alertSize(alert.Alert)
 

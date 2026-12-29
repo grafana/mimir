@@ -15,18 +15,13 @@ import (
 	"github.com/thanos-io/objstore/providers/s3"
 
 	mimir_s3 "github.com/grafana/mimir/pkg/storage/bucket/s3"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 // TenantConfigProvider defines a per-tenant config provider.
 type TenantConfigProvider interface {
-	// S3SSEType returns the per-tenant S3 SSE type.
-	S3SSEType(userID string) string
-
-	// S3SSEKMSKeyID returns the per-tenant S3 KMS-SSE key id or an empty string if not set.
-	S3SSEKMSKeyID(userID string) string
-
-	// S3SSEKMSEncryptionContext returns the per-tenant S3 KMS-SSE key id or an empty string if not set.
-	S3SSEKMSEncryptionContext(userID string) string
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 // SSEBucketClient is a wrapper around a objstore.BucketReader that configures the object
@@ -89,15 +84,15 @@ func (b *SSEBucketClient) getCustomS3SSEConfig() (encrypt.ServerSide, error) {
 	}
 
 	// No S3 SSE override if the type override hasn't been provided.
-	sseType := b.cfgProvider.S3SSEType(b.userID)
+	sseType := b.cfgProvider.ForUser(b.userID).S3SSEType
 	if sseType == "" {
 		return nil, nil
 	}
 
 	cfg := mimir_s3.SSEConfig{
 		Type:                 sseType,
-		KMSKeyID:             b.cfgProvider.S3SSEKMSKeyID(b.userID),
-		KMSEncryptionContext: b.cfgProvider.S3SSEKMSEncryptionContext(b.userID),
+		KMSKeyID:             b.cfgProvider.ForUser(b.userID).S3SSEKMSKeyID,
+		KMSEncryptionContext: b.cfgProvider.ForUser(b.userID).S3SSEKMSEncryptionContext,
 	}
 
 	sse, err := cfg.BuildMinioConfig()

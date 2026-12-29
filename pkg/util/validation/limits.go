@@ -34,10 +34,13 @@ import (
 	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/querier/api"
 	"github.com/grafana/mimir/pkg/ruler/notifier"
-	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	util_math "github.com/grafana/mimir/pkg/util/math"
 	"github.com/grafana/mimir/pkg/util/promqlext"
 )
+
+// metaFilename is block.MetaFilename. This package can't import block: the
+// tests of block import storage/bucket, which imports this package.
+const metaFilename = "meta.json"
 
 const (
 	MaxSeriesPerMetricFlag                      = "ingester.max-global-series-per-metric"
@@ -575,7 +578,7 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	f.IntVar(&l.CompactorSplitGroups, "compactor.split-groups", 1, "Number of groups that blocks for splitting should be grouped into. Each group of blocks is then split separately. Number of output split shards is controlled by -compactor.split-and-merge-shards.")
 	f.IntVar(&l.CompactorTenantShardSize, "compactor.compactor-tenant-shard-size", 0, "Max number of compactors that can compact blocks for single tenant. 0 to disable the limit and use all compactors.")
 	_ = l.CompactorPartialBlockDeletionDelay.Set("1d")
-	f.Var(&l.CompactorPartialBlockDeletionDelay, "compactor.partial-block-deletion-delay", fmt.Sprintf("If a partial block (unfinished block without %s file) hasn't been modified for this time, it will be marked for deletion. The minimum accepted value is %s: a lower value will be ignored and the feature disabled. 0 to disable.", block.MetaFilename, MinCompactorPartialBlockDeletionDelay.String()))
+	f.Var(&l.CompactorPartialBlockDeletionDelay, "compactor.partial-block-deletion-delay", fmt.Sprintf("If a partial block (unfinished block without %s file) hasn't been modified for this time, it will be marked for deletion. The minimum accepted value is %s: a lower value will be ignored and the feature disabled. 0 to disable.", metaFilename, MinCompactorPartialBlockDeletionDelay.String()))
 	f.BoolVar(&l.CompactorBlockUploadEnabled, "compactor.block-upload-enabled", false, "Enable block upload API for the tenant.")
 	f.BoolVar(&l.CompactorBlockUploadValidationEnabled, "compactor.block-upload-validation-enabled", true, "Enable block upload validation for the tenant.")
 	f.BoolVar(&l.CompactorBlockUploadVerifyChunks, "compactor.block-upload-verify-chunks", true, "Verify chunks when uploading blocks via the upload API for the tenant.")
@@ -921,7 +924,7 @@ type TenantLimits interface {
 // LimitsOverrides gives the Limits that apply to a tenant or limits key: the
 // tenant's overrides if it has any, or the defaults.
 type LimitsOverrides struct {
-	overrides *overrides[Limits, *Limits]
+	overrides *Overrides[Limits, *Limits]
 }
 
 // NewLimitsOverrides makes a new LimitsOverrides. A nil tenantLimits means that
@@ -935,18 +938,19 @@ func NewLimitsOverrides(defaults Limits, tenantLimits TenantLimits) *LimitsOverr
 
 // ForUser returns the limits of a tenant. Metadata in userID is ignored.
 func (o *LimitsOverrides) ForUser(userID string) EffectiveLimits {
-	return EffectiveLimits{Limits: o.overrides.forUser(userID), defaults: o.overrides.defaults}
+	return EffectiveLimits{Limits: o.overrides.ForUser(userID), defaults: o.overrides.Defaults()}
 }
 
 // ForLimitsKey returns the limits of a limits key: a tenant ID, optionally with
 // metadata. The overrides of the metadata are merged into the tenant's.
 func (o *LimitsOverrides) ForLimitsKey(limitsKey string) EffectiveLimits {
-	return EffectiveLimits{Limits: o.overrides.forLimitsKey(limitsKey), defaults: o.overrides.defaults}
+	return EffectiveLimits{Limits: o.overrides.ForLimitsKey(limitsKey), defaults: o.overrides.Defaults()}
 }
 
 // Defaults returns the default limits, which apply to tenants without overrides.
 func (o *LimitsOverrides) Defaults() EffectiveLimits {
-	return EffectiveLimits{Limits: o.overrides.defaults, defaults: o.overrides.defaults}
+	defaults := o.overrides.Defaults()
+	return EffectiveLimits{Limits: defaults, defaults: defaults}
 }
 
 // EffectiveLimits are the limits that apply to a tenant or limits key.
@@ -968,56 +972,6 @@ func NewEffectiveLimits(limits, defaults *Limits) EffectiveLimits {
 	return EffectiveLimits{Limits: limits, defaults: defaults}
 }
 
-// Overrides gives the limits of tenants through one getter per limit. It's the
-// old API: it wraps LimitsOverrides, and will go away once callers use
-// ForUser and ForLimitsKey.
-type Overrides struct {
-	*LimitsOverrides
-}
-
-// NewOverrides makes a new Overrides.
-func NewOverrides(defaults Limits, tenantLimits TenantLimits) *Overrides {
-	return &Overrides{LimitsOverrides: NewLimitsOverrides(defaults, tenantLimits)}
-}
-
-// RequestRate returns the limit on request rate (requests per second).
-func (o *Overrides) RequestRate(userID string) float64 {
-	return o.getOverridesForUser(userID).RequestRate
-}
-
-// RequestBurstSize returns the burst size for request rate.
-func (o *Overrides) RequestBurstSize(userID string) int {
-	return o.getOverridesForUser(userID).RequestBurstSize
-}
-
-// IngestionRate returns the limit on ingester rate (samples per second).
-func (o *Overrides) IngestionRate(limitsKey string) float64 {
-	return o.getOverridesForLimitsKey(limitsKey).IngestionRate
-}
-
-// LabelNamesAndValuesResultsMaxSizeBytes returns the maximum size in bytes of distinct label names and values
-func (o *Overrides) LabelNamesAndValuesResultsMaxSizeBytes(userID string) int {
-	return o.getOverridesForUser(userID).LabelNamesAndValuesResultsMaxSizeBytes
-}
-
-func (o *Overrides) ActiveSeriesResultsMaxSizeBytes(userID string) int {
-	return o.getOverridesForUser(userID).ActiveSeriesResultsMaxSizeBytes
-}
-
-func (o *Overrides) CardinalityAnalysisEnabled(userID string) bool {
-	return o.getOverridesForUser(userID).CardinalityAnalysisEnabled
-}
-
-// LabelValuesMaxCardinalityLabelNamesPerRequest returns the maximum number of label names per cardinality request.
-func (o *Overrides) LabelValuesMaxCardinalityLabelNamesPerRequest(userID string) int {
-	return o.getOverridesForUser(userID).LabelValuesMaxCardinalityLabelNamesPerRequest
-}
-
-// IngestionBurstSize returns the burst size for ingestion rate.
-func (o *Overrides) IngestionBurstSize(limitsKey string) int {
-	return o.getOverridesForLimitsKey(limitsKey).IngestionBurstSize
-}
-
 func (l EffectiveLimits) IngestionBurstFactor() float64 {
 	burstFactor := l.Limits.IngestionBurstFactor
 	if burstFactor < 1 {
@@ -1026,96 +980,10 @@ func (l EffectiveLimits) IngestionBurstFactor() float64 {
 	return burstFactor
 }
 
-func (o *Overrides) IngestionBurstFactor(limitsKey string) float64 {
-	return o.ForLimitsKey(limitsKey).IngestionBurstFactor()
-}
-
-// AcceptHASamples returns whether the distributor should track and accept samples from HA replicas for this user.
-func (o *Overrides) AcceptHASamples(userID string) bool {
-	return o.getOverridesForUser(userID).AcceptHASamples
-}
-
-// HATrackerPerSampleDedupe returns whether HA deduplication should be evaluated
-// per timeseries within a write request (instead of applying the first series'
-// decision to the whole request) for this user.
-func (o *Overrides) HATrackerPerSampleDedupe(userID string) bool {
-	return o.getOverridesForUser(userID).HATrackerPerSampleDedupe
-}
-
-// MergeDuplicateTimeseries returns whether timeseries sharing the same label set
-// and created timestamp within a single write request should be merged into a
-// single timeseries for this user.
-func (o *Overrides) MergeDuplicateTimeseries(userID string) bool {
-	return o.getOverridesForUser(userID).MergeDuplicateTimeseries
-}
-
-// HAClusterLabel returns the cluster label to look for when deciding whether to accept a sample from a Prometheus HA replica.
-func (o *Overrides) HAClusterLabel(userID string) string {
-	return o.getOverridesForUser(userID).HAClusterLabel
-}
-
-// HAReplicaLabel returns the replica label to look for when deciding whether to accept a sample from a Prometheus HA replica.
-func (o *Overrides) HAReplicaLabel(userID string) string {
-	return o.getOverridesForUser(userID).HAReplicaLabel
-}
-
-// DropLabels returns the list of labels to be dropped when ingesting HA samples for the user.
-func (o *Overrides) DropLabels(userID string) flagext.StringSlice {
-	return o.getOverridesForUser(userID).DropLabels
-}
-
-// MaxLabelNameLength returns maximum length a label name can be.
-func (o *Overrides) MaxLabelNameLength(userID string) int {
-	return o.getOverridesForUser(userID).MaxLabelNameLength
-}
-
-// MaxLabelValueLength returns maximum length a label value can be. This also is
-// the maximum length of a metric name.
-func (o *Overrides) MaxLabelValueLength(userID string) int {
-	return o.getOverridesForUser(userID).MaxLabelValueLength
-}
-
-// LabelValueLengthOverLimitStrategy returns the strategy for when label values exceed the limit.
-func (o *Overrides) LabelValueLengthOverLimitStrategy(userID string) LabelValueLengthOverLimitStrategy {
-	return o.getOverridesForUser(userID).LabelValueLengthOverLimitStrategy
-}
-
 // BlockedLabelNamesForLabelValueBytes returns the label names for which series are rejected
 // because their distinct label value bytes have exceeded the limit.
 func (l EffectiveLimits) BlockedLabelNamesForLabelValueBytes() []string {
 	return l.Limits.BlockedLabelNamesForLabelValueBytes
-}
-
-func (o *Overrides) BlockedLabelNamesForLabelValueBytes(userID string) []string {
-	return o.ForUser(userID).BlockedLabelNamesForLabelValueBytes()
-}
-
-// MaxLabelNamesPerSeries returns maximum number of label/value pairs timeseries.
-func (o *Overrides) MaxLabelNamesPerSeries(userID string) int {
-	return o.getOverridesForUser(userID).MaxLabelNamesPerSeries
-}
-
-// MaxLabelNamesPerInfoSeries returns maximum number of label/value pairs for info timeseries.
-func (o *Overrides) MaxLabelNamesPerInfoSeries(userID string) int {
-	return o.getOverridesForUser(userID).MaxLabelNamesPerInfoSeries
-}
-
-// MaxMetadataLength returns maximum length metadata can be. Metadata refers
-// to the Metric Name, HELP and UNIT.
-func (o *Overrides) MaxMetadataLength(userID string) int {
-	return o.getOverridesForUser(userID).MaxMetadataLength
-}
-
-// MaxNativeHistogramBuckets returns the maximum number of buckets per native
-// histogram sample.
-func (o *Overrides) MaxNativeHistogramBuckets(userID string) int {
-	return o.getOverridesForUser(userID).MaxNativeHistogramBuckets
-}
-
-// ReduceNativeHistogramOverMaxBuckets returns whether to reduce or reject
-// native histogram samples with more buckets than the configured limit.
-func (o *Overrides) ReduceNativeHistogramOverMaxBuckets(userID string) bool {
-	return o.getOverridesForUser(userID).ReduceNativeHistogramOverMaxBuckets
 }
 
 // CreationGracePeriod is misnamed, and actually returns how far into the future
@@ -1124,24 +992,10 @@ func (l EffectiveLimits) CreationGracePeriod() time.Duration {
 	return time.Duration(l.Limits.CreationGracePeriod)
 }
 
-func (o *Overrides) CreationGracePeriod(userID string) time.Duration {
-	return o.ForUser(userID).CreationGracePeriod()
-}
-
 // PastGracePeriod is similar to CreationGracePeriod but looking into the past.
 // Zero means disabled.
 func (l EffectiveLimits) PastGracePeriod() time.Duration {
 	return time.Duration(l.Limits.PastGracePeriod)
-}
-
-func (o *Overrides) PastGracePeriod(userID string) time.Duration {
-	return o.ForUser(userID).PastGracePeriod()
-}
-
-// EnforceOOOWindowOnDistributor returns whether the distributor should reject
-// samples older than the out-of-order time window when past_grace_period is 0.
-func (o *Overrides) EnforceOOOWindowOnDistributor(userID string) bool {
-	return o.getOverridesForUser(userID).EnforceOOOWindowOnDistributor
 }
 
 // MaxActiveOrGlobalSeriesPerUser returns the maximum number of active series a user is allowed to store across the cluster.
@@ -1161,80 +1015,8 @@ func (l EffectiveLimits) MaxActiveOrGlobalSeriesPerUser() int {
 	return l.MaxGlobalSeriesPerUser
 }
 
-func (o *Overrides) MaxActiveOrGlobalSeriesPerUser(limitsKey string) int {
-	return o.ForLimitsKey(limitsKey).MaxActiveOrGlobalSeriesPerUser()
-}
-
-// UsageTrackerReceivedSeriesEstimationEnabled returns whether the usage-tracker estimates the number of distinct
-// series received from the tenant, including the rejected ones. The value of the tenant applies to its tenant
-// metadata, but not to its read compartments, which use their own overrides.
-func (o *Overrides) UsageTrackerReceivedSeriesEstimationEnabled(limitsKey string) bool {
-	return o.getOverridesForLimitsKey(limitsKey).UsageTrackerReceivedSeriesEstimationEnabled
-}
-
-// ActiveSeriesLimitResponseCode returns the HTTP status code to use when rejecting series due to the active series limit.
-func (o *Overrides) ActiveSeriesLimitResponseCode(limitsKey string) int {
-	return o.getOverridesForLimitsKey(limitsKey).ActiveSeriesLimitResponseCode
-}
-
-// MaxGlobalSeriesPerUser returns the maximum number of series a user is allowed to store across the cluster.
-func (o *Overrides) MaxGlobalSeriesPerUser(userID string) int {
-	return o.getOverridesForUser(userID).MaxGlobalSeriesPerUser
-}
-
-// LabelValueBytesMetricThreshold returns the total size in bytes of the distinct values of a
-// single label name, per tenant, across the cluster, at which ingesters start reporting the label name.
-func (o *Overrides) LabelValueBytesMetricThreshold(userID string) int {
-	return o.getOverridesForUser(userID).LabelValueBytesMetricThreshold
-}
-
-// MaxGlobalSeriesPerMetric returns the maximum number of series allowed per metric across the cluster.
-func (o *Overrides) MaxGlobalSeriesPerMetric(userID string) int {
-	return o.getOverridesForUser(userID).MaxGlobalSeriesPerMetric
-}
-
-// EarlyHeadCompactionOwnedSeriesThreshold returns the per-tenant early compaction owned series threshold.
-func (o *Overrides) EarlyHeadCompactionOwnedSeriesThreshold(userID string) int {
-	return o.getOverridesForUser(userID).EarlyHeadCompactionOwnedSeriesThreshold
-}
-
-// EarlyHeadCompactionMinEstimatedSeriesReductionPercentage returns the minimum estimated reduction percentage for per-tenant early compaction.
-func (o *Overrides) EarlyHeadCompactionMinEstimatedSeriesReductionPercentage(userID string) int {
-	return o.getOverridesForUser(userID).EarlyHeadCompactionMinEstimatedSeriesReductionPercentage
-}
-
-func (o *Overrides) MaxChunksPerQuery(userID string) int {
-	return o.getOverridesForUser(userID).MaxChunksPerQuery
-}
-
-func (o *Overrides) MaxBlocksPerStoreRequest(userID string) int {
-	return o.getOverridesForUser(userID).MaxBlocksPerStoreRequest
-}
-
 func (l EffectiveLimits) MaxEstimatedChunksPerQuery() int {
 	return int(l.MaxEstimatedChunksPerQueryMultiplier * float64(l.MaxChunksPerQuery))
-}
-
-func (o *Overrides) MaxEstimatedChunksPerQuery(userID string) int {
-	return o.ForUser(userID).MaxEstimatedChunksPerQuery()
-}
-
-// MaxFetchedSeriesPerQuery returns the maximum number of series allowed per query when fetching
-// chunks from ingesters and blocks storage.
-func (o *Overrides) MaxFetchedSeriesPerQuery(userID string) int {
-	return o.getOverridesForUser(userID).MaxFetchedSeriesPerQuery
-}
-
-// MaxFetchedChunkBytesPerQuery returns the maximum number of bytes for chunks allowed per query when fetching
-// chunks from ingesters and blocks storage.
-func (o *Overrides) MaxFetchedChunkBytesPerQuery(userID string) int {
-	return o.getOverridesForUser(userID).MaxFetchedChunkBytesPerQuery
-}
-
-// MaxEstimatedMemoryConsumptionPerQuery returns the maximum allowed estimated memory consumption of a single query.
-// This is only effective when using Mimir's query engine (not Prometheus' engine).
-func (o *Overrides) MaxEstimatedMemoryConsumptionPerQuery(userID string) uint64 {
-	return o.getOverridesForUser(userID).MaxEstimatedMemoryConsumptionPerQuery
 }
 
 // MaxQueryLookback returns the max lookback period of queries.
@@ -1242,17 +1024,9 @@ func (l EffectiveLimits) MaxQueryLookback() time.Duration {
 	return time.Duration(l.Limits.MaxQueryLookback)
 }
 
-func (o *Overrides) MaxQueryLookback(userID string) time.Duration {
-	return o.ForUser(userID).MaxQueryLookback()
-}
-
 // MaxPartialQueryLength returns the limit of the length (in time) of a (partial) query.
 func (l EffectiveLimits) MaxPartialQueryLength() time.Duration {
 	return time.Duration(l.Limits.MaxPartialQueryLength)
-}
-
-func (o *Overrides) MaxPartialQueryLength(userID string) time.Duration {
-	return o.ForUser(userID).MaxPartialQueryLength()
 }
 
 // MaxTotalQueryLength returns the limit of the total length (in time) of a query.
@@ -1260,30 +1034,13 @@ func (l EffectiveLimits) MaxTotalQueryLength() time.Duration {
 	return time.Duration(l.Limits.MaxTotalQueryLength)
 }
 
-func (o *Overrides) MaxTotalQueryLength(userID string) time.Duration {
-	return o.ForUser(userID).MaxTotalQueryLength()
-}
-
-// MaxQueryExpressionSizeBytes returns the limit of the raw query size, in bytes.
-func (o *Overrides) MaxQueryExpressionSizeBytes(userID string) int {
-	return o.getOverridesForUser(userID).MaxQueryExpressionSizeBytes
-}
-
 // BlockedQueries returns the blocked queries.
 func (l EffectiveLimits) BlockedQueries() []BlockedQuery {
 	return l.Limits.BlockedQueries
 }
 
-func (o *Overrides) BlockedQueries(userID string) []BlockedQuery {
-	return o.ForUser(userID).BlockedQueries()
-}
-
 func (l EffectiveLimits) LimitedQueries() []LimitedQuery {
 	return l.Limits.LimitedQueries
-}
-
-func (o *Overrides) LimitedQueries(userID string) []LimitedQuery {
-	return o.ForUser(userID).LimitedQueries()
 }
 
 // BlockedRequests returns the blocked http requests.
@@ -1291,17 +1048,9 @@ func (l EffectiveLimits) BlockedRequests() []BlockedRequest {
 	return l.Limits.BlockedRequests
 }
 
-func (o *Overrides) BlockedRequests(userID string) []BlockedRequest {
-	return o.ForUser(userID).BlockedRequests()
-}
-
 // MaxLabelsQueryLength returns the limit of the length (in time) of a label names or values request.
 func (l EffectiveLimits) MaxLabelsQueryLength() time.Duration {
 	return time.Duration(l.Limits.MaxLabelsQueryLength)
-}
-
-func (o *Overrides) MaxLabelsQueryLength(userID string) time.Duration {
-	return o.ForUser(userID).MaxLabelsQueryLength()
 }
 
 // MetadataDefaultTimeRange returns the default time range for series, label names, label values and search requests
@@ -1310,119 +1059,16 @@ func (l EffectiveLimits) MetadataDefaultTimeRange() time.Duration {
 	return time.Duration(l.Limits.MetadataDefaultTimeRange)
 }
 
-func (o *Overrides) MetadataDefaultTimeRange(userID string) time.Duration {
-	return o.ForUser(userID).MetadataDefaultTimeRange()
-}
-
-// MaxSeriesQueryLimit returns the query limit of a series request.
-func (o *Overrides) MaxSeriesQueryLimit(userID string) int {
-	return o.getOverridesForUser(userID).MaxSeriesQueryLimit
-}
-
-// MaxLabelNamesLimit returns the query limit of a label names request.
-func (o *Overrides) MaxLabelNamesLimit(userID string) int {
-	return o.getOverridesForUser(userID).MaxLabelNamesLimit
-}
-
-// MaxLabelValuesLimit returns the query limit of a label values request.
-func (o *Overrides) MaxLabelValuesLimit(userID string) int {
-	return o.getOverridesForUser(userID).MaxLabelValuesLimit
-}
-
-// MaxSearchLimit returns the largest limit parameter that a search API request can have.
-func (o *Overrides) MaxSearchLimit(userID string) int {
-	return o.getOverridesForUser(userID).MaxSearchLimit
-}
-
 // MaxCacheFreshness returns the period after which results are cacheable,
 // to prevent caching of very recent results.
 func (l EffectiveLimits) MaxCacheFreshness() time.Duration {
 	return time.Duration(l.Limits.MaxCacheFreshness)
 }
 
-func (o *Overrides) MaxCacheFreshness(userID string) time.Duration {
-	return o.ForUser(userID).MaxCacheFreshness()
-}
-
-// MaxQueriersPerUser returns the maximum number of queriers that can handle requests for this user.
-func (o *Overrides) MaxQueriersPerUser(userID string) int {
-	return o.getOverridesForUser(userID).MaxQueriersPerTenant
-}
-
-// MaxQueryParallelism returns the limit to the number of split queries the
-// frontend will process in parallel.
-func (o *Overrides) MaxQueryParallelism(userID string) int {
-	return o.getOverridesForUser(userID).MaxQueryParallelism
-}
-
-// QueryShardingTotalShards returns the total amount of shards to use when splitting queries via querysharding
-// the frontend. When a query is shardable, each shards will be processed in parallel.
-func (o *Overrides) QueryShardingTotalShards(userID string) int {
-	return o.getOverridesForUser(userID).QueryShardingTotalShards
-}
-
-// QueryShardingMaxShardedQueries returns the max number of sharded queries that can
-// be run for a given received query. 0 to disable limit.
-func (o *Overrides) QueryShardingMaxShardedQueries(userID string) int {
-	return o.getOverridesForUser(userID).QueryShardingMaxShardedQueries
-}
-
-// QueryShardingMaxRegexpSizeBytes returns the limit to the max number of bytes allowed
-// for a regexp matcher in a shardable query. If a query contains a regexp matcher longer
-// than this limit, the query will not be sharded. 0 to disable limit.
-func (o *Overrides) QueryShardingMaxRegexpSizeBytes(userID string) int {
-	return o.getOverridesForUser(userID).QueryShardingMaxRegexpSizeBytes
-}
-
-// CardinalityShardingMaxShardedQueries returns the max number of sharded queries that can
-// be run for a cardinality (active series and active native histogram metrics) request.
-func (o *Overrides) CardinalityShardingMaxShardedQueries(userID string) int {
-	return o.getOverridesForUser(userID).CardinalityShardingMaxShardedQueries
-}
-
 // QueryIngestersWithin returns the maximum lookback beyond which queries are not sent to ingester.
 // 0 means all queries are sent to ingester.
 func (l EffectiveLimits) QueryIngestersWithin() time.Duration {
 	return time.Duration(l.Limits.QueryIngestersWithin)
-}
-
-func (o *Overrides) QueryIngestersWithin(userID string) time.Duration {
-	return o.ForUser(userID).QueryIngestersWithin()
-}
-
-// EnableDelayedNameRemoval returns whether delayed name removal is enabled for this user.
-// If enabled, this delays the removal of the __name__ label to the last step of the query evaluation.
-// This is useful in certain scenarios where the __name__ label must be preserved or where applying a
-// regex-matcher to the __name__ label may otherwise lead to duplicate labelset errors.
-// This only applies for MQE. The Prometheus engine feature is not controlled per tenant, and we
-// currently do not expose a flag to set it globally.
-func (o *Overrides) EnableDelayedNameRemoval(userID string) bool {
-	return o.getOverridesForUser(userID).EnableDelayedNameRemoval
-}
-
-// EnforceMetadataMetricName whether to enforce the presence of a metric name on metadata.
-func (o *Overrides) EnforceMetadataMetricName(userID string) bool {
-	return o.getOverridesForUser(userID).EnforceMetadataMetricName
-}
-
-// MaxGlobalMetricsWithMetadataPerUser returns the maximum number of metrics with metadata a user is allowed to store across the cluster.
-func (o *Overrides) MaxGlobalMetricsWithMetadataPerUser(userID string) int {
-	return o.getOverridesForUser(userID).MaxGlobalMetricsWithMetadataPerUser
-}
-
-// MaxGlobalMetadataPerMetric returns the maximum number of metadata allowed per metric across the cluster.
-func (o *Overrides) MaxGlobalMetadataPerMetric(userID string) int {
-	return o.getOverridesForUser(userID).MaxGlobalMetadataPerMetric
-}
-
-// MaxGlobalExemplarsPerUser returns the maximum number of exemplars held in memory across the cluster.
-func (o *Overrides) MaxGlobalExemplarsPerUser(userID string) int {
-	return o.getOverridesForUser(userID).MaxGlobalExemplarsPerUser
-}
-
-// IgnoreOOOExemplars returns whether to ignore out-of-order exemplars.
-func (o *Overrides) IgnoreOOOExemplars(userID string) bool {
-	return o.getOverridesForUser(userID).IgnoreOOOExemplars
 }
 
 // ActiveSeriesCustomTrackersConfig returns all active series custom trackers that should be used for
@@ -1453,39 +1099,13 @@ func (l EffectiveLimits) ActiveSeriesCustomTrackersConfig() asmodel.CustomTracke
 	return merged
 }
 
-func (o *Overrides) ActiveSeriesCustomTrackersConfig(userID string) asmodel.CustomTrackersConfig {
-	return o.ForUser(userID).ActiveSeriesCustomTrackersConfig()
-}
-
 // OutOfOrderTimeWindow returns the out-of-order time window for the user.
 func (l EffectiveLimits) OutOfOrderTimeWindow() time.Duration {
 	return time.Duration(l.Limits.OutOfOrderTimeWindow)
 }
 
-func (o *Overrides) OutOfOrderTimeWindow(userID string) time.Duration {
-	return o.ForUser(userID).OutOfOrderTimeWindow()
-}
-
-// OutOfOrderBlocksExternalLabelEnabled returns if the shipper is flagging out-of-order blocks with an external label.
-func (o *Overrides) OutOfOrderBlocksExternalLabelEnabled(userID string) bool {
-	return o.getOverridesForUser(userID).OutOfOrderBlocksExternalLabelEnabled
-}
-
-// SeparateMetricsGroupLabel returns the custom label used to separate specific metrics
-func (o *Overrides) SeparateMetricsGroupLabel(userID string) string {
-	return o.getOverridesForUser(userID).SeparateMetricsGroupLabel
-}
-
 func (l EffectiveLimits) CostAttributionCooldown() time.Duration {
 	return time.Duration(l.Limits.CostAttributionCooldown)
-}
-
-func (o *Overrides) CostAttributionCooldown(userID string) time.Duration {
-	return o.ForUser(userID).CostAttributionCooldown()
-}
-
-func (o *Overrides) MaxCostAttributionCardinality(userID string) int {
-	return o.getOverridesForUser(userID).MaxCostAttributionCardinality
 }
 
 // costAttributionTrackers returns the merged base + additional tracker configs. The result is cached.
@@ -1524,10 +1144,6 @@ func (l EffectiveLimits) CostAttributionConfig() CostAttributionConfig {
 	}
 }
 
-func (o *Overrides) CostAttributionConfig(userID string) CostAttributionConfig {
-	return o.ForUser(userID).CostAttributionConfig()
-}
-
 // CostAttributionConfigHash returns a precomputed hash of all cost attribution
 // config fields for a tenant. The hash is stable within a config reload cycle.
 // The second argument indicates whether the user has any cost attribution trackers configured.
@@ -1535,31 +1151,9 @@ func (l EffectiveLimits) CostAttributionConfigHash() (uint64, bool) {
 	return l.costAttributionConfigHash, len(l.CostAttributionBaseTrackers)+len(l.AdditionalCostAttributionTrackers) > 0
 }
 
-func (o *Overrides) CostAttributionConfigHash(userID string) (uint64, bool) {
-	return o.ForUser(userID).CostAttributionConfigHash()
-}
-
-// IngestionTenantShardSize returns the ingesters shard size for a given user.
-func (o *Overrides) IngestionTenantShardSize(userID string) int {
-	return o.getOverridesForUser(userID).IngestionTenantShardSize
-}
-
-// CompactorTenantShardSize returns number of compactors that this user can use. 0 = all compactors.
-func (o *Overrides) CompactorTenantShardSize(userID string) int {
-	return o.getOverridesForUser(userID).CompactorTenantShardSize
-}
-
-func (o *Overrides) CompactorMaxPerBlockUploadConcurrency(userID string) int {
-	return o.getOverridesForUser(userID).CompactorMaxPerBlockUploadConcurrency
-}
-
 // RulerEvaluationDelay returns the rules evaluation delay for a given user.
 func (l EffectiveLimits) RulerEvaluationDelay() time.Duration {
 	return time.Duration(l.Limits.RulerEvaluationDelay)
-}
-
-func (o *Overrides) RulerEvaluationDelay(userID string) time.Duration {
-	return o.ForUser(userID).RulerEvaluationDelay()
 }
 
 // RulerEvaluationConsistencyMaxDelay returns the maximum tolerated ingestion delay for eventually consistent
@@ -1568,32 +1162,15 @@ func (l EffectiveLimits) RulerEvaluationConsistencyMaxDelay() time.Duration {
 	return time.Duration(l.Limits.RulerEvaluationConsistencyMaxDelay)
 }
 
-func (o *Overrides) RulerEvaluationConsistencyMaxDelay(userID string) time.Duration {
-	return o.ForUser(userID).RulerEvaluationConsistencyMaxDelay()
-}
-
 // CompactorMaxLookback returns the duration of the compactor lookback period, blocks uploaded before the lookback period aren't
 // considered in compactor cycles
 func (l EffectiveLimits) CompactorMaxLookback() time.Duration {
 	return time.Duration(l.Limits.CompactorMaxLookback)
 }
 
-func (o *Overrides) CompactorMaxLookback(userID string) time.Duration {
-	return o.ForUser(userID).CompactorMaxLookback()
-}
-
 // CompactorBlocksRetentionPeriod returns the retention period for a given user.
 func (l EffectiveLimits) CompactorBlocksRetentionPeriod() time.Duration {
 	return time.Duration(l.Limits.CompactorBlocksRetentionPeriod)
-}
-
-func (o *Overrides) CompactorBlocksRetentionPeriod(userID string) time.Duration {
-	return o.ForUser(userID).CompactorBlocksRetentionPeriod()
-}
-
-// CompactorSplitAndMergeShards returns the number of shards to use when splitting blocks.
-func (o *Overrides) CompactorSplitAndMergeShards(userID string) int {
-	return o.getOverridesForUser(userID).CompactorSplitAndMergeShards
 }
 
 // CompactorOOOSplitAndMergeShards returns the number of shards to use when splitting out-of-order blocks.
@@ -1605,15 +1182,6 @@ func (l EffectiveLimits) CompactorOOOSplitAndMergeShards() int {
 		return oooShards
 	}
 	return l.CompactorSplitAndMergeShards
-}
-
-func (o *Overrides) CompactorOOOSplitAndMergeShards(userID string) int {
-	return o.ForUser(userID).CompactorOOOSplitAndMergeShards()
-}
-
-// CompactorSplitGroups returns the number of groups that blocks for splitting should be grouped into.
-func (o *Overrides) CompactorSplitGroups(userID string) int {
-	return o.getOverridesForUser(userID).CompactorSplitGroups
 }
 
 // CompactorPartialBlockDeletionDelay returns the partial block deletion delay time period for a given user,
@@ -1630,30 +1198,6 @@ func (l EffectiveLimits) CompactorPartialBlockDeletionDelay() (delay time.Durati
 	return delay, true
 }
 
-func (o *Overrides) CompactorPartialBlockDeletionDelay(userID string) (delay time.Duration, valid bool) {
-	return o.ForUser(userID).CompactorPartialBlockDeletionDelay()
-}
-
-// CompactorBlockUploadEnabled returns whether block upload is enabled for a certain tenant.
-func (o *Overrides) CompactorBlockUploadEnabled(tenantID string) bool {
-	return o.getOverridesForUser(tenantID).CompactorBlockUploadEnabled
-}
-
-// CompactorBlockUploadValidationEnabled returns whether block upload validation is enabled for a certain tenant.
-func (o *Overrides) CompactorBlockUploadValidationEnabled(tenantID string) bool {
-	return o.getOverridesForUser(tenantID).CompactorBlockUploadValidationEnabled
-}
-
-// CompactorBlockUploadVerifyChunks returns whether compaction chunk verification is enabled for a certain tenant.
-func (o *Overrides) CompactorBlockUploadVerifyChunks(tenantID string) bool {
-	return o.getOverridesForUser(tenantID).CompactorBlockUploadVerifyChunks
-}
-
-// CompactorBlockUploadMaxBlockSizeBytes returns the maximum size in bytes of a block that is allowed to be uploaded or validated for a given user.
-func (o *Overrides) CompactorBlockUploadMaxBlockSizeBytes(userID string) int64 {
-	return o.getOverridesForUser(userID).CompactorBlockUploadMaxBlockSizeBytes
-}
-
 // MetricRelabelConfigs returns the metric relabel configs for a given user.
 func (l EffectiveLimits) MetricRelabelConfigs() []*relabel.Config {
 	relabelConfigs := l.Limits.MetricRelabelConfigs
@@ -1664,32 +1208,15 @@ func (l EffectiveLimits) MetricRelabelConfigs() []*relabel.Config {
 	return relabelConfigs
 }
 
-func (o *Overrides) MetricRelabelConfigs(userID string) []*relabel.Config {
-	return o.ForUser(userID).MetricRelabelConfigs()
-}
-
-// NativeHistogramsIngestionEnabled returns whether to ingest native histograms in the ingester.
-func (o *Overrides) NativeHistogramsIngestionEnabled(userID string) bool {
-	return o.getOverridesForUser(userID).NativeHistogramsIngestionEnabled
-}
-
 // FloatChunkEncoding returns the float chunk encoding for this tenant.
 func (l EffectiveLimits) FloatChunkEncoding() chunkenc.Encoding {
 	return ParseFloatChunkEncoding(l.Limits.FloatChunkEncoding)
-}
-
-func (o *Overrides) FloatChunkEncoding(userID string) chunkenc.Encoding {
-	return o.ForUser(userID).FloatChunkEncoding()
 }
 
 // HistogramSTEncodingEnabled returns whether new integer and float histogram chunks for this tenant use the
 // start-timestamp-capable encodings (EncHistogramST and EncFloatHistogramST).
 func (l EffectiveLimits) HistogramSTEncodingEnabled() bool {
 	return ParseHistogramSTEncodingEnabled(l.HistogramChunkEncoding)
-}
-
-func (o *Overrides) HistogramSTEncodingEnabled(userID string) bool {
-	return o.ForUser(userID).HistogramSTEncodingEnabled()
 }
 
 // FloatChunkEncodingValue returns the float chunk encoding for this tenant as a value of the
@@ -1701,19 +1228,6 @@ func (l EffectiveLimits) FloatChunkEncodingValue() string {
 		return value
 	}
 	return DefaultFloatChunkEncodingValue
-}
-
-func (o *Overrides) FloatChunkEncodingValue(userID string) string {
-	return o.ForUser(userID).FloatChunkEncodingValue()
-}
-
-func (o *Overrides) MaxExemplarsPerSeriesPerRequest(userID string) int {
-	return o.getOverridesForUser(userID).MaxExemplarsPerSeriesPerRequest
-}
-
-// RulerTenantShardSize returns shard size (number of rulers) used by this tenant when using shuffle-sharding strategy.
-func (o *Overrides) RulerTenantShardSize(userID string) int {
-	return o.getOverridesForUser(userID).RulerTenantShardSize
 }
 
 // RulerMaxRulesPerRuleGroup returns the maximum number of rules per rule group for a given user.
@@ -1730,10 +1244,6 @@ func (l EffectiveLimits) RulerMaxRulesPerRuleGroup(namespace string) int {
 	return l.Limits.RulerMaxRulesPerRuleGroup
 }
 
-func (o *Overrides) RulerMaxRulesPerRuleGroup(userID, namespace string) int {
-	return o.ForUser(userID).RulerMaxRulesPerRuleGroup(namespace)
-}
-
 // RulerMaxRuleGroupsPerTenant returns the maximum number of rule groups for a given user.
 // This limit is special. Limits are returned in the following order:
 // 1. Per tenant limit for the given namespace.
@@ -1748,10 +1258,6 @@ func (l EffectiveLimits) RulerMaxRuleGroupsPerTenant(namespace string) int {
 	return l.Limits.RulerMaxRuleGroupsPerTenant
 }
 
-func (o *Overrides) RulerMaxRuleGroupsPerTenant(userID, namespace string) int {
-	return o.ForUser(userID).RulerMaxRuleGroupsPerTenant(namespace)
-}
-
 // RulerMaxRuleGroupsPerTenantByNamespaceConfigured returns true if a namespace-specific
 // limit is configured for the given namespace.
 func (l EffectiveLimits) RulerMaxRuleGroupsPerTenantByNamespaceConfigured(namespace string) bool {
@@ -1759,69 +1265,13 @@ func (l EffectiveLimits) RulerMaxRuleGroupsPerTenantByNamespaceConfigured(namesp
 	return ok
 }
 
-func (o *Overrides) RulerMaxRuleGroupsPerTenantByNamespaceConfigured(userID, namespace string) bool {
-	return o.ForUser(userID).RulerMaxRuleGroupsPerTenantByNamespaceConfigured(namespace)
-}
-
 // RulerProtectedNamespaces returns the list of namespaces that are protected from modification.
 func (l EffectiveLimits) RulerProtectedNamespaces() []string {
 	return l.Limits.RulerProtectedNamespaces
 }
 
-func (o *Overrides) RulerProtectedNamespaces(userID string) []string {
-	return o.ForUser(userID).RulerProtectedNamespaces()
-}
-
-// RulerRecordingRulesEvaluationEnabled returns whether the recording rules evaluation is enabled for a given user.
-func (o *Overrides) RulerRecordingRulesEvaluationEnabled(userID string) bool {
-	return o.getOverridesForUser(userID).RulerRecordingRulesEvaluationEnabled
-}
-
-// RulerAlertingRulesEvaluationEnabled returns whether the alerting rules evaluation is enabled for a given user.
-func (o *Overrides) RulerAlertingRulesEvaluationEnabled(userID string) bool {
-	return o.getOverridesForUser(userID).RulerAlertingRulesEvaluationEnabled
-}
-
-// RulerSyncRulesOnChangesEnabled returns whether the ruler's event-based sync is enabled.
-func (o *Overrides) RulerSyncRulesOnChangesEnabled(userID string) bool {
-	return o.getOverridesForUser(userID).RulerSyncRulesOnChangesEnabled
-}
-
-// RulerMaxIndependentRuleEvaluationConcurrencyPerTenant returns the maximum number of independent rules that can run concurrently for a given user.
-func (o *Overrides) RulerMaxIndependentRuleEvaluationConcurrencyPerTenant(userID string) int64 {
-	return o.getOverridesForUser(userID).RulerMaxIndependentRuleEvaluationConcurrencyPerTenant
-}
-
-func (o *Overrides) RulerAlertmanagerClientConfig(userID string) notifier.AlertmanagerClientConfig {
-	return o.getOverridesForUser(userID).RulerAlertmanagerClientConfig
-}
-
 func (l EffectiveLimits) RulerMinRuleEvaluationInterval() time.Duration {
 	return time.Duration(l.Limits.RulerMinRuleEvaluationInterval)
-}
-
-func (o *Overrides) RulerMinRuleEvaluationInterval(userID string) time.Duration {
-	return o.ForUser(userID).RulerMinRuleEvaluationInterval()
-}
-
-// RulerMaxRuleEvaluationResults returns the maximum number of results (alert instances) produced by a single alerting rule evaluation.
-func (o *Overrides) RulerMaxRuleEvaluationResults(userID string) int {
-	return o.getOverridesForUser(userID).RulerMaxRuleEvaluationResults
-}
-
-// StoreGatewayTenantShardSize returns the store-gateway shard size for a given user.
-func (o *Overrides) StoreGatewayTenantShardSize(userID string) int {
-	return o.getOverridesForUser(userID).StoreGatewayTenantShardSize
-}
-
-// StoreGatewayTenantShardSizePerZone returns the store-gateway shard size per zone for a given user.
-func (o *Overrides) StoreGatewayTenantShardSizePerZone(userID string) int {
-	return o.getOverridesForUser(userID).StoreGatewayTenantShardSizePerZone
-}
-
-// MaxHAClusters returns maximum number of clusters that HA tracker will track for a user.
-func (o *Overrides) MaxHAClusters(user string) int {
-	return o.getOverridesForUser(user).HAMaxClusters
 }
 
 // See distributor.haTrackerLimits.HATrackerTimeouts
@@ -1848,51 +1298,14 @@ func (l EffectiveLimits) HATrackerTimeouts() (update, updateJitterMax, failover,
 	return update, updateJitterMax, failover, failoverSample
 }
 
-func (o *Overrides) HATrackerTimeouts(user string) (update, updateJitterMax, failover, failoverSample time.Duration) {
-	return o.ForUser(user).HATrackerTimeouts()
-}
-
-func (o *Overrides) DefaultHATrackerUpdateTimeout() time.Duration {
-	return time.Duration(o.Defaults().HATrackerUpdateTimeout)
-}
-
 func (l EffectiveLimits) HATrackerUseSampleTimeForFailover() bool {
 	return l.HATrackerFailoverSampleTimeout > 0
-}
-
-func (o *Overrides) HATrackerUseSampleTimeForFailover(user string) bool {
-	return o.ForUser(user).HATrackerUseSampleTimeForFailover()
-}
-
-// S3SSEType returns the per-tenant S3 SSE type.
-func (o *Overrides) S3SSEType(user string) string {
-	return o.getOverridesForUser(user).S3SSEType
-}
-
-// S3SSEKMSKeyID returns the per-tenant S3 KMS-SSE key id.
-func (o *Overrides) S3SSEKMSKeyID(user string) string {
-	return o.getOverridesForUser(user).S3SSEKMSKeyID
-}
-
-// S3SSEKMSEncryptionContext returns the per-tenant S3 KMS-SSE encryption context.
-func (o *Overrides) S3SSEKMSEncryptionContext(user string) string {
-	return o.getOverridesForUser(user).S3SSEKMSEncryptionContext
 }
 
 // AlertmanagerReceiversBlockCIDRNetworks returns the list of network CIDRs that should be blocked
 // in the Alertmanager receivers for the given user.
 func (l EffectiveLimits) AlertmanagerReceiversBlockCIDRNetworks() []flagext.CIDR {
 	return l.Limits.AlertmanagerReceiversBlockCIDRNetworks
-}
-
-func (o *Overrides) AlertmanagerReceiversBlockCIDRNetworks(user string) []flagext.CIDR {
-	return o.ForUser(user).AlertmanagerReceiversBlockCIDRNetworks()
-}
-
-// AlertmanagerReceiversBlockPrivateAddresses returns true if private addresses should be blocked
-// in the Alertmanager receivers for the given user.
-func (o *Overrides) AlertmanagerReceiversBlockPrivateAddresses(user string) bool {
-	return o.getOverridesForUser(user).AlertmanagerReceiversBlockPrivateAddresses
 }
 
 // Notification limits are special. Limits are returned in following order:
@@ -1920,10 +1333,6 @@ func (l EffectiveLimits) NotificationRateLimit(integration string) rate.Limit {
 	return rate.Limit(n)
 }
 
-func (o *Overrides) NotificationRateLimit(user string, integration string) rate.Limit {
-	return o.ForUser(user).NotificationRateLimit(integration)
-}
-
 const maxInt = int(^uint(0) >> 1)
 
 func (l EffectiveLimits) NotificationBurstSize(integration string) int {
@@ -1946,104 +1355,32 @@ func (l EffectiveLimits) NotificationBurstSize(integration string) int {
 	return int(n)
 }
 
-func (o *Overrides) NotificationBurstSize(user string, integration string) int {
-	return o.ForUser(user).NotificationBurstSize(integration)
-}
-
-func (o *Overrides) AlertmanagerMaxConfigSize(userID string) int {
-	return o.getOverridesForUser(userID).AlertmanagerMaxConfigSizeBytes
-}
-
-func (o *Overrides) AlertmanagerMaxSilencesCount(userID string) int {
-	return o.getOverridesForUser(userID).AlertmanagerMaxSilencesCount
-}
-
-func (o *Overrides) AlertmanagerMaxSilenceSizeBytes(userID string) int {
-	return o.getOverridesForUser(userID).AlertmanagerMaxSilenceSizeBytes
-}
-
-func (o *Overrides) AlertmanagerMaxTemplatesCount(userID string) int {
-	return o.getOverridesForUser(userID).AlertmanagerMaxTemplatesCount
-}
-
-func (o *Overrides) AlertmanagerMaxTemplateSize(userID string) int {
-	return o.getOverridesForUser(userID).AlertmanagerMaxTemplateSizeBytes
-}
-
-func (o *Overrides) AlertmanagerMaxDispatcherAggregationGroups(userID string) int {
-	return o.getOverridesForUser(userID).AlertmanagerMaxDispatcherAggregationGroups
-}
-
-func (o *Overrides) AlertmanagerMaxAlertsCount(userID string) int {
-	return o.getOverridesForUser(userID).AlertmanagerMaxAlertsCount
-}
-
-func (o *Overrides) AlertmanagerMaxAlertsSizeBytes(userID string) int {
-	return o.getOverridesForUser(userID).AlertmanagerMaxAlertsSizeBytes
-}
-
 func (l EffectiveLimits) ResultsCacheTTL() time.Duration {
 	return time.Duration(l.Limits.ResultsCacheTTL)
-}
-
-func (o *Overrides) ResultsCacheTTL(user string) time.Duration {
-	return o.ForUser(user).ResultsCacheTTL()
 }
 
 func (l EffectiveLimits) ResultsCacheTTLForOutOfOrderTimeWindow() time.Duration {
 	return time.Duration(l.Limits.ResultsCacheTTLForOutOfOrderTimeWindow)
 }
 
-func (o *Overrides) ResultsCacheTTLForOutOfOrderTimeWindow(user string) time.Duration {
-	return o.ForUser(user).ResultsCacheTTLForOutOfOrderTimeWindow()
-}
-
 func (l EffectiveLimits) ResultsCacheTTLForCardinalityQuery() time.Duration {
 	return time.Duration(l.Limits.ResultsCacheTTLForCardinalityQuery)
-}
-
-func (o *Overrides) ResultsCacheTTLForCardinalityQuery(user string) time.Duration {
-	return o.ForUser(user).ResultsCacheTTLForCardinalityQuery()
 }
 
 func (l EffectiveLimits) ResultsCacheTTLForLabelsQuery() time.Duration {
 	return time.Duration(l.Limits.ResultsCacheTTLForLabelsQuery)
 }
 
-func (o *Overrides) ResultsCacheTTLForLabelsQuery(user string) time.Duration {
-	return o.ForUser(user).ResultsCacheTTLForLabelsQuery()
-}
-
 func (l EffectiveLimits) ResultsCacheTTLForErrors() time.Duration {
 	return time.Duration(l.Limits.ResultsCacheTTLForErrors)
-}
-
-func (o *Overrides) ResultsCacheTTLForErrors(user string) time.Duration {
-	return o.ForUser(user).ResultsCacheTTLForErrors()
-}
-
-func (o *Overrides) ResultsCacheForUnalignedQueryEnabled(userID string) bool {
-	return o.getOverridesForUser(userID).ResultsCacheForUnalignedQueryEnabled
 }
 
 func (l EffectiveLimits) EnabledPromQLExperimentalFunctions() []string {
 	return l.Limits.EnabledPromQLExperimentalFunctions
 }
 
-func (o *Overrides) EnabledPromQLExperimentalFunctions(userID string) []string {
-	return o.ForUser(userID).EnabledPromQLExperimentalFunctions()
-}
-
 func (l EffectiveLimits) EnabledPromQLBinopFillModifiers() []string {
 	return l.Limits.EnabledPromQLBinopFillModifiers
-}
-
-func (o *Overrides) EnabledPromQLBinopFillModifiers(userID string) []string {
-	return o.ForUser(userID).EnabledPromQLBinopFillModifiers()
-}
-
-func (o *Overrides) Prom2RangeCompat(userID string) bool {
-	return o.getOverridesForUser(userID).Prom2RangeCompat
 }
 
 // OTelMetricSuffixesEnabled returns whether metric suffixes are added to metric names ingested through OTLP.
@@ -2060,36 +1397,8 @@ func (l EffectiveLimits) OTelMetricSuffixesEnabled() bool {
 	return v != nil && *v
 }
 
-func (o *Overrides) OTelMetricSuffixesEnabled(limitsKey string) bool {
-	return o.ForLimitsKey(limitsKey).OTelMetricSuffixesEnabled()
-}
-
-func (o *Overrides) OTelCreatedTimestampZeroIngestionEnabled(tenantID string) bool {
-	return o.getOverridesForUser(tenantID).OTelCreatedTimestampZeroIngestionEnabled
-}
-
 func (l EffectiveLimits) PromoteOTelResourceAttributes() []string {
 	return l.Limits.PromoteOTelResourceAttributes
-}
-
-func (o *Overrides) PromoteOTelResourceAttributes(tenantID string) []string {
-	return o.ForUser(tenantID).PromoteOTelResourceAttributes()
-}
-
-func (o *Overrides) OTelKeepIdentifyingResourceAttributes(tenantID string) bool {
-	return o.getOverridesForUser(tenantID).OTelKeepIdentifyingResourceAttributes
-}
-
-func (o *Overrides) OTelConvertHistogramsToNHCB(tenantID string) bool {
-	return o.getOverridesForUser(tenantID).OTelConvertHistogramsToNHCB
-}
-
-func (o *Overrides) OTelPromoteScopeMetadata(tenantID string) bool {
-	return o.getOverridesForUser(tenantID).OTelPromoteScopeMetadata
-}
-
-func (o *Overrides) OTelNativeDeltaIngestion(tenantID string) bool {
-	return o.getOverridesForUser(tenantID).OTelNativeDeltaIngestion
 }
 
 func (l EffectiveLimits) OTelTranslationStrategy() otlptranslator.TranslationStrategyOption {
@@ -2119,42 +1428,9 @@ func (l EffectiveLimits) OTelTranslationStrategy() otlptranslator.TranslationStr
 	return strategy
 }
 
-func (o *Overrides) OTelTranslationStrategy(limitsKey string) otlptranslator.TranslationStrategyOption {
-	return o.ForLimitsKey(limitsKey).OTelTranslationStrategy()
-}
-
-func (o *Overrides) OTelLabelNameUnderscoreSanitization(tenantID string) bool {
-	return o.getOverridesForUser(tenantID).OTelLabelNameUnderscoreSanitization
-}
-
-func (o *Overrides) OTelLabelNamePreserveMultipleUnderscores(tenantID string) bool {
-	return o.getOverridesForUser(tenantID).OTelLabelNamePreserveMultipleUnderscores
-}
-
 // IngestionArtificialDelay returns the artificial ingestion latency for a given user.
 func (l EffectiveLimits) IngestionArtificialDelay() time.Duration {
 	return time.Duration(l.Limits.IngestionArtificialDelay)
-}
-
-func (o *Overrides) DistributorIngestionArtificialDelay(tenantID string) time.Duration {
-	return o.ForUser(tenantID).IngestionArtificialDelay()
-}
-
-func (o *Overrides) AlignQueriesWithStep(userID string) bool {
-	return o.getOverridesForUser(userID).AlignQueriesWithStep
-}
-
-// IngestStorageReadConsistency returns the default read consistency for the tenant.
-func (o *Overrides) IngestStorageReadConsistency(userID string) string {
-	return o.getOverridesForUser(userID).IngestStorageReadConsistency
-}
-
-func (o *Overrides) IngestionPartitionsTenantShardSize(userID string) int {
-	return o.getOverridesForUser(userID).IngestionPartitionsTenantShardSize
-}
-
-func (o *Overrides) IngestionPartitionsTenantWriteShardSize(userID string) int {
-	return o.getOverridesForUser(userID).IngestionPartitionsTenantWriteShardSize
 }
 
 // EffectiveIngestionPartitionsTenantWriteShardSize returns the effective shard size for writes.
@@ -2173,19 +1449,6 @@ func (l EffectiveLimits) EffectiveIngestionPartitionsTenantWriteShardSize() int 
 	return writeSize
 }
 
-func (o *Overrides) EffectiveIngestionPartitionsTenantWriteShardSize(userID string) int {
-	return o.ForUser(userID).EffectiveIngestionPartitionsTenantWriteShardSize()
-}
-
-func (o *Overrides) SubquerySpinOffEnabled(userID string) bool {
-	return o.getOverridesForUser(userID).SubquerySpinOffEnabled
-}
-
-// LabelsQueryOptimizerEnabled returns whether labels query optimizations are enabled.
-func (o *Overrides) LabelsQueryOptimizerEnabled(userID string) bool {
-	return o.getOverridesForUser(userID).LabelsQueryOptimizerEnabled
-}
-
 // NameValidationScheme returns the name validation scheme to use for a particular tenant.
 // If a configured OTLP translation strategy doesn't escape names, UTF-8 validation is implied.
 func (l EffectiveLimits) NameValidationScheme() model.ValidationScheme {
@@ -2200,24 +1463,6 @@ func (l EffectiveLimits) NameValidationScheme() model.ValidationScheme {
 		return s
 	}
 	return model.LegacyValidation
-}
-
-func (o *Overrides) NameValidationScheme(limitsKey string) model.ValidationScheme {
-	return o.ForLimitsKey(limitsKey).NameValidationScheme()
-}
-
-// CardinalityAnalysisMaxResults returns the maximum number of results that
-// can be returned in a single cardinality API request.
-func (o *Overrides) CardinalityAnalysisMaxResults(userID string) int {
-	return o.getOverridesForUser(userID).CardinalityAnalysisMaxResults
-}
-
-func (o *Overrides) getOverridesForUser(userID string) *Limits {
-	return o.overrides.forUser(userID)
-}
-
-func (o *Overrides) getOverridesForLimitsKey(limitsKey string) *Limits {
-	return o.overrides.forLimitsKey(limitsKey)
 }
 
 // mergeMetadataOverrides implements limitsStruct.

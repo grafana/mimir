@@ -1546,7 +1546,7 @@ func TestSearchMetricNamesHandler_ShouldFetchMetadataFromIngesters(t *testing.T)
 
 		limits := defaultLimitsConfig()
 		limits.QueryIngestersWithin = 0 // Always query the ingester leaf, regardless of time range.
-		overrides := validation.NewOverrides(limits, nil)
+		overrides := validation.NewLimitsOverrides(limits, nil)
 
 		distQueryable := NewDistributorQueryable(dist, newMockConfigProvider(0), stats.NewQueryMetrics(nil), log.NewNopLogger())
 		return newMultiQueryable(cfg, distQueryable, nil, overrides, stats.NewQueryMetrics(nil), log.NewNopLogger())
@@ -2440,7 +2440,7 @@ func TestCheckSearchLimit(t *testing.T) {
 				hints:    &storage.SearchHints{Limit: tc.limit + 1},
 				cursor:   &searchCursor{Limit: tc.limit},
 			}
-			err := checkSearchLimit(ctx, req, limits.MaxSearchLimit)
+			err := checkSearchLimit(ctx, req, func(userID string) int { return limits.ForUser(userID).MaxSearchLimit })
 			if tc.wantErr != "" {
 				require.EqualError(t, err, tc.wantErr)
 			} else {
@@ -2460,14 +2460,14 @@ func TestSearchHandlers_MaxSearchLimit(t *testing.T) {
 		path    string
 		query   string
 		key     string
-		handler func(storage.Queryable, *validation.Overrides) http.Handler
+		handler func(storage.Queryable, *validation.LimitsOverrides) http.Handler
 	}{
 		{
 			name:  searchEndpointLabelNames,
 			path:  "/api/v1/search/label_names",
 			query: "search=a&algorithm=substring",
 			key:   "name",
-			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+			handler: func(q storage.Queryable, limits *validation.LimitsOverrides) http.Handler {
 				return SearchLabelNamesHandler(q, enabledSearchConfig(), limits)
 			},
 		},
@@ -2476,7 +2476,7 @@ func TestSearchHandlers_MaxSearchLimit(t *testing.T) {
 			path:  "/api/v1/search/label_values",
 			query: "label=job&search=a&algorithm=substring",
 			key:   "value",
-			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+			handler: func(q storage.Queryable, limits *validation.LimitsOverrides) http.Handler {
 				return SearchLabelValuesHandler(q, enabledSearchConfig(), limits)
 			},
 		},
@@ -2485,7 +2485,7 @@ func TestSearchHandlers_MaxSearchLimit(t *testing.T) {
 			path:  "/api/v1/search/metric_names",
 			query: "search=a&algorithm=substring",
 			key:   "name",
-			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+			handler: func(q storage.Queryable, limits *validation.LimitsOverrides) http.Handler {
 				return SearchMetricNamesHandler(q, enabledSearchConfig(), limits, log.NewNopLogger())
 			},
 		},
@@ -2581,23 +2581,23 @@ func TestSearchHandlers_MaxSearchLimitOverMultiQuerier(t *testing.T) {
 	results := []storage.SearchResult{sr("a", 1), sr("b", 1), sr("c", 1)}
 	endpoints := map[string]struct {
 		target  string
-		handler func(storage.Queryable, *validation.Overrides) http.Handler
+		handler func(storage.Queryable, *validation.LimitsOverrides) http.Handler
 	}{
 		"label names": {
 			target: "/api/v1/search/label_names?search=a",
-			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+			handler: func(q storage.Queryable, limits *validation.LimitsOverrides) http.Handler {
 				return SearchLabelNamesHandler(q, enabledSearchConfig(), limits)
 			},
 		},
 		"label values": {
 			target: "/api/v1/search/label_values?label=job&search=a",
-			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+			handler: func(q storage.Queryable, limits *validation.LimitsOverrides) http.Handler {
 				return SearchLabelValuesHandler(q, enabledSearchConfig(), limits)
 			},
 		},
 		"metric names": {
 			target: "/api/v1/search/metric_names?search=a",
-			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+			handler: func(q storage.Queryable, limits *validation.LimitsOverrides) http.Handler {
 				return SearchMetricNamesHandler(q, enabledSearchConfig(), limits, log.NewNopLogger())
 			},
 		},

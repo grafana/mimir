@@ -314,7 +314,7 @@ func TestNotifierSendsUserIDHeader(t *testing.T) {
 		# HELP cortex_prometheus_notifications_dropped_total Total number of alerts dropped due to errors when sending to Alertmanager.
 		# TYPE cortex_prometheus_notifications_dropped_total counter
 		cortex_prometheus_notifications_dropped_total{alertmanager="%s/api/v2/alerts", user="1"} 0
-	`, overrides.RulerAlertmanagerClientConfig("1").AlertmanagerURL)), "cortex_prometheus_notifications_dropped_total"))
+	`, overrides.ForUser("1").RulerAlertmanagerClientConfig.AlertmanagerURL)), "cortex_prometheus_notifications_dropped_total"))
 }
 
 func TestRuler_Rules(t *testing.T) {
@@ -1701,7 +1701,7 @@ func TestRuler_NotifySyncRulesAsync_ShouldTriggerRulesSyncingAndCorrectlyHandleT
 		tenantLimits := map[string]*validation.Limits{userID: validation.MockDefaultLimits()}
 		tenantLimits[userID].RulerTenantShardSize = 0
 
-		limits := validation.NewOverrides(*validation.MockDefaultLimits(), validation.NewMockTenantLimits(tenantLimits))
+		limits := validation.NewLimitsOverrides(*validation.MockDefaultLimits(), validation.NewMockTenantLimits(tenantLimits))
 		store, rulers, regs := startRulersForNotifySyncRulesAsync(t, numRulers, limits)
 
 		// Create some rule groups in the storage.

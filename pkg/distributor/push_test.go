@@ -482,7 +482,7 @@ func TestHandler_SkipExemplarUnmarshalingBasedOnLimits(t *testing.T) {
 
 			defaults := validation.MockDefaultLimits()
 			defaults.MaxGlobalExemplarsPerUser = tc.maxGlobalExemplarsPerUser
-			limits := validation.NewOverrides(*defaults, nil)
+			limits := validation.NewLimitsOverrides(*defaults, nil)
 
 			var gotReqEncoded *Request
 			handler := Handler(100000, nil, nil, true, false, limits, retryafter.Config{}, func(_ context.Context, pushReq *Request) error {
@@ -1075,7 +1075,7 @@ func TestHandler_ServerTiming(t *testing.T) {
 					IngestionArtificialDelay: model.Duration(tc.delay),
 				},
 			})
-			overrides := validation.NewOverrides(*prepareDefaultLimits(), limits)
+			overrides := validation.NewLimitsOverrides(*prepareDefaultLimits(), limits)
 
 			timeSource := &MockTimeSource{CurrentTime: time.Now()}
 			d := &Distributor{
@@ -1164,7 +1164,7 @@ func setupTestDistributor(t *testing.T) (*Distributor, func()) {
 		return &noopIngester{}, nil
 	})
 
-	overrides := validation.NewOverrides(limits, nil)
+	overrides := validation.NewLimitsOverrides(limits, nil)
 	distributor, err := New(distributorConfig, clientConfig, overrides, nil, nil, ingestersRing, nil, nil, true, true, nil, nil, nil, log.NewNopLogger())
 	require.NoError(t, err)
 	require.NoError(t, services.StartAndAwaitRunning(context.Background(), distributor))
@@ -1695,44 +1695,22 @@ func jsonMarshalStatus(t *testing.T, code codes.Code, msg string) []byte {
 
 type otlpLimitsMock struct{}
 
-func (o otlpLimitsMock) OTelMetricSuffixesEnabled(string) bool {
-	return false
+func (o otlpLimitsMock) limits() validation.EffectiveLimits {
+	l := &validation.Limits{
+		OTelTranslationStrategy:                  validation.OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithoutSuffixes),
+		NameValidationScheme:                     model.LegacyValidation,
+		OTelLabelNameUnderscoreSanitization:      true,
+		OTelLabelNamePreserveMultipleUnderscores: true,
+	}
+	return validation.NewEffectiveLimits(l, l)
 }
 
-func (o otlpLimitsMock) OTelCreatedTimestampZeroIngestionEnabled(string) bool {
-	return false
+func (o otlpLimitsMock) ForUser(string) validation.EffectiveLimits {
+	return o.limits()
 }
 
-func (o otlpLimitsMock) PromoteOTelResourceAttributes(string) []string {
-	return nil
-}
-
-func (o otlpLimitsMock) OTelKeepIdentifyingResourceAttributes(string) bool {
-	return false
-}
-
-func (o otlpLimitsMock) OTelConvertHistogramsToNHCB(string) bool { return false }
-
-func (o otlpLimitsMock) OTelPromoteScopeMetadata(string) bool {
-	return false
-}
-
-func (o otlpLimitsMock) OTelNativeDeltaIngestion(string) bool { return false }
-
-func (o otlpLimitsMock) OTelTranslationStrategy(string) otlptranslator.TranslationStrategyOption {
-	return otlptranslator.UnderscoreEscapingWithoutSuffixes
-}
-
-func (o otlpLimitsMock) NameValidationScheme(string) model.ValidationScheme {
-	return model.LegacyValidation
-}
-
-func (o otlpLimitsMock) OTelLabelNameUnderscoreSanitization(string) bool {
-	return true
-}
-
-func (o otlpLimitsMock) OTelLabelNamePreserveMultipleUnderscores(string) bool {
-	return true
+func (o otlpLimitsMock) ForLimitsKey(string) validation.EffectiveLimits {
+	return o.limits()
 }
 
 func promToMimirHistogram(h *prompb.Histogram) mimirpb.Histogram {

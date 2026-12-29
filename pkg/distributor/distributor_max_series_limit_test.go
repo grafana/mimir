@@ -324,7 +324,7 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 
 			defaults := prepareDefaultLimits()
 			defaults.MaxActiveSeriesPerUser = userLimit
-			d.limits = validation.NewOverrides(*defaults, nil)
+			d.limits = validation.NewLimitsOverrides(*defaults, nil)
 
 			var (
 				expectedUsers    []usagetrackerclient.UserSeries
@@ -451,7 +451,7 @@ func TestPrePushMaxSeriesLimitMiddleware_CombinesRejectedSamplesFromPreFilterAnd
 	limits := prepareDefaultLimits()
 	reg := prometheus.NewRegistry()
 	d := &Distributor{
-		limits:                             validation.NewOverrides(*limits, nil),
+		limits:                             validation.NewLimitsOverrides(*limits, nil),
 		usageTrackerClient:                 usageTracker,
 		discardedSamplesPerUserSeriesLimit: validation.DiscardedSamplesCounter(reg, reasonPerUserActiveSeriesLimit),
 	}

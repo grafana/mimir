@@ -5002,7 +5002,7 @@ func BenchmarkIngesterPush(b *testing.B) {
 					limitCfg := t.limitsCfg()
 					caCase.limitsCfg(&limitCfg)
 
-					overrides := validation.NewOverrides(limitCfg, nil)
+					overrides := validation.NewLimitsOverrides(limitCfg, nil)
 
 					var cam *costattribution.Manager
 					if caCase.customRegistry != nil {
@@ -5061,7 +5061,7 @@ func BenchmarkIngesterPushExemplars(b *testing.B) {
 			ctx := user.InjectOrgID(b.Context(), userID)
 			limits := defaultLimitsTestConfig()
 			limits.MaxGlobalExemplarsPerUser = 1_000_000
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 			ingester, r, err := prepareIngesterWithBlockStorageOverridesAndCostAttribution(b, defaultIngesterTestConfig(b), overrides, nil, "", "", prometheus.NewRegistry(), nil)
 			require.NoError(b, err)
 			startAndWaitHealthy(b, ingester, r)
@@ -6993,7 +6993,7 @@ func TestIngester_QueryStream_CounterResets(t *testing.T) {
 			NativeHistogramsIngestionEnabled: true,
 		},
 	}
-	override := validation.NewOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(limits))
+	override := validation.NewLimitsOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(limits))
 
 	i, r, err := prepareIngesterWithBlockStorageAndOverrides(t, cfg, override, nil, "", "", nil)
 	require.NoError(t, err)
@@ -7514,19 +7514,19 @@ func prepareIngesterWithBlocksStorage(t testing.TB, ingesterCfg Config, ingester
 }
 
 func prepareIngesterWithBlocksStorageAndLimits(t testing.TB, ingesterCfg Config, limits validation.Limits, ingestersRing ring.ReadRing, dataDir string, registerer prometheus.Registerer) (*Ingester, ring.ReadRing, error) {
-	overrides := validation.NewOverrides(limits, nil)
+	overrides := validation.NewLimitsOverrides(limits, nil)
 	return prepareIngesterWithBlockStorageAndOverrides(t, ingesterCfg, overrides, ingestersRing, dataDir, "", registerer)
 }
 
-func prepareIngesterWithBlockStorageAndOverrides(t testing.TB, ingesterCfg Config, overrides *validation.Overrides, ingestersRing ring.ReadRing, dataDir string, bucketDir string, registerer prometheus.Registerer) (*Ingester, ring.ReadRing, error) {
+func prepareIngesterWithBlockStorageAndOverrides(t testing.TB, ingesterCfg Config, overrides *validation.LimitsOverrides, ingestersRing ring.ReadRing, dataDir string, bucketDir string, registerer prometheus.Registerer) (*Ingester, ring.ReadRing, error) {
 	return prepareIngesterWithBlockStorageOverridesAndCostAttribution(t, ingesterCfg, overrides, ingestersRing, dataDir, bucketDir, registerer, nil)
 }
 
-func prepareIngesterWithBlockStorageOverridesAndCostAttribution(t testing.TB, ingesterCfg Config, overrides *validation.Overrides, ingestersRing ring.ReadRing, dataDir string, bucketDir string, registerer prometheus.Registerer, cam *costattribution.Manager) (*Ingester, ring.ReadRing, error) {
+func prepareIngesterWithBlockStorageOverridesAndCostAttribution(t testing.TB, ingesterCfg Config, overrides *validation.LimitsOverrides, ingestersRing ring.ReadRing, dataDir string, bucketDir string, registerer prometheus.Registerer, cam *costattribution.Manager) (*Ingester, ring.ReadRing, error) {
 	return prepareIngesterWithBlockStorageAndOverridesAndPartitionRing(t, ingesterCfg, overrides, ingestersRing, nil, dataDir, bucketDir, registerer, cam)
 }
 
-func prepareIngesterWithBlockStorageAndOverridesAndPartitionRing(t testing.TB, ingesterCfg Config, overrides *validation.Overrides, ingestersRing ring.ReadRing, partitionsRing *ring.PartitionRingWatcher, dataDir string, bucketDir string, registerer prometheus.Registerer, cam *costattribution.Manager) (*Ingester, ring.ReadRing, error) {
+func prepareIngesterWithBlockStorageAndOverridesAndPartitionRing(t testing.TB, ingesterCfg Config, overrides *validation.LimitsOverrides, ingestersRing ring.ReadRing, partitionsRing *ring.PartitionRingWatcher, dataDir string, bucketDir string, registerer prometheus.Registerer, cam *costattribution.Manager) (*Ingester, ring.ReadRing, error) {
 	// Create a data dir if none has been provided.
 	if dataDir == "" {
 		dataDir = t.TempDir()
@@ -7818,7 +7818,7 @@ func TestIngester_OpenExistingTSDBOnStartup(t *testing.T) {
 		t.Run(testName, func(t *testing.T) {
 			limits := defaultLimitsTestConfig()
 
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 
 			// Create a temporary directory for TSDB
 			tempDir := t.TempDir()
@@ -8917,7 +8917,7 @@ func TestHeadCompactionOnStartup(t *testing.T) {
 
 	limits := defaultLimitsTestConfig()
 
-	overrides := validation.NewOverrides(limits, nil)
+	overrides := validation.NewLimitsOverrides(limits, nil)
 
 	ingesterCfg := defaultIngesterTestConfig(t)
 	ingesterCfg.BlocksStorageConfig.TSDB.Dir = tempDir
@@ -9994,7 +9994,7 @@ func TestIngesterUserLimitExceeded(t *testing.T) {
 	testLimits := func() {
 		// Append to two series, expect series-exceeded error.
 		_, err = ing.Push(ctx, mimirpb.ToWriteRequest([][]mimirpb.LabelAdapter{labels1, labels3}, []mimirpb.Sample{sample2, sample3}, nil, nil, mimirpb.API))
-		expectedErr := newErrorWithStatus(wrapOrAnnotateWithUser(newPerUserSeriesLimitReachedError(ing.limiter.limits.MaxGlobalSeriesPerUser(userID)), userID), codes.FailedPrecondition)
+		expectedErr := newErrorWithStatus(wrapOrAnnotateWithUser(newPerUserSeriesLimitReachedError(ing.limiter.limits.ForUser(userID).MaxGlobalSeriesPerUser), userID), codes.FailedPrecondition)
 		checkErrorWithStatus(t, err, expectedErr)
 
 		// Append two metadata, expect no error since metadata is a best effort approach.
@@ -10091,7 +10091,7 @@ func TestIngesterMetricLimitExceeded(t *testing.T) {
 	testLimits := func() {
 		// Append two series, expect series-exceeded error.
 		_, err = ing.Push(ctx, mimirpb.ToWriteRequest([][]mimirpb.LabelAdapter{labels1, labels3}, []mimirpb.Sample{sample2, sample3}, nil, nil, mimirpb.API))
-		expectedErr := newErrorWithStatus(wrapOrAnnotateWithUser(newPerMetricSeriesLimitReachedError(ing.limiter.limits.MaxGlobalSeriesPerMetric(userID), labels3), userID), codes.FailedPrecondition)
+		expectedErr := newErrorWithStatus(wrapOrAnnotateWithUser(newPerMetricSeriesLimitReachedError(ing.limiter.limits.ForUser(userID).MaxGlobalSeriesPerMetric, labels3), userID), codes.FailedPrecondition)
 		checkErrorWithStatus(t, err, expectedErr)
 
 		// Append two metadata for the same metric. Drop the second one, and expect no error since metadata is a best effort approach.
@@ -10564,7 +10564,7 @@ func TestIngesterActiveSeries(t *testing.T) {
 			limits := defaultLimitsTestConfig()
 			limits.ActiveSeriesBaseCustomTrackersConfig = activeSeriesDefaultConfig
 			limits.NativeHistogramsIngestionEnabled = true
-			overrides := validation.NewOverrides(limits, activeSeriesTenantOverride)
+			overrides := validation.NewLimitsOverrides(limits, activeSeriesTenantOverride)
 
 			ing, r, err := prepareIngesterWithBlockStorageAndOverrides(t, cfg, overrides, nil, "", "", registry)
 			require.NoError(t, err)
@@ -10691,7 +10691,7 @@ func TestIngesterActiveSeriesConfigChanges(t *testing.T) {
 				limits := defaultLimitsTestConfig()
 				limits.ActiveSeriesBaseCustomTrackersConfig = activeSeriesDefaultConfig
 				limits.NativeHistogramsIngestionEnabled = true
-				override := validation.NewOverrides(limits, activeSeriesTenantOverride)
+				override := validation.NewLimitsOverrides(limits, activeSeriesTenantOverride)
 				ingester.limits = override
 				currentTime = time.Now()
 				// First update reloads the config: test_user should immediately show new matchers with preserved counts.
@@ -10784,7 +10784,7 @@ func TestIngesterActiveSeriesConfigChanges(t *testing.T) {
 				limits := defaultLimitsTestConfig()
 				limits.ActiveSeriesBaseCustomTrackersConfig = activeSeriesDefaultConfig
 				limits.NativeHistogramsIngestionEnabled = true
-				override := validation.NewOverrides(limits, nil)
+				override := validation.NewLimitsOverrides(limits, nil)
 				ingester.limits = override
 				ingester.updateActiveSeries(currentTime)
 				expectedMetrics = `
@@ -10870,7 +10870,7 @@ func TestIngesterActiveSeriesConfigChanges(t *testing.T) {
 				limits := defaultLimitsTestConfig()
 				limits.ActiveSeriesBaseCustomTrackersConfig = activeSeriesDefaultConfig
 				limits.NativeHistogramsIngestionEnabled = true
-				override := validation.NewOverrides(limits, activeSeriesTenantOverride)
+				override := validation.NewLimitsOverrides(limits, activeSeriesTenantOverride)
 				ingester.limits = override
 				ingester.updateActiveSeries(currentTime)
 				expectedMetrics = `
@@ -10956,7 +10956,7 @@ func TestIngesterActiveSeriesConfigChanges(t *testing.T) {
 
 				// Remove all configs: series preserved, matchers re-evaluated (now empty), counts remain.
 				limits := defaultLimitsTestConfig()
-				override := validation.NewOverrides(limits, nil)
+				override := validation.NewLimitsOverrides(limits, nil)
 				ingester.limits = override
 				ingester.updateActiveSeries(currentTime)
 				expectedMetrics = `
@@ -10993,12 +10993,12 @@ func TestIngesterActiveSeriesConfigChanges(t *testing.T) {
 			limits := defaultLimitsTestConfig()
 			limits.ActiveSeriesBaseCustomTrackersConfig = testData.activeSeriesConfig
 			limits.NativeHistogramsIngestionEnabled = true
-			var overrides *validation.Overrides
+			var overrides *validation.LimitsOverrides
 			// Without this, TenantLimitsMock(nil) != nil when using getOverridesForUser in limits.go
 			if testData.tenantLimits != nil {
-				overrides = validation.NewOverrides(limits, testData.tenantLimits)
+				overrides = validation.NewLimitsOverrides(limits, testData.tenantLimits)
 			} else {
-				overrides = validation.NewOverrides(limits, nil)
+				overrides = validation.NewLimitsOverrides(limits, nil)
 			}
 
 			ing, r, err := prepareIngesterWithBlockStorageAndOverrides(t, cfg, overrides, nil, "", "", registry)
@@ -11052,7 +11052,7 @@ func testIngesterOutOfOrder(t *testing.T,
 	l.NativeHistogramsIngestionEnabled = true
 	tenantOverride := new(TenantLimitsMock)
 	tenantOverride.On("ByUserID", "test").Return(nil)
-	override := validation.NewOverrides(l, tenantOverride)
+	override := validation.NewLimitsOverrides(l, tenantOverride)
 
 	setOOOTimeWindow := func(oooTW model.Duration) {
 		tenantOverride.ExpectedCalls = nil
@@ -11310,7 +11310,7 @@ func testIngesterOutOfOrderCompactHead(t *testing.T,
 			NativeHistogramsIngestionEnabled: true,
 		},
 	}
-	override := validation.NewOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(limits))
+	override := validation.NewLimitsOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(limits))
 
 	i, r, err := prepareIngesterWithBlockStorageAndOverrides(t, cfg, override, nil, "", "", nil)
 	require.NoError(t, err)
@@ -11391,7 +11391,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 			NativeHistogramsIngestionEnabled: true,
 		},
 	}
-	override := validation.NewOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(limits))
+	override := validation.NewLimitsOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(limits))
 
 	i, r, err := prepareIngesterWithBlockStorageAndOverrides(t, cfg, override, nil, "", "", nil)
 	require.NoError(t, err)
@@ -11463,7 +11463,7 @@ func Test_Ingester_ShipperLabelsOutOfOrderBlocksOnUpload(t *testing.T) {
 				},
 			}
 
-			override := validation.NewOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(tenantLimits))
+			override := validation.NewLimitsOverrides(defaultLimitsTestConfig(), validation.NewMockTenantLimits(tenantLimits))
 
 			tmpDir := t.TempDir()
 			bucketDir := t.TempDir()
@@ -11564,7 +11564,7 @@ func testIngesterCanEnableIngestAndQueryNativeHistograms(t *testing.T, sampleHis
 	userID := "1"
 	tenantOverride := new(TenantLimitsMock)
 	tenantOverride.On("ByUserID", userID).Return(nil)
-	override := validation.NewOverrides(limits, tenantOverride)
+	override := validation.NewLimitsOverrides(limits, tenantOverride)
 
 	setNativeHistogramsIngestionEnabled := func(enabled bool) {
 		tenantOverride.ExpectedCalls = nil
@@ -12387,7 +12387,7 @@ func TestIngester_SampledUserLimitExceeded(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, res)
 
-	expectedError := wrapOrAnnotateWithUser(ing.errorSamplers.maxSeriesPerUserLimitExceeded.WrapError(newPerUserSeriesLimitReachedError(ing.limiter.limits.MaxGlobalSeriesPerUser(userID))), userID)
+	expectedError := wrapOrAnnotateWithUser(ing.errorSamplers.maxSeriesPerUserLimitExceeded.WrapError(newPerUserSeriesLimitReachedError(ing.limiter.limits.ForUser(userID).MaxGlobalSeriesPerUser)), userID)
 	require.Error(t, expectedError)
 
 	// We push 2 times more than errorSampleRate series hitting the max-series-per-user limit, i.e., 10 series in total.
@@ -12488,7 +12488,7 @@ func TestIngester_SampledMetricLimitExceeded(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, res)
 
-	expectedError := wrapOrAnnotateWithUser(ing.errorSamplers.maxSeriesPerUserLimitExceeded.WrapError(newPerMetricSeriesLimitReachedError(ing.limiter.limits.MaxGlobalSeriesPerMetric(userID), metricLabelAdapters2)), userID)
+	expectedError := wrapOrAnnotateWithUser(ing.errorSamplers.maxSeriesPerUserLimitExceeded.WrapError(newPerMetricSeriesLimitReachedError(ing.limiter.limits.ForUser(userID).MaxGlobalSeriesPerMetric, metricLabelAdapters2)), userID)
 	require.Error(t, expectedError)
 
 	// We push 2 times more than errorSampleRate series hitting the max-series-per-metric, i.e., 10 series in total.
@@ -12584,7 +12584,7 @@ func TestIngester_lastUpdatedTimeIsNotInTheFuture(t *testing.T) {
 
 	l := defaultLimitsTestConfig()
 	l.CreationGracePeriod = model.Duration(time.Hour) * 24 * 365 * 15 // 15 years in the future
-	override := validation.NewOverrides(l, nil)
+	override := validation.NewLimitsOverrides(l, nil)
 
 	// Create ingester
 	i, r, err := prepareIngesterWithBlockStorageAndOverrides(t, cfg, override, nil, "", "", nil)
@@ -12693,7 +12693,7 @@ func TestIngester_Starting(t *testing.T) {
 func TestIngester_PrepareUnregisterHandler(t *testing.T) {
 	ctx := context.Background()
 
-	overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+	overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 
 	type testCase struct {
 		name                     string
@@ -13011,7 +13011,7 @@ func TestIngester_NotifyPreCommit(t *testing.T) {
 	// Simple test that checks NotifyPreCommit doesn't fail, and fsync count increases when it's called.
 	cfg := defaultIngesterTestConfig(t)
 	limits := defaultLimitsTestConfig()
-	overrides := validation.NewOverrides(limits, nil)
+	overrides := validation.NewLimitsOverrides(limits, nil)
 
 	tempDir := t.TempDir()
 	cfg.BlocksStorageConfig.TSDB.Dir = tempDir
@@ -13333,7 +13333,7 @@ func TestIngesterXOR2EncodingRuntimeToggle(t *testing.T) {
 			tenantOverride := new(TenantLimitsMock)
 			tenantOverride.On("ByUserID", userID).Return(&validation.Limits{FloatChunkEncoding: testData.initialLimit})
 
-			override := validation.NewOverrides(defaultLimitsTestConfig(), tenantOverride)
+			override := validation.NewLimitsOverrides(defaultLimitsTestConfig(), tenantOverride)
 
 			cfg := defaultIngesterTestConfig(t)
 			cfg.TSDBConfigUpdatePeriod = 1 * time.Second
@@ -13466,7 +13466,7 @@ func TestIngesterHistogramSTEncodingRuntimeToggle(t *testing.T) {
 			tenantOverride := new(TenantLimitsMock)
 			tenantOverride.On("ByUserID", userID).Return(&validation.Limits{HistogramChunkEncoding: testData.initialLimit, NativeHistogramsIngestionEnabled: true})
 
-			override := validation.NewOverrides(defaultLimitsTestConfig(), tenantOverride)
+			override := validation.NewLimitsOverrides(defaultLimitsTestConfig(), tenantOverride)
 
 			cfg := defaultIngesterTestConfig(t)
 			cfg.TSDBConfigUpdatePeriod = 1 * time.Second

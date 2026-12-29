@@ -19,6 +19,7 @@ import (
 	"github.com/grafana/mimir/pkg/storage/tsdb"
 	"github.com/grafana/mimir/pkg/storage/tsdb/bucketindex"
 	"github.com/grafana/mimir/pkg/util"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 //go:embed compactor_tenants.gohtml
@@ -91,10 +92,10 @@ func (c *MultitenantCompactor) PlannedJobsHandler(w http.ResponseWriter, req *ht
 
 	showBlocks := req.Form.Get("show_blocks") == "on"
 	showCompactors := !c.compactorCfg.SchedulerClientConfig.Enabled && req.Form.Get("show_compactors") == "on"
-	tenantSplitGroups := c.cfgProvider.CompactorSplitGroups(tenantID)
+	tenantSplitGroups := c.cfgProvider.ForUser(tenantID).CompactorSplitGroups
 
-	tenantMergeShards := c.cfgProvider.CompactorSplitAndMergeShards(tenantID)
-	tenantOOOMergeShards := c.cfgProvider.CompactorOOOSplitAndMergeShards(tenantID)
+	tenantMergeShards := c.cfgProvider.ForUser(tenantID).CompactorSplitAndMergeShards
+	tenantOOOMergeShards := c.cfgProvider.ForUser(tenantID).CompactorOOOSplitAndMergeShards()
 
 	mergeShards := tenantMergeShards
 	if sc := req.Form.Get("merge_shards"); sc != "" {
@@ -203,6 +204,12 @@ type configProviderAdapter struct {
 	splitGroups    int
 }
 
-func (c *configProviderAdapter) CompactorSplitAndMergeShards(string) int    { return c.mergeShards }
-func (c *configProviderAdapter) CompactorOOOSplitAndMergeShards(string) int { return c.oooMergeShards }
-func (c *configProviderAdapter) CompactorSplitGroups(string) int            { return c.splitGroups }
+func (c *configProviderAdapter) ForUser(userID string) validation.EffectiveLimits {
+	l := c.ConfigProvider.ForUser(userID)
+	overridden := *l.Limits
+	overridden.CompactorSplitAndMergeShards = c.mergeShards
+	overridden.CompactorOOOSplitAndMergeShards = c.oooMergeShards
+	overridden.CompactorSplitGroups = c.splitGroups
+	l.Limits = &overridden
+	return l
+}

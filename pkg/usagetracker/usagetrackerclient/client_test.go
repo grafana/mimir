@@ -30,6 +30,7 @@ import (
 	"github.com/grafana/mimir/pkg/usagetracker"
 	"github.com/grafana/mimir/pkg/usagetracker/trackerop"
 	"github.com/grafana/mimir/pkg/usagetracker/usagetrackerpb"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 // mockLimitsProvider is a mock implementation of limitsProvider.
@@ -43,11 +44,9 @@ func newMockLimitsProvider() *mockLimitsProvider {
 	}
 }
 
-func (m *mockLimitsProvider) MaxActiveOrGlobalSeriesPerUser(userID string) int {
-	if limit, ok := m.limits[userID]; ok {
-		return limit
-	}
-	return 0 // No limit
+func (m *mockLimitsProvider) ForLimitsKey(limitsKey string) validation.EffectiveLimits {
+	l := &validation.Limits{MaxActiveSeriesPerUser: m.limits[limitsKey]} // 0 means no limit.
+	return validation.NewEffectiveLimits(l, l)
 }
 
 type noopUsageTrackerRejectionObserver struct{}

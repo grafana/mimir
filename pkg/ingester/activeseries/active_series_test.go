@@ -316,7 +316,7 @@ func TestActiveSeries_UpdateSeries_WithCostAttribution(t *testing.T) {
 	}
 	user5.CostAttributionBaseTrackers.Canonicalize()
 	user5.ComputeCostAttributionConfigHash()
-	limits := validation.NewOverrides(validation.Limits{}, validation.NewMockTenantLimits(map[string]*validation.Limits{"user5": user5}))
+	limits := validation.NewLimitsOverrides(validation.Limits{}, validation.NewMockTenantLimits(map[string]*validation.Limits{"user5": user5}))
 	reg := prometheus.NewRegistry()
 	manager, err := costattribution.NewManager(5*time.Second, 10*time.Second, log.NewNopLogger(), limits, reg, reg)
 	require.NoError(t, err)

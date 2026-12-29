@@ -148,7 +148,7 @@ func (sq *schedulerQueue) maxQueriers(userID string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, sq.limits.MaxQueriersPerUser), nil
+	return validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, func(userID string) int { return sq.limits.ForUser(userID).MaxQueriersPerTenant }), nil
 }
 
 // OpenReservation opens a reservation at key for tenantID. It rejects an invalid tenant ID first,

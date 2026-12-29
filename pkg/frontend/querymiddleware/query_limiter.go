@@ -66,7 +66,7 @@ func (ql *queryLimiterMiddleware) Do(ctx context.Context, req MetricsQueryReques
 	var tenantMinAllowedFrequency string
 
 	for _, tenantID := range tenantIDs {
-		for _, limitedQuery := range ql.limits.LimitedQueries(tenantID) {
+		for _, limitedQuery := range ql.limits.ForUser(tenantID).LimitedQueries() {
 			if strings.TrimSpace(limitedQuery.Query) == query {
 				level.Debug(spanLog).Log("msg", "query limiter matched exact query", "query", query, "user", tenantID)
 				if limitedQueryToEnforce.Query == "" {

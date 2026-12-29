@@ -76,12 +76,12 @@ func TestUserMetricsMetadata(t *testing.T) {
 			// Mock the ring
 			ring := &ringCountMock{instancesCount: 1, zonesCount: 1}
 
-			limits := validation.NewOverrides(validation.Limits{
+			limits := validation.NewLimitsOverrides(validation.Limits{
 				MaxGlobalMetricsWithMetadataPerUser: testData.maxMetadataPerUser,
 				MaxGlobalMetadataPerMetric:          testData.maxMetadataPerMetric,
 			}, nil)
 
-			strategy := newIngesterRingLimiterStrategy(ring, 1, false, "", limits.IngestionTenantShardSize)
+			strategy := newIngesterRingLimiterStrategy(ring, 1, false, "", func(userID string) int { return limits.ForUser(userID).IngestionTenantShardSize })
 			limiter := NewLimiter(limits, strategy)
 
 			metrics := newIngesterMetrics(
@@ -131,8 +131,8 @@ func (t noopTestingT) Errorf(string, ...interface{}) {}
 
 func TestUserMetricsMetadataRequest_LimitPerMetricOnePicksTheSameRecord(t *testing.T) {
 	ring := &ringCountMock{instancesCount: 1, zonesCount: 1}
-	limits := validation.NewOverrides(validation.Limits{}, nil)
-	limiter := NewLimiter(limits, newIngesterRingLimiterStrategy(ring, 1, false, "", limits.IngestionTenantShardSize))
+	limits := validation.NewLimitsOverrides(validation.Limits{}, nil)
+	limiter := NewLimiter(limits, newIngesterRingLimiterStrategy(ring, 1, false, "", func(userID string) int { return limits.ForUser(userID).IngestionTenantShardSize }))
 	metrics := newIngesterMetrics(prometheus.NewPedanticRegistry(), true, func() *InstanceLimits { return nil }, nil, nil, nil)
 	mm := newMetadataMap(limiter, metrics, newIngesterErrSamplers(0), "test")
 
@@ -156,8 +156,8 @@ func TestUserMetricsMetadataRequest(t *testing.T) {
 	// Mock the ring
 	ring := &ringCountMock{instancesCount: 1, zonesCount: 1}
 
-	limits := validation.NewOverrides(validation.Limits{}, nil)
-	strategy := newIngesterRingLimiterStrategy(ring, 1, false, "", limits.IngestionTenantShardSize)
+	limits := validation.NewLimitsOverrides(validation.Limits{}, nil)
+	strategy := newIngesterRingLimiterStrategy(ring, 1, false, "", func(userID string) int { return limits.ForUser(userID).IngestionTenantShardSize })
 	limiter := NewLimiter(limits, strategy)
 
 	metrics := newIngesterMetrics(

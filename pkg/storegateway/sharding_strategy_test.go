@@ -27,6 +27,7 @@ import (
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/util/extprom"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestShuffleShardingStrategy(t *testing.T) {
@@ -500,12 +501,12 @@ type shardingLimitsMock struct {
 	storeGatewayTenantShardSizePerZone int
 }
 
-func (m *shardingLimitsMock) StoreGatewayTenantShardSize(_ string) int {
-	return m.storeGatewayTenantShardSize
-}
-
-func (m *shardingLimitsMock) StoreGatewayTenantShardSizePerZone(_ string) int {
-	return m.storeGatewayTenantShardSizePerZone
+func (m *shardingLimitsMock) ForUser(_ string) validation.EffectiveLimits {
+	l := &validation.Limits{
+		StoreGatewayTenantShardSize:        m.storeGatewayTenantShardSize,
+		StoreGatewayTenantShardSizePerZone: m.storeGatewayTenantShardSizePerZone,
+	}
+	return validation.NewEffectiveLimits(l, l)
 }
 
 // TestShuffleShardingStrategy_RFMigration tests that during zone-aware replication factor migrations,

@@ -867,7 +867,7 @@ func (r *Ruler) listRuleGroupsToSyncForUsers(ctx context.Context, userIDs []stri
 			continue
 		}
 
-		if shardSize := r.limits.RulerTenantShardSize(userID); shardSize > 0 {
+		if shardSize := r.limits.ForUser(userID).RulerTenantShardSize; shardSize > 0 {
 			subRing := r.ring.ShuffleShard(userID, shardSize)
 
 			// Include the user only if it belongs to this ruler shard.
@@ -967,8 +967,8 @@ func filterRuleGroupsByEnabled(configs map[string]rulespb.RuleGroupList, limits 
 	// Quick case: nothing if do if no user has rules disabled.
 	shouldFilter := false
 	for userID := range configs {
-		recordingEnabled := limits.RulerRecordingRulesEvaluationEnabled(userID)
-		alertingEnabled := limits.RulerAlertingRulesEvaluationEnabled(userID)
+		recordingEnabled := limits.ForUser(userID).RulerRecordingRulesEvaluationEnabled
+		alertingEnabled := limits.ForUser(userID).RulerAlertingRulesEvaluationEnabled
 
 		if !recordingEnabled || !alertingEnabled {
 			shouldFilter = true
@@ -984,8 +984,8 @@ func filterRuleGroupsByEnabled(configs map[string]rulespb.RuleGroupList, limits 
 	filtered = make(map[string]rulespb.RuleGroupList, len(configs))
 
 	for userID, groups := range configs {
-		recordingEnabled := limits.RulerRecordingRulesEvaluationEnabled(userID)
-		alertingEnabled := limits.RulerAlertingRulesEvaluationEnabled(userID)
+		recordingEnabled := limits.ForUser(userID).RulerRecordingRulesEvaluationEnabled
+		alertingEnabled := limits.ForUser(userID).RulerAlertingRulesEvaluationEnabled
 
 		// Quick case: nothing to do if all rules are enabled.
 		if recordingEnabled && alertingEnabled {
@@ -1144,8 +1144,8 @@ func applyRuleGroupLimits(configs map[string]rulespb.RuleGroupList, limits Rules
 	for userID, groups := range configs {
 		adjusted[userID] = groups
 
-		tenantMinInterval := limits.RulerMinRuleEvaluationInterval(userID)
-		tenantMaxRuleEvaluationResults := limits.RulerMaxRuleEvaluationResults(userID)
+		tenantMinInterval := limits.ForUser(userID).RulerMinRuleEvaluationInterval()
+		tenantMaxRuleEvaluationResults := limits.ForUser(userID).RulerMaxRuleEvaluationResults
 
 		if tenantMinInterval <= 0 && tenantMaxRuleEvaluationResults <= 0 {
 			// Fast-path when no rule group limits were set for the tenant.
@@ -1206,13 +1206,13 @@ func (r *Ruler) GetRules(ctx context.Context, req RulesRequest) (*RulesResponse,
 
 	// Return an error when rule evaluation is completely disabled for the tenant. Otherwise, the caller has no way
 	// to tell if a tenant doesn't have any rules loaded, or the tenant is limited from evaluating the rules.
-	if !r.limits.RulerRecordingRulesEvaluationEnabled(userID) && !r.limits.RulerAlertingRulesEvaluationEnabled(userID) {
+	if !r.limits.ForUser(userID).RulerRecordingRulesEvaluationEnabled && !r.limits.ForUser(userID).RulerAlertingRulesEvaluationEnabled {
 		return nil, "", errTenantRuleEvaluationDisabled
 	}
 
 	rr := ring.ReadRing(r.ring)
 
-	if shardSize := r.limits.RulerTenantShardSize(userID); shardSize > 0 {
+	if shardSize := r.limits.ForUser(userID).RulerTenantShardSize; shardSize > 0 {
 		rr = r.ring.ShuffleShard(userID, shardSize)
 	}
 
@@ -1311,10 +1311,10 @@ func (r *Ruler) Rules(ctx context.Context, in *RulesRequest) (*RulesResponse, er
 		Groups: groupDescs,
 	}
 	// Return a corresponding warning if tenant's rule evaluation is *partially* disabled.
-	if !r.limits.RulerRecordingRulesEvaluationEnabled(userID) {
+	if !r.limits.ForUser(userID).RulerRecordingRulesEvaluationEnabled {
 		resp.Warnings = append(resp.Warnings, errRulesEvaluationDisabled)
 	}
-	if !r.limits.RulerAlertingRulesEvaluationEnabled(userID) {
+	if !r.limits.ForUser(userID).RulerAlertingRulesEvaluationEnabled {
 		resp.Warnings = append(resp.Warnings, errAlertingRulesEvaluationDisabled)
 	}
 	return resp, nil
@@ -1509,24 +1509,24 @@ func tokenGreaterThanOrEqual(tokenA string, tokenB string) bool {
 // IsMaxRuleGroupsLimited returns true if there is a limit set for the max
 // number of rule groups for the tenant and namespace.
 func (r *Ruler) IsMaxRuleGroupsLimited(userID, namespace string) bool {
-	return r.limits.RulerMaxRuleGroupsPerTenant(userID, namespace) > 0
+	return r.limits.ForUser(userID).RulerMaxRuleGroupsPerTenant(namespace) > 0
 }
 
 // IsNamespaceSpecificRuleGroupLimitConfigured returns true if a namespace-specific
 // limit is configured for the given namespace.
 func (r *Ruler) IsNamespaceSpecificRuleGroupLimitConfigured(userID, namespace string) bool {
-	return r.limits.RulerMaxRuleGroupsPerTenantByNamespaceConfigured(userID, namespace)
+	return r.limits.ForUser(userID).RulerMaxRuleGroupsPerTenantByNamespaceConfigured(namespace)
 }
 
 // NameValidationScheme returns the validation scheme to use for a particular tenant.
 func (r *Ruler) NameValidationScheme(userID string) model.ValidationScheme {
-	return r.limits.NameValidationScheme(userID)
+	return r.limits.ForLimitsKey(userID).NameValidationScheme()
 }
 
 // AssertMaxRuleGroups limit has not been reached compared to the current
 // number of total rule groups in input and returns an error if so.
 func (r *Ruler) AssertMaxRuleGroups(userID, namespace string, rg int) error {
-	limit := r.limits.RulerMaxRuleGroupsPerTenant(userID, namespace)
+	limit := r.limits.ForUser(userID).RulerMaxRuleGroupsPerTenant(namespace)
 
 	if limit <= 0 {
 		return nil
@@ -1543,7 +1543,7 @@ func (r *Ruler) AssertMaxRuleGroups(userID, namespace string, rg int) error {
 // number of rules in a rule group and namespace combination in input, returns an error if so.
 // If the limit is set to 0 (or less), then there is no limit.
 func (r *Ruler) AssertMaxRulesPerRuleGroup(userID, namespace string, rules int) error {
-	limit := r.limits.RulerMaxRulesPerRuleGroup(userID, namespace)
+	limit := r.limits.ForUser(userID).RulerMaxRulesPerRuleGroup(namespace)
 
 	if limit <= 0 {
 		return nil
@@ -1556,7 +1556,7 @@ func (r *Ruler) AssertMaxRulesPerRuleGroup(userID, namespace string, rules int) 
 }
 
 func (r *Ruler) AssertMinRuleEvaluationInterval(userID string, interval time.Duration) error {
-	limit := r.limits.RulerMinRuleEvaluationInterval(userID)
+	limit := r.limits.ForUser(userID).RulerMinRuleEvaluationInterval()
 
 	if limit <= 0 {
 		return nil
@@ -1723,7 +1723,7 @@ func (r *Ruler) ListUserRuleGroups(w http.ResponseWriter, req *http.Request) {
 //
 // This function MUST be exported to let GEM call it too.
 func (r *Ruler) NotifySyncRulesAsync(userID string) {
-	if !r.limits.RulerSyncRulesOnChangesEnabled(userID) {
+	if !r.limits.ForUser(userID).RulerSyncRulesOnChangesEnabled {
 		return
 	}
 

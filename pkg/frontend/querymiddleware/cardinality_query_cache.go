@@ -37,7 +37,7 @@ type cardinalityQueryTTL struct {
 }
 
 func (c *cardinalityQueryTTL) ttl(userID string) time.Duration {
-	return c.limits.ResultsCacheTTLForCardinalityQuery(userID)
+	return c.limits.ForUser(userID).ResultsCacheTTLForCardinalityQuery()
 }
 
 func (DefaultCacheKeyGenerator) LabelValuesCardinality(r *http.Request) (*GenericQueryCacheKey, error) {

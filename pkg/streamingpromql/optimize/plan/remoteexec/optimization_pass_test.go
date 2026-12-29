@@ -25,6 +25,7 @@ import (
 	"github.com/grafana/mimir/pkg/streamingpromql/testutils"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util/promqlext"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestOptimizationPass(t *testing.T) {
@@ -1389,7 +1390,9 @@ func rewriteForSubquerySpinoff(ctx context.Context, expr string) (string, error)
 
 type mockLimits struct{}
 
-func (m *mockLimits) QueryShardingTotalShards(userID string) int        { return 2 }
-func (m *mockLimits) QueryShardingMaxRegexpSizeBytes(userID string) int { return 0 }
-func (m *mockLimits) QueryShardingMaxShardedQueries(userID string) int  { return 0 }
-func (m *mockLimits) CompactorSplitAndMergeShards(userID string) int    { return 0 }
+func (m *mockLimits) ForUser(string) validation.EffectiveLimits {
+	l := &validation.Limits{
+		QueryShardingTotalShards: 2,
+	}
+	return validation.NewEffectiveLimits(l, l)
+}

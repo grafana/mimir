@@ -23,6 +23,7 @@ import (
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/plan/splitandcache"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 // TestSubquerySpinOff_Correctness confirms that spinning off subqueries from instant queries inside the
@@ -250,4 +251,7 @@ func execInstantQuery(t *testing.T, ctx context.Context, engine *streamingpromql
 
 type spinOffEnabledLimits struct{}
 
-func (spinOffEnabledLimits) SubquerySpinOffEnabled(string) bool { return true }
+func (spinOffEnabledLimits) ForUser(string) validation.EffectiveLimits {
+	l := &validation.Limits{SubquerySpinOffEnabled: true}
+	return validation.NewEffectiveLimits(l, l)
+}

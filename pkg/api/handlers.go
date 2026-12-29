@@ -229,7 +229,7 @@ func NewQuerierHandler(
 	metrics *querier.RequestMetrics,
 	reg prometheus.Registerer,
 	logger log.Logger,
-	limits *validation.Overrides,
+	limits *validation.LimitsOverrides,
 	extractor propagation.Extractor,
 ) http.Handler {
 	const (

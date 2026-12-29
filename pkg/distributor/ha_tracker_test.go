@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/stretchr/testify/assert"
@@ -34,6 +35,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/mimirpb"
 	utiltest "github.com/grafana/mimir/pkg/util/test"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 type dnsProviderMock struct {
@@ -1080,22 +1082,28 @@ type trackerLimits struct {
 	forUser map[string]trackerLimits
 }
 
-func (l trackerLimits) MaxHAClusters(userID string) int {
+func (l trackerLimits) limits() *validation.Limits {
+	return &validation.Limits{
+		HAMaxClusters:                   l.maxClusters,
+		HATrackerUpdateTimeout:          model.Duration(l.updateTimeout),
+		HATrackerUpdateTimeoutJitterMax: model.Duration(l.updateTimeoutJitterMax),
+		HATrackerFailoverTimeout:        model.Duration(l.failoverTimeout),
+		HATrackerFailoverSampleTimeout:  model.Duration(l.failoverSampleTimeout),
+	}
+}
+
+func (l trackerLimits) ForUser(userID string) validation.EffectiveLimits {
 	if ul, ok := l.forUser[userID]; ok {
 		l = ul
 	}
-	return l.maxClusters
+	// Using the tenant's own limits as defaults makes HATrackerTimeouts return the configured values as they are, even when 0.
+	limits := l.limits()
+	return validation.NewEffectiveLimits(limits, limits)
 }
 
-func (l trackerLimits) HATrackerTimeouts(userID string) (update, updateJitterMax, failover, failoverSample time.Duration) {
-	if ul, ok := l.forUser[userID]; ok {
-		l = ul
-	}
-	return l.updateTimeout, l.updateTimeoutJitterMax, l.failoverTimeout, l.failoverSampleTimeout
-}
-
-func (l trackerLimits) DefaultHATrackerUpdateTimeout() time.Duration {
-	return l.updateTimeout
+func (l trackerLimits) Defaults() validation.EffectiveLimits {
+	limits := l.limits()
+	return validation.NewEffectiveLimits(limits, limits)
 }
 
 func TestHATracker_MetricsCleanup(t *testing.T) {

@@ -421,7 +421,7 @@ func TestBucketStores_ChunksAndSeriesLimiterFactoriesInitializedByEnforcedLimits
 			bucket, err := filesystem.NewBucketClient(filesystem.Config{Directory: storageDir})
 			require.NoError(t, err)
 
-			overrides := validation.NewOverrides(defaultLimits, validation.NewMockTenantLimits(testData.tenantLimits))
+			overrides := validation.NewLimitsOverrides(defaultLimits, validation.NewMockTenantLimits(testData.tenantLimits))
 
 			var allowedTenants *util.AllowList
 			reg := prometheus.NewPedanticRegistry()
@@ -435,7 +435,7 @@ func TestBucketStores_ChunksAndSeriesLimiterFactoriesInitializedByEnforcedLimits
 			store, err := stores.getOrCreateStore(context.Background(), userID)
 			require.NoError(t, err)
 
-			chunksLimit := overrides.MaxChunksPerQuery(userID)
+			chunksLimit := overrides.ForUser(userID).MaxChunksPerQuery
 			if chunksLimit != 0 {
 				chunksLimiter := store.chunksLimiterFactory(promauto.With(nil).NewCounter(prometheus.CounterOpts{Name: "chunks"}))
 				err = chunksLimiter.Reserve(testData.expectedChunkLimit)
@@ -445,7 +445,7 @@ func TestBucketStores_ChunksAndSeriesLimiterFactoriesInitializedByEnforcedLimits
 				require.Error(t, err)
 			}
 
-			seriesLimit := overrides.MaxFetchedSeriesPerQuery(userID)
+			seriesLimit := overrides.ForUser(userID).MaxFetchedSeriesPerQuery
 			if seriesLimit != 0 {
 				seriesLimiter := store.seriesLimiterFactory(promauto.With(nil).NewCounter(prometheus.CounterOpts{Name: "series"}))
 				err = seriesLimiter.Reserve(testData.expectedSeriesLimit)

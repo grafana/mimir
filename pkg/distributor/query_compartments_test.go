@@ -432,7 +432,7 @@ func TestDistributor_adjustQueryRequestLimit_Compartments(t *testing.T) {
 		d.compartmentQueryRouters = func() *compartments.EpochRouters { return routers }
 
 		// The migration epoch starts at the end of the creation grace period after the second time.
-		gracePeriod := d.limits.CreationGracePeriod(tenantID)
+		gracePeriod := d.limits.ForUser(tenantID).CreationGracePeriod()
 		assert.Equal(t, 10, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, migrationStart.Add(-gracePeriod-time.Millisecond), movingMetric, 10))
 		assert.Equal(t, 5, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, migrationStart.Add(-gracePeriod), movingMetric, 10))
 	})

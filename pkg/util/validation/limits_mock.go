@@ -30,14 +30,14 @@ func (l *mockTenantLimits) AllByUserID() map[string]*Limits {
 	return l.limits
 }
 
-func MockOverrides(customize func(defaults *Limits, tenantLimits map[string]*Limits)) *Overrides {
+func MockOverrides(customize func(defaults *Limits, tenantLimits map[string]*Limits)) *LimitsOverrides {
 	defaults := MockDefaultLimits()
 	tenantLimits := map[string]*Limits{}
 	if customize != nil {
 		customize(defaults, tenantLimits)
 	}
 
-	return NewOverrides(*defaults, NewMockTenantLimits(tenantLimits))
+	return NewLimitsOverrides(*defaults, NewMockTenantLimits(tenantLimits))
 }
 
 func MockDefaultLimits() *Limits {
@@ -46,6 +46,6 @@ func MockDefaultLimits() *Limits {
 	return &defaults
 }
 
-func MockDefaultOverrides() *Overrides {
-	return NewOverrides(*MockDefaultLimits(), nil)
+func MockDefaultOverrides() *LimitsOverrides {
+	return NewLimitsOverrides(*MockDefaultLimits(), nil)
 }

@@ -29,7 +29,7 @@ func WrapQueryFuncWithReadConsistency(fn rules.QueryFunc, limits RulesLimits, us
 
 		// Get details about the rule and tenant's settings.
 		detail := rules.FromOriginContext(ctx)
-		maxConsistencyDelay := limits.RulerEvaluationConsistencyMaxDelay(userID)
+		maxConsistencyDelay := limits.ForUser(userID).RulerEvaluationConsistencyMaxDelay()
 
 		if !detail.NoDependencyRules {
 			// If the rule has dependencies then we should enforce strong read consistency.

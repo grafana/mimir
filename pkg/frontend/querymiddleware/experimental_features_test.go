@@ -162,7 +162,7 @@ func TestExperimentalFeaturesMiddleware_ExtendedRangeSelectorSettingIsNoOp(t *te
 			}
 			err := yaml.Unmarshal([]byte(fmt.Sprintf("enabled_promql_extended_range_selectors: %q\n", enabled)), &tenantLimits)
 			require.NoError(t, err)
-			limits := validation.NewOverrides(validation.Limits{}, validation.NewMockTenantLimits(map[string]*validation.Limits{
+			limits := validation.NewLimitsOverrides(validation.Limits{}, validation.NewMockTenantLimits(map[string]*validation.Limits{
 				"test": &tenantLimits,
 			}))
 

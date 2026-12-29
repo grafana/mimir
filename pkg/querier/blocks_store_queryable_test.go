@@ -62,6 +62,7 @@ import (
 	"github.com/grafana/mimir/pkg/util/limiter"
 	util_log "github.com/grafana/mimir/pkg/util/log"
 	"github.com/grafana/mimir/pkg/util/test"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestBlocksStoreQuerier_Select(t *testing.T) {
@@ -3476,40 +3477,19 @@ type blocksStoreLimitsMock struct {
 	storeGatewayExpandedReplication    bool
 }
 
-func (m *blocksStoreLimitsMock) MaxLabelsQueryLength(_ string) time.Duration {
-	return m.maxLabelsQueryLength
-}
-
-func (m *blocksStoreLimitsMock) MaxChunksPerQuery(_ string) int {
-	return m.maxChunksPerQuery
-}
-
-func (m *blocksStoreLimitsMock) MaxBlocksPerStoreRequest(_ string) int {
-	return m.maxBlocksPerStoreRequest
-}
-
-func (m *blocksStoreLimitsMock) StoreGatewayTenantShardSize(_ string) int {
-	return m.storeGatewayTenantShardSize
-}
-
-func (m *blocksStoreLimitsMock) StoreGatewayTenantShardSizePerZone(_ string) int {
-	return m.storeGatewayTenantShardSizePerZone
+func (m *blocksStoreLimitsMock) ForUser(_ string) validation.EffectiveLimits {
+	l := &validation.Limits{
+		MaxLabelsQueryLength:               model.Duration(m.maxLabelsQueryLength),
+		MaxChunksPerQuery:                  m.maxChunksPerQuery,
+		MaxBlocksPerStoreRequest:           m.maxBlocksPerStoreRequest,
+		StoreGatewayTenantShardSize:        m.storeGatewayTenantShardSize,
+		StoreGatewayTenantShardSizePerZone: m.storeGatewayTenantShardSizePerZone,
+	}
+	return validation.NewEffectiveLimits(l, l)
 }
 
 func (m *blocksStoreLimitsMock) StoreGatewayExpandedReplication(_ string) bool {
 	return m.storeGatewayExpandedReplication
-}
-
-func (m *blocksStoreLimitsMock) S3SSEType(_ string) string {
-	return ""
-}
-
-func (m *blocksStoreLimitsMock) S3SSEKMSKeyID(_ string) string {
-	return ""
-}
-
-func (m *blocksStoreLimitsMock) S3SSEKMSEncryptionContext(_ string) string {
-	return ""
 }
 
 // seriesResponseBuilder builds up series and chunks to return as part of a

@@ -58,6 +58,7 @@ import (
 	"github.com/grafana/mimir/pkg/util/promqlext"
 	"github.com/grafana/mimir/pkg/util/rootqueryid"
 	"github.com/grafana/mimir/pkg/util/test"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestScalarExecutionResponse(t *testing.T) {
@@ -2408,28 +2409,13 @@ type mockLimitedParallelismLimits struct {
 	maxQueryParallelism int
 }
 
-func (m mockLimitedParallelismLimits) QueryShardingTotalShards(_ string) int {
-	return m.maxQueryParallelism * 3
-}
-
-func (m mockLimitedParallelismLimits) QueryShardingMaxRegexpSizeBytes(_ string) int {
-	return 0
-}
-
-func (m mockLimitedParallelismLimits) QueryShardingMaxShardedQueries(_ string) int {
-	return 0
-}
-
-func (m mockLimitedParallelismLimits) CardinalityShardingMaxShardedQueries(_ string) int {
-	return 0
-}
-
-func (m mockLimitedParallelismLimits) CompactorSplitAndMergeShards(_ string) int {
-	return 4
-}
-
-func (m mockLimitedParallelismLimits) MaxQueryParallelism(_ string) int {
-	return m.maxQueryParallelism
+func (m mockLimitedParallelismLimits) ForUser(string) validation.EffectiveLimits {
+	l := &validation.Limits{
+		QueryShardingTotalShards:     m.maxQueryParallelism * 3,
+		CompactorSplitAndMergeShards: 4,
+		MaxQueryParallelism:          m.maxQueryParallelism,
+	}
+	return validation.NewEffectiveLimits(l, l)
 }
 
 func BenchmarkProtobufResponses(b *testing.B) {
@@ -2850,7 +2836,10 @@ func TestMQEQueueReservation_OneReservationPerEvaluation(t *testing.T) {
 
 type mockSubquerySpinOffLimits struct{}
 
-func (mockSubquerySpinOffLimits) SubquerySpinOffEnabled(string) bool { return true }
+func (mockSubquerySpinOffLimits) ForUser(string) validation.EffectiveLimits {
+	l := &validation.Limits{SubquerySpinOffEnabled: true}
+	return validation.NewEffectiveLimits(l, l)
+}
 
 // A query-scheduler that stops cancels all the sub-requests that it dispatched for a root query.
 // The replies arrive at different times, on different connections, and in any order.

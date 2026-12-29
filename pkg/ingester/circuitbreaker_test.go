@@ -636,7 +636,7 @@ func TestIngester_IngestStorage_PushToStorageAndReleaseRequest_CircuitBreaker(t 
 					testModeEnabled:            true,
 				}
 
-				overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+				overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 				i, _, _ := createTestIngesterWithIngestStorage(t, &cfg, overrides, nil, registry, util_test.NewTestingLogger(t))
 				require.NoError(t, services.StartAndAwaitRunning(context.Background(), i))
 				defer services.StopAndAwaitTerminated(context.Background(), i) //nolint:errcheck

@@ -68,17 +68,10 @@ const (
 )
 
 type OTLPHandlerLimits interface {
-	OTelMetricSuffixesEnabled(id string) bool
-	OTelCreatedTimestampZeroIngestionEnabled(id string) bool
-	PromoteOTelResourceAttributes(id string) []string
-	OTelKeepIdentifyingResourceAttributes(id string) bool
-	OTelConvertHistogramsToNHCB(id string) bool
-	OTelPromoteScopeMetadata(id string) bool
-	OTelNativeDeltaIngestion(id string) bool
-	OTelTranslationStrategy(id string) otlptranslator.TranslationStrategyOption
-	NameValidationScheme(id string) model.ValidationScheme
-	OTelLabelNameUnderscoreSanitization(string) bool
-	OTelLabelNamePreserveMultipleUnderscores(string) bool
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
+	// ForLimitsKey returns the limits of a limits key: a tenant ID, optionally with metadata.
+	ForLimitsKey(limitsKey string) validation.EffectiveLimits
 }
 
 type OTLPPushMiddleware func(ctx context.Context, req *pmetricotlp.ExportRequest) error
@@ -404,15 +397,15 @@ func newOTLPParser(
 			return 0, err
 		}
 
-		enableCTZeroIngestion := limits.OTelCreatedTimestampZeroIngestionEnabled(tenantID)
-		promoteResourceAttributes := resourceAttributePromotionConfig.PromoteOTelResourceAttributes(tenantID)
-		keepIdentifyingResourceAttributes := keepIdentifyingOTelResourceAttributesConfig.OTelKeepIdentifyingResourceAttributes(tenantID)
-		convertHistogramsToNHCB := limits.OTelConvertHistogramsToNHCB(tenantID)
-		promoteScopeMetadata := limits.OTelPromoteScopeMetadata(tenantID)
-		allowDeltaTemporality := limits.OTelNativeDeltaIngestion(tenantID)
+		enableCTZeroIngestion := limits.ForUser(tenantID).OTelCreatedTimestampZeroIngestionEnabled
+		promoteResourceAttributes := resourceAttributePromotionConfig.ForUser(tenantID).PromoteOTelResourceAttributes()
+		keepIdentifyingResourceAttributes := keepIdentifyingOTelResourceAttributesConfig.ForUser(tenantID).OTelKeepIdentifyingResourceAttributes
+		convertHistogramsToNHCB := limits.ForUser(tenantID).OTelConvertHistogramsToNHCB
+		promoteScopeMetadata := limits.ForUser(tenantID).OTelPromoteScopeMetadata
+		allowDeltaTemporality := limits.ForUser(tenantID).OTelNativeDeltaIngestion
 
 		limitsKey := tenantMd.WithTenant(tenantID)
-		translationStrategy := limits.OTelTranslationStrategy(limitsKey)
+		translationStrategy := limits.ForLimitsKey(limitsKey).OTelTranslationStrategy()
 		if allowTranslationHeaders {
 			strategyHeader := r.Header.Get(otlpTranslationStrategyHeader)
 			suffixesHeader := r.Header.Get(otlpAddSuffixesHeader)
@@ -426,7 +419,7 @@ func newOTLPParser(
 				// Auto-upgrade the name validation scheme if the effective
 				// translation strategy determined by the headers entails utf8
 				// and the tenant isn't already using UTF-8 validation.
-				if !translationStrategy.ShouldEscape() && limits.NameValidationScheme(limitsKey) != model.UTF8Validation {
+				if !translationStrategy.ShouldEscape() && limits.ForLimitsKey(limitsKey).NameValidationScheme() != model.UTF8Validation {
 					s := model.UTF8Validation
 					*schemeOverride = &s
 				}
@@ -449,8 +442,8 @@ func newOTLPParser(
 			promoteResourceAttributes:         promoteResourceAttributes,
 			allowDeltaTemporality:             allowDeltaTemporality,
 			allowUTF8:                         !translationStrategy.ShouldEscape(),
-			underscoreSanitization:            limits.OTelLabelNameUnderscoreSanitization(tenantID),
-			preserveMultipleUnderscores:       limits.OTelLabelNamePreserveMultipleUnderscores(tenantID),
+			underscoreSanitization:            limits.ForUser(tenantID).OTelLabelNameUnderscoreSanitization,
+			preserveMultipleUnderscores:       limits.ForUser(tenantID).OTelLabelNamePreserveMultipleUnderscores,
 		}
 		convSpan, convCtx := spanlogger.New(ctx, logger, tracer, "Distributor.OTLPHandler.convert")
 		defer convSpan.Finish()
@@ -525,7 +518,7 @@ func applyTranslationHeaders(strategyHeader, suffixesHeader string, limits OTLPH
 		return "", fmt.Errorf(`invalid value for %s header: %q, expected "true" or "false"`, otlpAddSuffixesHeader, suffixesHeader)
 	}
 
-	strategy := limits.OTelTranslationStrategy(limitsKey)
+	strategy := limits.ForLimitsKey(limitsKey).OTelTranslationStrategy()
 	switch strategy {
 	case otlptranslator.UnderscoreEscapingWithSuffixes:
 		if !addSuffixes {

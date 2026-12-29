@@ -1534,7 +1534,7 @@ overrides:
 	require.NoError(t, err)
 
 	// before the services start, all users have the default limits
-	duration := c.Overrides.QueryIngestersWithin(userID)
+	duration := c.Overrides.ForUser(userID).QueryIngestersWithin()
 	require.Equal(t, cfg.LimitsConfig.QueryIngestersWithin, model.Duration(duration))
 
 	// start services
@@ -1544,7 +1544,7 @@ overrides:
 	require.NoError(t, m.AwaitHealthy(ctx))
 
 	// the runtime config is now loaded, so the content of initialValidConfig will be used
-	duration = c.Overrides.QueryIngestersWithin(userID)
+	duration = c.Overrides.ForUser(userID).QueryIngestersWithin()
 	require.Equal(t, 15*time.Hour, duration)
 
 	// check load is successful via metric
@@ -1567,7 +1567,7 @@ overrides:
 	time.Sleep(cfg.RuntimeConfig.ReloadPeriod * 2)
 
 	// invalid config is ignored, still using initialValidConfig
-	duration = c.Overrides.QueryIngestersWithin(userID)
+	duration = c.Overrides.ForUser(userID).QueryIngestersWithin()
 	require.Equal(t, 15*time.Hour, duration)
 
 	// check load was unsuccessful via metric
@@ -1590,7 +1590,7 @@ overrides:
 	time.Sleep(cfg.RuntimeConfig.ReloadPeriod * 2)
 
 	// check config has been updated to anotherValidConfig
-	duration = c.Overrides.QueryIngestersWithin(userID)
+	duration = c.Overrides.ForUser(userID).QueryIngestersWithin()
 	require.Equal(t, 20*time.Hour, duration)
 
 	// check load is successful via metric

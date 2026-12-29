@@ -52,7 +52,7 @@ func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngin
 		logger:               opts.logger,
 		blockMinRetention:    cfg.Retention,
 	}
-	matchers := asmodel.NewMatchers(opts.limits.ActiveSeriesCustomTrackersConfig(userDB.userID))
+	matchers := asmodel.NewMatchers(opts.limits.ForUser(userDB.userID).ActiveSeriesCustomTrackersConfig())
 	engine.activeSeries = activeseries.NewActiveSeries(matchers, userDB.cfg.ActiveSeriesMetrics.IdleTimeout, opts.costTracker)
 	if userDB.cfg.ActiveSeriesMetrics.Enabled {
 		engine.ingestTracker = engine.activeSeries
@@ -238,7 +238,7 @@ func (e *prometheusEngine) Ingest(ctx *ingestContext, timeseries []mimirpb.Preal
 		ctx.errProcessor,
 		ctx.updateFirstPartial,
 		e.ingestTracker,
-		i.limits.OutOfOrderTimeWindow(userID),
+		i.limits.ForUser(userID).OutOfOrderTimeWindow(),
 		minAppendTimeAvailable,
 		minAppendTime,
 		ctx.isOTLP,

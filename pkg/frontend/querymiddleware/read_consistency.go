@@ -83,7 +83,7 @@ func (r *readConsistencyRoundTripper) RoundTrip(req *http.Request) (_ *http.Resp
 // giving preference to strong consistency if enabled for any of the tenants.
 func getDefaultReadConsistency(tenantIDs []string, limits Limits) string {
 	for _, tenantID := range tenantIDs {
-		if limits.IngestStorageReadConsistency(tenantID) == querierapi.ReadConsistencyStrong {
+		if limits.ForUser(tenantID).IngestStorageReadConsistency == querierapi.ReadConsistencyStrong {
 			return querierapi.ReadConsistencyStrong
 		}
 	}

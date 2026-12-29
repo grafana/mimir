@@ -221,7 +221,7 @@ func TestLabelNamesCardinalityHandler_DistributorError(t *testing.T) {
 			limits := validation.Limits{}
 			flagext.DefaultValues(&limits)
 			limits.CardinalityAnalysisEnabled = true
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 			handler := LabelNamesCardinalityHandler(distributor, overrides)
 			ctx := user.InjectOrgID(context.Background(), "test")
 
@@ -299,7 +299,7 @@ func TestLabelNamesCardinalityHandler_NegativeTests(t *testing.T) {
 					"team-b": &teamBLimites,
 				},
 			)
-			overrides := validation.NewOverrides(limits, teamALimits)
+			overrides := validation.NewLimitsOverrides(limits, teamALimits)
 
 			handler := LabelNamesCardinalityHandler(mockDistributorLabelNamesAndValues([]*client.LabelValues{}, nil), overrides)
 
@@ -667,7 +667,7 @@ func TestLabelValuesCardinalityHandler_FeatureFlag(t *testing.T) {
 				nil)
 
 			limits := validation.Limits{CardinalityAnalysisEnabled: testData.cardinalityAnalysisEnabled}
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 			handler := LabelValuesCardinalityHandler(distributor, overrides)
 
 			recorder := httptest.NewRecorder()
@@ -1195,14 +1195,14 @@ func BenchmarkActiveNativeHistogramMetricsHandler_ServeHTTP(b *testing.B) {
 	}
 }
 
-func activeSeriesCardinalityHandler(d Distributor, limits *validation.Overrides) http.Handler {
+func activeSeriesCardinalityHandler(d Distributor, limits *validation.LimitsOverrides) http.Handler {
 	return ActiveSeriesCardinalityHandler(d, limits, log.NewNopLogger())
 }
 
 // createEnabledHandler creates a cardinalityHandler that can be either a LabelNamesCardinalityHandler or a LabelValuesCardinalityHandler
-func createEnabledHandler(t testing.TB, cardinalityHandler func(Distributor, *validation.Overrides) http.Handler, distributor *mockDistributor) http.Handler {
+func createEnabledHandler(t testing.TB, cardinalityHandler func(Distributor, *validation.LimitsOverrides) http.Handler, distributor *mockDistributor) http.Handler {
 	limits := validation.Limits{CardinalityAnalysisEnabled: true, CardinalityAnalysisMaxResults: 500}
-	overrides := validation.NewOverrides(limits, nil)
+	overrides := validation.NewLimitsOverrides(limits, nil)
 
 	handler := cardinalityHandler(distributor, overrides)
 	return handler

@@ -300,7 +300,7 @@ const OTLPPushEndpoint = "/otlp/v1/metrics"
 const InfluxPushEndpoint = "/api/v1/push/influx/write"
 
 // RegisterDistributor registers the endpoints associated with the distributor.
-func (a *API) RegisterDistributor(d *distributor.Distributor, pushConfig distributor.Config, reg prometheus.Registerer, limits *validation.Overrides) {
+func (a *API) RegisterDistributor(d *distributor.Distributor, pushConfig distributor.Config, reg prometheus.Registerer, limits *validation.LimitsOverrides) {
 	distributorpb.RegisterDistributorServer(a.server.GRPC, d)
 
 	newRequestBuffers := func() *util.RequestBuffers {

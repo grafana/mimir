@@ -17,6 +17,7 @@ import (
 	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/ast/sharding"
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestHandler(t *testing.T) {
@@ -606,7 +607,10 @@ func TestHandler_Sharding(t *testing.T) {
 
 type mockLimits struct{}
 
-func (m *mockLimits) QueryShardingTotalShards(userID string) int        { return 3 }
-func (m *mockLimits) QueryShardingMaxRegexpSizeBytes(userID string) int { return 0 }
-func (m *mockLimits) QueryShardingMaxShardedQueries(userID string) int  { return 0 }
-func (m *mockLimits) CompactorSplitAndMergeShards(userID string) int    { return 1 }
+func (m *mockLimits) ForUser(string) validation.EffectiveLimits {
+	l := &validation.Limits{
+		QueryShardingTotalShards:     3,
+		CompactorSplitAndMergeShards: 1,
+	}
+	return validation.NewEffectiveLimits(l, l)
+}

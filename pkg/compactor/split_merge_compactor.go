@@ -58,7 +58,7 @@ func splitAndMergeCompactorFactory(ctx context.Context, cfg Config, cfgProvider 
 	// A downstream ConfigProvider may return an encoding the limit cannot select.
 	defaultCompactor := compactors[validation.ParseFloatChunkEncoding(validation.DefaultFloatChunkEncodingValue)]
 	provider := func(userID string) Compactor {
-		if compactor, ok := compactors[cfgProvider.FloatChunkEncoding(userID)]; ok {
+		if compactor, ok := compactors[cfgProvider.ForUser(userID).FloatChunkEncoding()]; ok {
 			return compactor
 		}
 		return defaultCompactor

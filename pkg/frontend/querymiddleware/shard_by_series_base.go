@@ -50,7 +50,7 @@ func (s *shardBySeriesBase) shardBySeriesSelector(ctx context.Context, spanLog *
 		return nil, apierror.New(apierror.TypeBadData, err.Error())
 	}
 
-	defaultShardCount := s.limits.QueryShardingTotalShards(tenantID)
+	defaultShardCount := s.limits.ForUser(tenantID).QueryShardingTotalShards
 	shardCount := setShardCountFromHeader(defaultShardCount, r, spanLog)
 
 	if shardCount < 2 {
@@ -58,8 +58,8 @@ func (s *shardBySeriesBase) shardBySeriesSelector(ctx context.Context, spanLog *
 		return s.upstream.RoundTrip(r)
 	}
 
-	maxShards := s.limits.QueryShardingMaxShardedQueries(tenantID)
-	if cardinalityMaxShards := s.limits.CardinalityShardingMaxShardedQueries(tenantID); cardinalityMaxShards > 0 {
+	maxShards := s.limits.ForUser(tenantID).QueryShardingMaxShardedQueries
+	if cardinalityMaxShards := s.limits.ForUser(tenantID).CardinalityShardingMaxShardedQueries; cardinalityMaxShards > 0 {
 		maxShards = cardinalityMaxShards
 	}
 	if maxShards > 0 && shardCount > maxShards {

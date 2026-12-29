@@ -20,6 +20,7 @@ import (
 	"github.com/thanos-io/objstore"
 
 	"github.com/grafana/mimir/pkg/storage/bucket/s3"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestSSEBucketClient_Upload_ShouldInjectCustomSSEConfig(t *testing.T) {
@@ -116,14 +117,11 @@ type mockTenantConfigProvider struct {
 	s3KmsEncryptionContext string
 }
 
-func (m *mockTenantConfigProvider) S3SSEType(_ string) string {
-	return m.s3SseType
-}
-
-func (m *mockTenantConfigProvider) S3SSEKMSKeyID(_ string) string {
-	return m.s3KmsKeyID
-}
-
-func (m *mockTenantConfigProvider) S3SSEKMSEncryptionContext(_ string) string {
-	return m.s3KmsEncryptionContext
+func (m *mockTenantConfigProvider) ForUser(_ string) validation.EffectiveLimits {
+	l := &validation.Limits{
+		S3SSEType:                 m.s3SseType,
+		S3SSEKMSKeyID:             m.s3KmsKeyID,
+		S3SSEKMSEncryptionContext: m.s3KmsEncryptionContext,
+	}
+	return validation.NewEffectiveLimits(l, l)
 }

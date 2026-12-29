@@ -108,7 +108,7 @@ func (am *MultitenantAlertmanager) SetUserConfig(w http.ResponseWriter, r *http.
 	}
 
 	var input io.Reader
-	maxConfigSize := am.limits.AlertmanagerMaxConfigSize(userID)
+	maxConfigSize := am.limits.ForUser(userID).AlertmanagerMaxConfigSizeBytes
 	if maxConfigSize > 0 {
 		// LimitReader will return EOF after reading specified number of bytes. To check if
 		// we have read too many bytes, allow one extra byte.
@@ -209,11 +209,11 @@ func validateUserConfig(logger log.Logger, cfg *alertspb.AlertConfigDesc, limits
 	}
 
 	// Check template limits.
-	if l := limits.AlertmanagerMaxTemplatesCount(user); l > 0 && len(cfg.Templates) > l {
+	if l := limits.ForUser(user).AlertmanagerMaxTemplatesCount; l > 0 && len(cfg.Templates) > l {
 		return fmt.Errorf(errTooManyTemplates, len(cfg.Templates), l)
 	}
 
-	if maxSize := limits.AlertmanagerMaxTemplateSize(user); maxSize > 0 {
+	if maxSize := limits.ForUser(user).AlertmanagerMaxTemplateSizeBytes; maxSize > 0 {
 		for _, tmpl := range cfg.Templates {
 			if size := len(tmpl.GetBody()); size > maxSize {
 				return fmt.Errorf(errTemplateTooBig, tmpl.GetFilename(), size, maxSize)

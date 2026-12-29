@@ -42,7 +42,7 @@ type tenantEngineOpenOptions struct {
 	registry          prometheus.Registerer
 	tsdb              *tsdb.Options
 	bucket            objstore.Bucket
-	limits            *validation.Overrides
+	limits            *validation.LimitsOverrides
 }
 
 type tenantEngine interface {

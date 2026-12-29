@@ -25,7 +25,7 @@ import (
 // mixed in a single request are handled correctly. This is the experimental
 // strategy enabled by the HATrackerPerSampleDedupe limit.
 type perSampleDedupe struct {
-	limits                            *validation.Overrides
+	limits                            *validation.LimitsOverrides
 	haTracker                         haTracker
 	dedupedSamples                    *prometheus.CounterVec
 	nonHASamples                      *prometheus.CounterVec
@@ -88,7 +88,7 @@ func (p *perSampleDedupe) dedupe(ctx context.Context, pushReq *Request, req *mim
 	// every cluster's failover-sample-timeout check uses its own samples
 	// instead of a request-wide minimum dominated by another cluster.
 	defaultSampleTimestamp := timestamp.FromTime(now)
-	useSampleTime := p.limits.HATrackerUseSampleTimeForFailover(userID)
+	useSampleTime := p.limits.ForUser(userID).HATrackerUseSampleTimeForFailover()
 	replicasPtr, replicaInfos := getReplicasAndInfos(req, haReplicaLabel, haClusterLabel, defaultSampleTimestamp, useSampleTime)
 	replicas := *replicasPtr
 	defer func() {

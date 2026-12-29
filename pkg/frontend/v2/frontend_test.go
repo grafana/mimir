@@ -40,6 +40,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -63,6 +64,7 @@ import (
 	"github.com/grafana/mimir/pkg/util/httpgrpcutil"
 	"github.com/grafana/mimir/pkg/util/rootqueryid"
 	utiltest "github.com/grafana/mimir/pkg/util/test"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestMain(m *testing.M) {
@@ -2424,8 +2426,9 @@ type limits struct {
 	queryIngestersWithin time.Duration
 }
 
-func (l limits) QueryIngestersWithin(string) time.Duration {
-	return l.queryIngestersWithin
+func (l limits) ForUser(string) validation.EffectiveLimits {
+	lim := &validation.Limits{QueryIngestersWithin: model.Duration(l.queryIngestersWithin)}
+	return validation.NewEffectiveLimits(lim, lim)
 }
 
 func newStringMessage(s string) *frontendv2pb.QueryResultStreamRequest {
@@ -2523,15 +2526,15 @@ func TestExtractAdditionalQueueDimensions(t *testing.T) {
 			// query ingesters:                |------------------
 			// query store-gateways:   ------------------|
 			// query time range:        |----|
-			start:                       now.Add(-frontend.limits.QueryIngestersWithin("")).Add(-1 * time.Hour),
-			end:                         now.Add(-frontend.limits.QueryIngestersWithin("")).Add(-1 * time.Minute),
+			start:                       now.Add(-frontend.limits.ForUser("").QueryIngestersWithin()).Add(-1 * time.Hour),
+			end:                         now.Add(-frontend.limits.ForUser("").QueryIngestersWithin()).Add(-1 * time.Minute),
 			expectedAddlQueueDimensions: []string{storeGatewayQueryComponent},
 		},
 		"query with start before query ingesters and end after query store is ingesters-and-store-gateways": {
 			// query ingesters:                |------------------
 			// query store-gateways:   ------------------|
 			// query time range:            |--------------|
-			start:                       now.Add(-frontend.limits.QueryIngestersWithin("")).Add(-1 * time.Minute),
+			start:                       now.Add(-frontend.limits.ForUser("").QueryIngestersWithin()).Add(-1 * time.Minute),
 			end:                         now.Add(-frontend.cfg.QueryStoreAfter).Add(1 * time.Minute),
 			expectedAddlQueueDimensions: []string{ingesterAndStoreGatewayQueryComponent},
 		},
@@ -2539,7 +2542,7 @@ func TestExtractAdditionalQueueDimensions(t *testing.T) {
 			// query ingesters:                |------------------
 			// query store-gateways:   ------------------|
 			// query time range:             |---------|
-			start:                       now.Add(-frontend.limits.QueryIngestersWithin("")).Add(-1 * time.Minute),
+			start:                       now.Add(-frontend.limits.ForUser("").QueryIngestersWithin()).Add(-1 * time.Minute),
 			end:                         now.Add(-frontend.cfg.QueryStoreAfter).Add(-1 * time.Minute),
 			expectedAddlQueueDimensions: []string{ingesterAndStoreGatewayQueryComponent},
 		},
@@ -2547,7 +2550,7 @@ func TestExtractAdditionalQueueDimensions(t *testing.T) {
 			// query ingesters:                |------------------
 			// query store-gateways:   ------------------|
 			// query time range:                  |---------|
-			start:                       now.Add(-frontend.limits.QueryIngestersWithin("")).Add(-1 * time.Minute),
+			start:                       now.Add(-frontend.limits.ForUser("").QueryIngestersWithin()).Add(-1 * time.Minute),
 			end:                         now.Add(-frontend.cfg.QueryStoreAfter).Add(-1 * time.Minute),
 			expectedAddlQueueDimensions: []string{ingesterAndStoreGatewayQueryComponent},
 		},
@@ -2555,8 +2558,8 @@ func TestExtractAdditionalQueueDimensions(t *testing.T) {
 			// query ingesters:                |------------------
 			// query store-gateways:   ------------------|
 			// query time range:                 |-----|
-			start:                       now.Add(-frontend.limits.QueryIngestersWithin("")).Add(29 * time.Minute),
-			end:                         now.Add(-frontend.limits.QueryIngestersWithin("")).Add(31 * time.Minute),
+			start:                       now.Add(-frontend.limits.ForUser("").QueryIngestersWithin()).Add(29 * time.Minute),
+			end:                         now.Add(-frontend.limits.ForUser("").QueryIngestersWithin()).Add(31 * time.Minute),
 			expectedAddlQueueDimensions: []string{ingesterAndStoreGatewayQueryComponent},
 		},
 	}
@@ -2599,14 +2602,14 @@ func TestExtractAdditionalQueueDimensions(t *testing.T) {
 			// query ingesters:                |------------------
 			// query store-gateways:   ------------------|
 			// query time:                   |
-			time:                        now.Add(-frontend.limits.QueryIngestersWithin("")).Add(-1 * time.Hour),
+			time:                        now.Add(-frontend.limits.ForUser("").QueryIngestersWithin()).Add(-1 * time.Hour),
 			expectedAddlQueueDimensions: []string{storeGatewayQueryComponent},
 		},
 		"query with start and end between query ingesters and query store is ingesters-and-store-gateways": {
 			// query ingesters:                |------------------
 			// query store-gateways:   ------------------|
 			// query time:                          |
-			time:                        now.Add(-frontend.limits.QueryIngestersWithin("")).Add(30 * time.Minute),
+			time:                        now.Add(-frontend.limits.ForUser("").QueryIngestersWithin()).Add(30 * time.Minute),
 			expectedAddlQueueDimensions: []string{ingesterAndStoreGatewayQueryComponent},
 		},
 	}
@@ -2662,8 +2665,8 @@ func TestQueryDecoding(t *testing.T) {
 
 	// these timestamps are arbitrary; these tests only check for successful decoding,
 	// not the logic of assigning additional queue dimensions
-	start := now.Add(-frontend.limits.QueryIngestersWithin("")).Add(29 * time.Minute)
-	end := now.Add(-frontend.limits.QueryIngestersWithin("")).Add(31 * time.Minute)
+	start := now.Add(-frontend.limits.ForUser("").QueryIngestersWithin()).Add(29 * time.Minute)
+	end := now.Add(-frontend.limits.ForUser("").QueryIngestersWithin()).Add(31 * time.Minute)
 
 	labelQueryTimeParamTests := map[string]struct {
 		start *time.Time

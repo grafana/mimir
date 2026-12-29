@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net"
 	"net/http"
@@ -918,7 +919,7 @@ receivers:
 				flagext.DefaultValues(&limits)
 				limits.AlertmanagerReceiversBlockPrivateAddresses = firewallEnabled
 
-				overrides := validation.NewOverrides(limits, nil)
+				overrides := validation.NewLimitsOverrides(limits, nil)
 				features := featurecontrol.NoopFlags{}
 
 				// Start the alertmanager.
@@ -2963,50 +2964,31 @@ type mockAlertManagerLimits struct {
 	receiversBlockCIDRNetworks     []flagext.CIDR
 }
 
-func (m *mockAlertManagerLimits) AlertmanagerMaxConfigSize(string) int {
-	return m.maxConfigSize
-}
+func (m *mockAlertManagerLimits) ForUser(string) validation.EffectiveLimits {
+	l := &validation.Limits{
+		AlertmanagerMaxConfigSizeBytes:             m.maxConfigSize,
+		AlertmanagerMaxSilencesCount:               m.maxSilencesCount,
+		AlertmanagerMaxSilenceSizeBytes:            m.maxSilenceSizeBytes,
+		AlertmanagerMaxTemplatesCount:              m.maxTemplatesCount,
+		AlertmanagerMaxTemplateSizeBytes:           m.maxSizeOfTemplate,
+		AlertmanagerMaxDispatcherAggregationGroups: m.maxDispatcherAggregationGroups,
+		AlertmanagerMaxAlertsCount:                 m.maxAlertsCount,
+		AlertmanagerMaxAlertsSizeBytes:             m.maxAlertsSizeBytes,
+		AlertmanagerReceiversBlockCIDRNetworks:     flagext.CIDRSliceCSV(m.receiversBlockCIDRNetworks),
+		AlertmanagerReceiversBlockPrivateAddresses: m.receiversBlockPrivateAddresses,
+	}
 
-func (m *mockAlertManagerLimits) AlertmanagerMaxSilencesCount(string) int { return m.maxSilencesCount }
+	// EffectiveLimits.NotificationRateLimit reads 0 as "no limit" and negative values as 0.
+	switch m.emailNotificationRateLimit {
+	case 0:
+		l.NotificationRateLimit = -1
+	case rate.Inf:
+		l.NotificationRateLimit = math.Inf(1)
+	default:
+		l.NotificationRateLimit = float64(m.emailNotificationRateLimit)
+	}
 
-func (m *mockAlertManagerLimits) AlertmanagerMaxSilenceSizeBytes(string) int {
-	return m.maxSilenceSizeBytes
-}
-
-func (m *mockAlertManagerLimits) AlertmanagerMaxTemplatesCount(string) int {
-	return m.maxTemplatesCount
-}
-
-func (m *mockAlertManagerLimits) AlertmanagerMaxTemplateSize(string) int {
-	return m.maxSizeOfTemplate
-}
-
-func (m *mockAlertManagerLimits) AlertmanagerReceiversBlockCIDRNetworks(string) []flagext.CIDR {
-	return m.receiversBlockCIDRNetworks
-}
-
-func (m *mockAlertManagerLimits) AlertmanagerReceiversBlockPrivateAddresses(string) bool {
-	return m.receiversBlockPrivateAddresses
-}
-
-func (m *mockAlertManagerLimits) NotificationRateLimit(string, string) rate.Limit {
-	return m.emailNotificationRateLimit
-}
-
-func (m *mockAlertManagerLimits) NotificationBurstSize(string, string) int {
-	return m.emailNotificationBurst
-}
-
-func (m *mockAlertManagerLimits) AlertmanagerMaxDispatcherAggregationGroups(_ string) int {
-	return m.maxDispatcherAggregationGroups
-}
-
-func (m *mockAlertManagerLimits) AlertmanagerMaxAlertsCount(_ string) int {
-	return m.maxAlertsCount
-}
-
-func (m *mockAlertManagerLimits) AlertmanagerMaxAlertsSizeBytes(_ string) int {
-	return m.maxAlertsSizeBytes
+	return validation.NewEffectiveLimits(l, l)
 }
 
 func TestMultitenantAlertmanager_ClusterValidation(t *testing.T) {

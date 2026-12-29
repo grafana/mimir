@@ -45,7 +45,7 @@ type BlockBuilder struct {
 	cfg             Config
 	logger          log.Logger
 	register        prometheus.Registerer
-	limits          *validation.Overrides
+	limits          *validation.LimitsOverrides
 	bucketClient    objstore.Bucket
 	schedulerClient schedulerpb.SchedulerClient
 	schedulerConn   *grpc.ClientConn
@@ -78,7 +78,7 @@ func New(
 	cfg Config,
 	logger log.Logger,
 	reg prometheus.Registerer,
-	limits *validation.Overrides,
+	limits *validation.LimitsOverrides,
 ) (*BlockBuilder, error) {
 	return newWithSchedulerClient(cfg, logger, reg, limits, nil)
 }
@@ -88,7 +88,7 @@ func newWithSchedulerClient(
 	cfg Config,
 	logger log.Logger,
 	reg prometheus.Registerer,
-	limits *validation.Overrides,
+	limits *validation.LimitsOverrides,
 	schedulerClient schedulerpb.SchedulerClient,
 ) (*BlockBuilder, error) {
 	// One set of Kafka resources per cluster. When compartments are enabled each cluster's
@@ -612,7 +612,7 @@ func (b *BlockBuilder) uploadBlocks(ctx context.Context, tenantID, dbDir string,
 		meta.Thanos.Source = block.BlockBuilderSource
 		meta.Thanos.SegmentFiles = block.GetSegmentFiles(blockDir)
 
-		if meta.Compaction.FromOutOfOrder() && b.limits.OutOfOrderBlocksExternalLabelEnabled(tenantID) {
+		if meta.Compaction.FromOutOfOrder() && b.limits.ForUser(tenantID).OutOfOrderBlocksExternalLabelEnabled {
 			// At this point the OOO data was already ingested and compacted, so there's no point in checking for the OOO feature flag
 			if meta.Thanos.Labels == nil {
 				meta.Thanos.Labels = map[string]string{}

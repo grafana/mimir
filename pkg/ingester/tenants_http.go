@@ -58,8 +58,8 @@ func (i *Ingester) TenantsHandler(w http.ResponseWriter, req *http.Request) {
 		s := tenantStats{}
 		s.Tenant = t
 		s.Series = db.Head().NumSeries()
-		s.PastGracePeriod = i.limits.PastGracePeriod(t) + i.limits.OutOfOrderTimeWindow(t)
-		s.FutureGracePeriod = i.limits.CreationGracePeriod(t)
+		s.PastGracePeriod = i.limits.ForUser(t).PastGracePeriod() + i.limits.ForUser(t).OutOfOrderTimeWindow()
+		s.FutureGracePeriod = i.limits.ForUser(t).CreationGracePeriod()
 
 		bounds := db.Head().TimeBounds()
 		minMillis := bounds.MinTime
@@ -72,7 +72,7 @@ func (i *Ingester) TenantsHandler(w http.ResponseWriter, req *http.Request) {
 			warning := fmt.Sprintf("TSDB Head max timestamp too far in the future: %v", deltaDuration)
 			warnings = append(warnings, warning)
 		}
-		if i.limits.PastGracePeriod(t) > 0 && nowMillis-minMillis > (i.limits.PastGracePeriod(t)+i.limits.OutOfOrderTimeWindow(t)).Milliseconds() {
+		if i.limits.ForUser(t).PastGracePeriod() > 0 && nowMillis-minMillis > (i.limits.ForUser(t).PastGracePeriod()+i.limits.ForUser(t).OutOfOrderTimeWindow()).Milliseconds() {
 			warnings = append(warnings, "TSDB Head min timestamp too far in the past")
 		}
 

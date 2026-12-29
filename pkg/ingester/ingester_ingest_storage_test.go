@@ -68,7 +68,7 @@ func TestIngester_Startup_PartitionRingActiveBlocksOnInstanceRingActive(t *testi
 	cfg1 := cfg
 	cfg1.IngesterRing.InstanceID = "ingester-zone-a-1" // spread-minimizing TokenGenerator instanceID=1, same zone
 
-	overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+	overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 
 	ctx := context.Background()
 
@@ -199,7 +199,7 @@ func TestIngester_ShouldReplayPartitionAtStartupAndThenJoinTheRings(t *testing.T
 	cfg.minCompactionLoopDelay = 0
 
 	// Create the ingester.
-	overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+	overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 	ingester, kafkaCluster, watcher := createTestIngesterWithIngestStorage(t, &cfg, overrides, nil, reg, util_test.NewTestingLogger(t))
 
 	// Mock the Kafka cluster to:
@@ -425,7 +425,7 @@ func TestIngester_QueryStream_IngestStorageReadConsistency(t *testing.T) {
 			limits.IngestStorageReadConsistency = testData.readConsistencyLevel
 
 			// Create the ingester.
-			overrides := validation.NewOverrides(limits, nil)
+			overrides := validation.NewLimitsOverrides(limits, nil)
 			ingester, kafkaCluster, _ := createTestIngesterWithIngestStorage(t, &cfg, overrides, nil, reg, util_test.NewTestingLogger(t))
 
 			// Mock the Kafka cluster to fail the Fetch operation until we unblock it later in the test.
@@ -529,7 +529,7 @@ func TestIngester_PrepareShutdownHandler_IngestStorageSupport(t *testing.T) {
 		t.Run(fmt.Sprintf("num ingester ring tokens: %d", numTokens), func(t *testing.T) {
 			ctx := context.Background()
 			reg := prometheus.NewPedanticRegistry()
-			overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+			overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 
 			cfg := defaultIngesterTestConfig(t)
 			cfg.IngesterRing.NumTokens = numTokens
@@ -608,7 +608,7 @@ func TestIngester_PreparePartitionDownscaleHandler(t *testing.T) {
 	for _, numTokens := range []int{512, 0} {
 		t.Run(fmt.Sprintf("num ingester ring tokens: %d", numTokens), func(t *testing.T) {
 			ctx := context.Background()
-			overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+			overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 
 			setup := func(t *testing.T, cfg Config) (*Ingester, *ring.PartitionRingWatcher, *ring.PartitionRingEditor) {
 				cfg.IngesterRing.NumTokens = numTokens
@@ -813,7 +813,7 @@ func TestIngester_PreparePartitionDownscaleHandler(t *testing.T) {
 func TestIngester_ShouldNotCreatePartitionIfThereIsShutdownMarker(t *testing.T) {
 	ctx := context.Background()
 
-	overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+	overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 
 	cfg := defaultIngesterTestConfig(t)
 	ingester, _, watcher := createTestIngesterWithIngestStorage(t, &cfg, overrides, nil, prometheus.NewPedanticRegistry(), util_test.NewTestingLogger(t))
@@ -899,7 +899,7 @@ func TestIngester_compactionServiceInterval(t *testing.T) {
 	for name, tt := range tc {
 		t.Run(name, func(t *testing.T) {
 			cfg := defaultIngesterTestConfig(t)
-			overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+			overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 			ingester, _, _ := createTestIngesterWithIngestStorage(t, &cfg, overrides, nil, nil, util_test.NewTestingLogger(t))
 
 			ingester.cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval = tt.interval
@@ -1023,7 +1023,7 @@ func TestIngester_timeToNextZoneAwareCompaction(t *testing.T) {
 
 			var (
 				cfg       = defaultIngesterTestConfig(t)
-				overrides = validation.NewOverrides(defaultLimitsTestConfig(), nil)
+				overrides = validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 			)
 
 			cfg.IngesterRing.ZoneAwarenessEnabled = tt.zoneAwarenessEnabled
@@ -1113,7 +1113,7 @@ func TestIngester_timeUntilCompaction(t *testing.T) {
 func createTestIngesterWithIngestStorage(
 	t testing.TB,
 	ingesterCfg *Config,
-	overrides *validation.Overrides,
+	overrides *validation.LimitsOverrides,
 	ingestersRing ring.ReadRing,
 	reg prometheus.Registerer,
 	logger log.Logger,
@@ -1258,7 +1258,7 @@ func BenchmarkIngester_ReplayFromKafka(b *testing.B) {
 			cfg.IngestStorageConfig.KafkaConfig.ConsumeFromPositionAtStartup = "start"
 
 			// Create the ingester (not started yet).
-			overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+			overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 			ingester, _, _ := createTestIngesterWithIngestStorage(b, &cfg, overrides, nil, nil, nil)
 			b.Cleanup(func() {
 				require.NoError(b, services.StopAndAwaitTerminated(ctx, ingester))
@@ -1336,7 +1336,7 @@ func BenchmarkIngester_ReplayFromKafka_Dump(b *testing.B) {
 			cfg.IngestStorageConfig.KafkaConfig.ConsumeFromPositionAtStartup = "start"
 
 			// Create the ingester (not started yet).
-			overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+			overrides := validation.NewLimitsOverrides(defaultLimitsTestConfig(), nil)
 			ingester, _, _ := createTestIngesterWithIngestStorage(b, &cfg, overrides, nil, nil, nil)
 			b.Cleanup(func() {
 				require.NoError(b, services.StopAndAwaitTerminated(ctx, ingester))

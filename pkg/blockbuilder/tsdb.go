@@ -46,7 +46,7 @@ type TSDBBuilder struct {
 	tsdbs   map[tsdbTenant]*userTSDB
 
 	cfg    Config
-	limits *validation.Overrides
+	limits *validation.LimitsOverrides
 
 	logger             log.Logger
 	tsdbBuilderMetrics tsdbBuilderMetrics
@@ -79,7 +79,7 @@ type tsdbTenant struct {
 func NewTSDBBuilder(
 	partitionID int32,
 	cfg Config,
-	limits *validation.Overrides,
+	limits *validation.LimitsOverrides,
 	logger log.Logger,
 	tsdbBuilderMetrics tsdbBuilderMetrics,
 	tsdbMetrics *mimir_tsdb.TSDBMetrics,
@@ -131,7 +131,7 @@ func (b *TSDBBuilder) PushToStorageAndReleaseRequest(ctx context.Context, req *m
 		}
 	}()
 
-	nativeHistogramsIngestionEnabled := b.limits.NativeHistogramsIngestionEnabled(tenantID)
+	nativeHistogramsIngestionEnabled := b.limits.ForUser(tenantID).NativeHistogramsIngestionEnabled
 
 	var (
 		labelsBuilder   labels.ScratchBuilder
@@ -330,7 +330,7 @@ func (b *TSDBBuilder) newTSDB(tenant tsdbTenant) (*userTSDB, error) {
 	// has higher limits, the higher usage and increase is expected and capacity is planned accordingly
 	// and the tenant is generally more careful. It is the smaller tenants that can create problem
 	// if they suddenly send millions of series when they are supposed to be limited to a few thousand.
-	userLimit := b.limits.MaxGlobalSeriesPerUser(userID)
+	userLimit := b.limits.ForUser(userID).MaxGlobalSeriesPerUser
 	if userLimit <= b.cfg.ApplyMaxGlobalSeriesPerUserBelow {
 		udb.maxGlobalSeriesLimit = userLimit
 	}
@@ -347,10 +347,10 @@ func (b *TSDBBuilder) newTSDB(tenant tsdbTenant) (*userTSDB, error) {
 		WALSegmentSize:                       -1,                                                                             // No WAL
 		BlocksToDelete:                       func([]*tsdb.Block) map[ulid.ULID]struct{} { return map[ulid.ULID]struct{}{} }, // Always noop
 		IsolationDisabled:                    true,
-		EnableOverlappingCompaction:          false,                                                // Always false since Mimir only uploads lvl 1 compacted blocks
-		OutOfOrderTimeWindow:                 b.limits.OutOfOrderTimeWindow(userID).Milliseconds(), // The unit must be same as our timestamps.
-		FloatChunkEncoding:                   b.limits.FloatChunkEncoding(userID),                  // Evaluated once at creation; no dynamic reload unlike the ingester.
-		EnableHistogramSTEncoding:            b.limits.HistogramSTEncodingEnabled(userID),
+		EnableOverlappingCompaction:          false,                                                          // Always false since Mimir only uploads lvl 1 compacted blocks
+		OutOfOrderTimeWindow:                 b.limits.ForUser(userID).OutOfOrderTimeWindow().Milliseconds(), // The unit must be same as our timestamps.
+		FloatChunkEncoding:                   b.limits.ForUser(userID).FloatChunkEncoding(),                  // Evaluated once at creation; no dynamic reload unlike the ingester.
+		EnableHistogramSTEncoding:            b.limits.ForUser(userID).HistogramSTEncodingEnabled(),
 		OutOfOrderCapMax:                     int64(b.cfg.BlocksStorage.TSDB.OutOfOrderCapacityMax),
 		EnableBiggerOOOBlockForOldSamples:    b.cfg.BlocksStorage.TSDB.BiggerOutOfOrderBlocksForOldSamples,
 		SecondaryHashFunction:                nil, // TODO(codesome): May needed when applying limits. Used to determine the owned series by an ingesters

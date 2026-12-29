@@ -499,15 +499,15 @@ overrides:
 		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), manager))
 	})
 
-	overrides := validation.NewOverrides(cfg.LimitsConfig, newTenantLimits(manager))
+	overrides := validation.NewLimitsOverrides(cfg.LimitsConfig, newTenantLimits(manager))
 
-	require.Equal(t, `additional:{foo="user_1_additional"};base:{foo="user_1_base"};common:{foo="user_1_additional"}`, overrides.ActiveSeriesCustomTrackersConfig("user-1").String())
-	require.Equal(t, `additional:{foo="user_1_additional"};base:{foo="user_1_base"};common:{foo="user_1_additional"}`, overrides.ActiveSeriesCustomTrackersConfig("user-2").String())
-	require.Equal(t, `base:{foo="user_1_base"};common:{foo="user_1_base"}`, overrides.ActiveSeriesCustomTrackersConfig("user-3").String())
-	require.Equal(t, `additional:{foo="user_1_additional"};common:{foo="user_1_additional"};default:{foo="default"}`, overrides.ActiveSeriesCustomTrackersConfig("user-4").String())
-	require.Equal(t, ``, overrides.ActiveSeriesCustomTrackersConfig("user-5").String())
-	require.Equal(t, `additional:{foo="user_1_additional"};common:{foo="user_1_additional"}`, overrides.ActiveSeriesCustomTrackersConfig("user-6").String())
-	require.Equal(t, `default:{foo="default"}`, overrides.ActiveSeriesCustomTrackersConfig("user-without-overrides").String())
+	require.Equal(t, `additional:{foo="user_1_additional"};base:{foo="user_1_base"};common:{foo="user_1_additional"}`, overrides.ForUser("user-1").ActiveSeriesCustomTrackersConfig().String())
+	require.Equal(t, `additional:{foo="user_1_additional"};base:{foo="user_1_base"};common:{foo="user_1_additional"}`, overrides.ForUser("user-2").ActiveSeriesCustomTrackersConfig().String())
+	require.Equal(t, `base:{foo="user_1_base"};common:{foo="user_1_base"}`, overrides.ForUser("user-3").ActiveSeriesCustomTrackersConfig().String())
+	require.Equal(t, `additional:{foo="user_1_additional"};common:{foo="user_1_additional"};default:{foo="default"}`, overrides.ForUser("user-4").ActiveSeriesCustomTrackersConfig().String())
+	require.Equal(t, ``, overrides.ForUser("user-5").ActiveSeriesCustomTrackersConfig().String())
+	require.Equal(t, `additional:{foo="user_1_additional"};common:{foo="user_1_additional"}`, overrides.ForUser("user-6").ActiveSeriesCustomTrackersConfig().String())
+	require.Equal(t, `default:{foo="default"}`, overrides.ForUser("user-without-overrides").ActiveSeriesCustomTrackersConfig().String())
 }
 
 func TestRuntimeConfigHTTPClientClusterValidation(t *testing.T) {

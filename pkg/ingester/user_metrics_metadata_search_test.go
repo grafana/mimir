@@ -24,8 +24,8 @@ import (
 
 func newSearchTestMetadataMap() *userMetricsMetadata {
 	ring := &ringCountMock{instancesCount: 1, zonesCount: 1}
-	limits := validation.NewOverrides(validation.Limits{}, nil)
-	strategy := newIngesterRingLimiterStrategy(ring, 1, false, "", limits.IngestionTenantShardSize)
+	limits := validation.NewLimitsOverrides(validation.Limits{}, nil)
+	strategy := newIngesterRingLimiterStrategy(ring, 1, false, "", func(userID string) int { return limits.ForUser(userID).IngestionTenantShardSize })
 	metrics := newIngesterMetrics(prometheus.NewPedanticRegistry(), true, func() *InstanceLimits { return nil }, nil, nil, nil)
 	return newMetadataMap(NewLimiter(limits, strategy), metrics, newIngesterErrSamplers(0), "test")
 }

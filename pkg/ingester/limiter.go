@@ -11,16 +11,13 @@ import (
 	"github.com/grafana/dskit/ring"
 
 	"github.com/grafana/mimir/pkg/util"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 // limiterTenantLimits provides access to limits used by Limiter.
 type limiterTenantLimits interface {
-	MaxGlobalSeriesPerUser(userID string) int
-	MaxGlobalSeriesPerMetric(userID string) int
-	LabelValueBytesMetricThreshold(userID string) int
-	MaxGlobalMetadataPerMetric(userID string) int
-	MaxGlobalMetricsWithMetadataPerUser(userID string) int
-	MaxGlobalExemplarsPerUser(userID string) int
+	// ForUser returns the limits of a tenant.
+	ForUser(userID string) validation.EffectiveLimits
 }
 
 // Limiter implements primitives to get the maximum number of series, exemplars, metadata, etc.
@@ -69,7 +66,7 @@ func (l *Limiter) IsWithinMaxMetricsWithMetadataPerUser(userID string, metrics i
 // labelValueBytesMetricThreshold returns the local label value bytes metric threshold, and false
 // if reporting is disabled for the tenant. A per-tenant override above 0 wins over the cell-wide value.
 func (l *Limiter) labelValueBytesMetricThreshold(userID string, fallback int) (int, bool) {
-	globalThreshold := l.limits.LabelValueBytesMetricThreshold(userID)
+	globalThreshold := l.limits.ForUser(userID).LabelValueBytesMetricThreshold
 	if globalThreshold <= 0 {
 		globalThreshold = fallback
 	}
@@ -80,23 +77,23 @@ func (l *Limiter) labelValueBytesMetricThreshold(userID string, fallback int) (i
 }
 
 func (l *Limiter) maxSeriesPerMetric(userID string) int {
-	return l.convertGlobalToLocalLimitOrUnlimited(userID, l.limits.MaxGlobalSeriesPerMetric, 0)
+	return l.convertGlobalToLocalLimitOrUnlimited(userID, func(userID string) int { return l.limits.ForUser(userID).MaxGlobalSeriesPerMetric }, 0)
 }
 
 func (l *Limiter) maxMetadataPerMetric(userID string) int {
-	return l.convertGlobalToLocalLimitOrUnlimited(userID, l.limits.MaxGlobalMetadataPerMetric, 0)
+	return l.convertGlobalToLocalLimitOrUnlimited(userID, func(userID string) int { return l.limits.ForUser(userID).MaxGlobalMetadataPerMetric }, 0)
 }
 
 func (l *Limiter) maxSeriesPerUser(userID string, minLocalLimit int) int {
-	return l.convertGlobalToLocalLimitOrUnlimited(userID, l.limits.MaxGlobalSeriesPerUser, minLocalLimit)
+	return l.convertGlobalToLocalLimitOrUnlimited(userID, func(userID string) int { return l.limits.ForUser(userID).MaxGlobalSeriesPerUser }, minLocalLimit)
 }
 
 func (l *Limiter) maxMetadataPerUser(userID string) int {
-	return l.convertGlobalToLocalLimitOrUnlimited(userID, l.limits.MaxGlobalMetricsWithMetadataPerUser, 0)
+	return l.convertGlobalToLocalLimitOrUnlimited(userID, func(userID string) int { return l.limits.ForUser(userID).MaxGlobalMetricsWithMetadataPerUser }, 0)
 }
 
 func (l *Limiter) maxExemplarsPerUser(userID string) int {
-	globalLimit := l.limits.MaxGlobalExemplarsPerUser(userID)
+	globalLimit := l.limits.ForUser(userID).MaxGlobalExemplarsPerUser
 
 	// We don't use `convertGlobalToLocalLimitOrUnlimited`, because we don't want "unlimited" part. 0 means disabled.
 	localLimit := l.ringStrategy.convertGlobalToLocalLimit(userID, globalLimit)

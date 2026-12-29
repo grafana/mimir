@@ -159,7 +159,7 @@ func (c *MultitenantCompactor) FinishBlockUpload(w http.ResponseWriter, r *http.
 		return
 	}
 
-	if c.cfgProvider.CompactorBlockUploadValidationEnabled(tenantID) {
+	if c.cfgProvider.ForUser(tenantID).CompactorBlockUploadValidationEnabled {
 		maxConcurrency := int64(c.compactorCfg.MaxBlockUploadValidationConcurrency)
 		currentValidations := c.blockUploadValidations.Inc()
 		decreaseActiveValidationsInDefer := true
@@ -211,7 +211,7 @@ func (c *MultitenantCompactor) parseBlockUploadParameters(r *http.Request) (ulid
 		return ulid.ULID{}, "", errors.New("invalid tenant ID")
 	}
 
-	if !c.cfgProvider.CompactorBlockUploadEnabled(tenantID) {
+	if !c.cfgProvider.ForUser(tenantID).CompactorBlockUploadEnabled {
 		return ulid.ULID{}, "", errors.New("block upload is disabled")
 	}
 
@@ -252,7 +252,7 @@ func (c *MultitenantCompactor) createBlockUpload(ctx context.Context, meta *bloc
 	blockMaxTime := timestamp.Time(meta.MaxTime)
 
 	// validate data is within the retention period
-	retention := c.cfgProvider.CompactorBlocksRetentionPeriod(tenantID)
+	retention := c.cfgProvider.ForUser(tenantID).CompactorBlocksRetentionPeriod()
 	if retention > 0 {
 		threshold := time.Now().Add(-retention)
 		if blockMaxTime.Before(threshold) {
@@ -457,7 +457,7 @@ func (c *MultitenantCompactor) sanitizeMeta(logger log.Logger, userID string, bl
 	blockvalidation.SanitizeForUpload(logger, meta, blockID)
 
 	err := blockvalidation.CheckMeta(meta, blockvalidation.CheckMetaOptions{
-		MaxBlockSizeBytes: c.cfgProvider.CompactorBlockUploadMaxBlockSizeBytes(userID),
+		MaxBlockSizeBytes: c.cfgProvider.ForUser(userID).CompactorBlockUploadMaxBlockSizeBytes,
 	})
 	if err != nil {
 		// Specifically log for oversized blocks.
@@ -550,7 +550,7 @@ func (c *MultitenantCompactor) prepareBlockForValidation(ctx context.Context, us
 }
 
 func (c *MultitenantCompactor) validateBlock(ctx context.Context, logger log.Logger, blockID ulid.ULID, blockMetadata *block.Meta, userBkt objstore.Bucket, userID string) error {
-	maxBlockSizeBytes := c.cfgProvider.CompactorBlockUploadMaxBlockSizeBytes(userID)
+	maxBlockSizeBytes := c.cfgProvider.ForUser(userID).CompactorBlockUploadMaxBlockSizeBytes
 	if err := blockvalidation.CheckMaxBlockSize(blockMetadata.Thanos.Files, maxBlockSizeBytes); err != nil {
 		// Specifically log for oversized blocks.
 		var sizeErr *blockvalidation.MaxBlockInvalidSizeError
@@ -567,7 +567,7 @@ func (c *MultitenantCompactor) validateBlock(ctx context.Context, logger log.Log
 	defer c.removeTemporaryBlockDirectory(blockDir)
 
 	return blockvalidation.CheckBlockOnDisk(ctx, logger, blockDir, blockMetadata, blockvalidation.CheckBlockOnDiskOptions{
-		CheckChunks:       c.cfgProvider.CompactorBlockUploadVerifyChunks(userID),
+		CheckChunks:       c.cfgProvider.ForUser(userID).CompactorBlockUploadVerifyChunks,
 		MaxBlockSizeBytes: maxBlockSizeBytes,
 	})
 }
