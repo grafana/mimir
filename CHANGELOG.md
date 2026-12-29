@@ -58,6 +58,10 @@
 * [BUGFIX] query-tee: Avoid buffering response bodies when a preferred backend is configured and no comparison is needed, and restore mirroring of `/api/v1/cardinality/*` endpoints only when a preferred backend is configured. #17341
 
 
+### Documentation
+
+* [ENHANCEMENT] Document how to check sharded queries that mix float and native histogram samples. #17891
+
 ## 3.3.0-rc.0
 
 ### Grafana Mimir
