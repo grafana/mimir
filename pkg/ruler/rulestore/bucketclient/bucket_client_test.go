@@ -9,7 +9,10 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -609,6 +612,142 @@ func TestCachingAndInvalidation(t *testing.T) {
 		require.Equal(t, 2, mockCache.CountFetchCalls()-startFetches)
 		require.Equal(t, 2, mockCache.CountDeleteCalls()-startDeletes)
 	})
+}
+
+func TestLoadRuleGroups_UserErrorAttribution(t *testing.T) {
+	t.Run("corrupt rule group wraps error with UserError", func(t *testing.T) {
+		bucket := objstore.NewInMemBucket()
+		rs := NewBucketRuleStore(bucket, nil, log.NewNopLogger())
+
+		good := rulespb.ToProto("user2", "ns", rulefmt.RuleGroup{Name: "good"})
+		require.NoError(t, rs.SetRuleGroup(context.Background(), "user2", "ns", good))
+		require.NoError(t, rs.bucket.Upload(context.Background(), "user1/"+getRuleGroupObjectKey("ns", "corrupt"), strings.NewReader("not-a-proto")))
+
+		_, err := rs.LoadRuleGroups(context.Background(), map[string]rulespb.RuleGroupList{
+			"user1": {{User: "user1", Namespace: "ns", Name: "corrupt"}},
+			"user2": {{User: "user2", Namespace: "ns", Name: "good"}},
+		})
+		require.Error(t, err)
+
+		var userErr *rulestore.UserError
+		require.True(t, errors.As(err, &userErr))
+		require.Equal(t, "user1", userErr.UserID)
+	})
+
+	t.Run("mismatched rule group wraps error with UserError", func(t *testing.T) {
+		bucket := objstore.NewInMemBucket()
+		rs := NewBucketRuleStore(bucket, nil, log.NewNopLogger())
+
+		wrongOwner := rulespb.ToProto("other", "ns", rulefmt.RuleGroup{Name: "g"})
+		require.NoError(t, rs.SetRuleGroup(context.Background(), "user1", "ns", wrongOwner))
+
+		_, err := rs.LoadRuleGroups(context.Background(), map[string]rulespb.RuleGroupList{
+			"user1": {{User: "user1", Namespace: "ns", Name: "g"}},
+		})
+		require.Error(t, err)
+
+		var userErr *rulestore.UserError
+		require.True(t, errors.As(err, &userErr))
+		require.Equal(t, "user1", userErr.UserID)
+	})
+
+	t.Run("invalid rule group with user wraps error with UserError", func(t *testing.T) {
+		rs := NewBucketRuleStore(objstore.NewInMemBucket(), nil, log.NewNopLogger())
+		_, err := rs.LoadRuleGroups(context.Background(), map[string]rulespb.RuleGroupList{
+			"user1": {{User: "user1", Namespace: "", Name: "g"}},
+		})
+		require.Error(t, err)
+
+		var userErr *rulestore.UserError
+		require.True(t, errors.As(err, &userErr))
+		require.Equal(t, "user1", userErr.UserID)
+	})
+
+	t.Run("invalid rule group without user does not wrap in UserError", func(t *testing.T) {
+		rs := NewBucketRuleStore(objstore.NewInMemBucket(), nil, log.NewNopLogger())
+		_, err := rs.LoadRuleGroups(context.Background(), map[string]rulespb.RuleGroupList{
+			"user1": {{User: "", Namespace: "ns", Name: "g"}},
+		})
+		require.Error(t, err)
+
+		var userErr *rulestore.UserError
+		require.False(t, errors.As(err, &userErr))
+	})
+
+	t.Run("canceled context does not wrap in UserError", func(t *testing.T) {
+		bucket := objstore.NewInMemBucket()
+		rs := NewBucketRuleStore(bucket, nil, log.NewNopLogger())
+		require.NoError(t, rs.SetRuleGroup(context.Background(), "user1", "ns", rulespb.ToProto("user1", "ns", rulefmt.RuleGroup{Name: "g"})))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := rs.LoadRuleGroups(ctx, map[string]rulespb.RuleGroupList{
+			"user1": {{User: "user1", Namespace: "ns", Name: "g"}},
+		})
+		if err != nil {
+			var userErr *rulestore.UserError
+			require.False(t, errors.As(err, &userErr))
+		}
+	})
+
+	t.Run("multiple corrupt rule groups collect all UserErrors and still load healthy tenant", func(t *testing.T) {
+		bucket := objstore.NewInMemBucket()
+		rs := NewBucketRuleStore(bucket, nil, log.NewNopLogger())
+
+		good := rulespb.ToProto("user3", "ns", rulefmt.RuleGroup{Name: "good", Rules: []rulefmt.Rule{{Record: "rec", Expr: "up"}}})
+		require.NoError(t, rs.SetRuleGroup(context.Background(), "user3", "ns", good))
+		require.NoError(t, rs.bucket.Upload(context.Background(), "user1/"+getRuleGroupObjectKey("ns", "corrupt1"), strings.NewReader("not-a-proto")))
+		require.NoError(t, rs.bucket.Upload(context.Background(), "user2/"+getRuleGroupObjectKey("ns", "corrupt2"), strings.NewReader("not-a-proto")))
+
+		user3Group := &rulespb.RuleGroupDesc{User: "user3", Namespace: "ns", Name: "good"}
+		_, err := rs.LoadRuleGroups(context.Background(), map[string]rulespb.RuleGroupList{
+			"user1": {{User: "user1", Namespace: "ns", Name: "corrupt1"}},
+			"user2": {{User: "user2", Namespace: "ns", Name: "corrupt2"}},
+			"user3": {user3Group},
+		})
+		require.Error(t, err)
+		multi, ok := err.(interface{ Unwrap() []error })
+		require.True(t, ok)
+
+		users := map[string]bool{}
+		for _, sub := range multi.Unwrap() {
+			var userErr *rulestore.UserError
+			require.True(t, errors.As(sub, &userErr))
+			users[userErr.UserID] = true
+		}
+		require.Equal(t, map[string]bool{"user1": true, "user2": true}, users)
+		require.Len(t, user3Group.Rules, 1)
+	})
+
+	t.Run("backend Get error cancels siblings to fail fast", func(t *testing.T) {
+		const totalUsers = 100
+		bucket := &failingGetBucket{Bucket: objstore.NewInMemBucket()}
+		rs := NewBucketRuleStore(bucket, nil, log.NewNopLogger())
+
+		groups := make(map[string]rulespb.RuleGroupList, totalUsers)
+		for i := range totalUsers {
+			u := fmt.Sprintf("user-%03d", i)
+			groups[u] = rulespb.RuleGroupList{{User: u, Namespace: "ns", Name: "g"}}
+		}
+
+		_, err := rs.LoadRuleGroups(context.Background(), groups)
+		require.Error(t, err)
+		require.Less(t, int(bucket.calls.Load()), totalUsers)
+	})
+}
+
+type failingGetBucket struct {
+	objstore.Bucket
+	calls atomic.Int32
+}
+
+func (b *failingGetBucket) Get(ctx context.Context, _ string) (io.ReadCloser, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	b.calls.Add(1)
+	time.Sleep(10 * time.Millisecond)
+	return nil, errors.New("503 SlowDown")
 }
 
 func matchAll(string) bool {

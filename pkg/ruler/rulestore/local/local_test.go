@@ -7,8 +7,10 @@ package local
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -109,5 +111,45 @@ func TestClient_LoadRuleGroups(t *testing.T) {
 	t.Run("single rule group that not exists", func(t *testing.T) {
 		_, err := client.GetRuleGroup(context.Background(), user1, namespace1, "unknown-rule")
 		require.ErrorIs(t, err, rulestore.ErrGroupNotFound)
+	})
+}
+
+func TestClient_ListRuleGroups_UserErrorAttribution(t *testing.T) {
+	dir := t.TempDir()
+	badDir := filepath.Join(dir, "bad-user")
+	require.NoError(t, os.MkdirAll(badDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(badDir, "alert_rules.yml"), []byte("groups: [invalid"), 0o644))
+
+	client, err := NewLocalRulesClient(rulestore.LocalStoreConfig{Directory: dir})
+	require.NoError(t, err)
+
+	t.Run("invalid YAML wraps error in UserError", func(t *testing.T) {
+		_, err := client.ListRuleGroupsForUserAndNamespace(context.Background(), "bad-user", "")
+		require.Error(t, err)
+
+		var userErr *rulestore.UserError
+		require.True(t, errors.As(err, &userErr))
+		require.Equal(t, "bad-user", userErr.UserID)
+	})
+
+	t.Run("missing user directory wraps error in UserError", func(t *testing.T) {
+		_, err := client.ListRuleGroupsForUserAndNamespace(context.Background(), "missing-user", "")
+		require.Error(t, err)
+
+		var userErr *rulestore.UserError
+		require.True(t, errors.As(err, &userErr))
+		require.Equal(t, "missing-user", userErr.UserID)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("canceled context does not wrap in UserError", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := client.ListRuleGroupsForUserAndNamespace(ctx, "bad-user", "")
+		require.Error(t, err)
+
+		var userErr *rulestore.UserError
+		require.False(t, errors.As(err, &userErr))
 	})
 }

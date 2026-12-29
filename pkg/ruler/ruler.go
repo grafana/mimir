@@ -9,6 +9,7 @@ import (
 	"context"
 	_ "embed" // Used to embed html template
 	"encoding/base64"
+	stderrors "errors"
 	"flag"
 	"fmt"
 	"hash/fnv"
@@ -334,6 +335,10 @@ type MultiTenantManager interface {
 	// groups is empty, then it means there are no rule groups owned by this ruler and it's safe to stop
 	// the tenant's ruler manager.
 	SyncPartialRuleGroups(ctx context.Context, ruleGroupsByUser map[string]rulespb.RuleGroupList)
+
+	// SyncRuleGroupsFailed records that syncing rule groups failed for the given tenants
+	// before their managers could be updated, without changing last successful timestamps.
+	SyncRuleGroupsFailed(userIDs []string)
 
 	// GetRules fetches rules for a particular tenant (userID).
 	GetRules(userID string) []*promRules.Group
@@ -771,12 +776,20 @@ func (r *Ruler) syncRules(ctx context.Context, userIDs []string, reason rulesSyn
 		configs, err = r.listRuleGroupsToSyncForAllUsers(ctx, reason, cacheLookupEnabled)
 	}
 	if err != nil {
+		if ctx.Err() == nil {
+			if failedUsers, _ := extractUserErrorIDs(err); len(failedUsers) > 0 {
+				r.manager.SyncRuleGroupsFailed(failedUsers)
+			}
+		}
 		return fmt.Errorf("list rules to sync: %w", err)
 	}
 
 	// Load rule groups to sync.
 	configs, err = r.loadRuleGroupsToSync(ctx, configs)
 	if err != nil {
+		if ctx.Err() == nil {
+			r.manager.SyncRuleGroupsFailed(failedUsersForLoadError(err, configs))
+		}
 		return fmt.Errorf("load rules to sync: %w", err)
 	}
 
@@ -893,6 +906,7 @@ func (r *Ruler) listRuleGroupsToSyncForUsers(ctx context.Context, userIDs []stri
 
 	mu := sync.Mutex{}
 	result := map[string]rulespb.RuleGroupList{}
+	var userErrs []error
 
 	concurrency := loadRulesConcurrency
 	if len(userRings) < concurrency {
@@ -910,7 +924,20 @@ func (r *Ruler) listRuleGroupsToSyncForUsers(ctx context.Context, userIDs []stri
 			for userID := range userCh {
 				groups, err := r.store.ListRuleGroupsForUserAndNamespace(gctx, userID, "", opts...)
 				if err != nil {
-					return errors.Wrapf(err, "failed to fetch rule groups for user %s", userID)
+					wrapped := errors.Wrapf(err, "failed to fetch rule groups for user %s", userID)
+					if ctx.Err() != nil || gctx.Err() != nil {
+						return wrapped
+					}
+					// Collect store-attributed per-tenant errors without canceling siblings;
+					// fail fast on unattributed errors (for example, remote store outages).
+					var userErr *rulestore.UserError
+					if errors.As(err, &userErr) && userErr.UserID != "" {
+						mu.Lock()
+						userErrs = append(userErrs, &rulestore.UserError{UserID: userErr.UserID, Err: wrapped})
+						mu.Unlock()
+						continue
+					}
+					return &rulestore.UserError{UserID: userID, Err: wrapped}
 				}
 
 				filtered := filterRuleGroupsByOwnership(userID, groups, userRings[userID], r.lifecycler.GetInstanceAddr(), r.logger, r.metrics.ringCheckErrors, reason)
@@ -928,7 +955,85 @@ func (r *Ruler) listRuleGroupsToSyncForUsers(ctx context.Context, userIDs []stri
 
 	// Wait until all the rule groups have been loaded.
 	err := g.Wait()
-	return result, err
+	if err != nil {
+		if len(userErrs) > 0 {
+			err = stderrors.Join(append(userErrs, err)...)
+		}
+		return result, err
+	}
+	if len(userErrs) == 1 {
+		return result, userErrs[0]
+	}
+	if len(userErrs) > 1 {
+		return result, stderrors.Join(userErrs...)
+	}
+	return result, nil
+}
+
+func extractUserErrorIDs(err error) (userIDs []string, allAttributed bool) {
+	if err == nil {
+		return nil, false
+	}
+
+	seen := map[string]struct{}{}
+	allAttributed = true
+
+	var walk func(error)
+	walk = func(e error) {
+		if e == nil {
+			return
+		}
+		// Inspect the current node before unwrapping so a joined error mixing a
+		// UserError with an unattributed error sets allAttributed to false.
+		if userErr, ok := e.(*rulestore.UserError); ok { //nolint:errorlint // intentionally inspect this node before unwrapping
+			if userErr.UserID == "" {
+				allAttributed = false
+				return
+			}
+			if _, exists := seen[userErr.UserID]; !exists {
+				seen[userErr.UserID] = struct{}{}
+				userIDs = append(userIDs, userErr.UserID)
+			}
+			return
+		}
+		if multi, ok := e.(interface{ Unwrap() []error }); ok {
+			hasChild := false
+			for _, child := range multi.Unwrap() {
+				if child != nil {
+					hasChild = true
+					walk(child)
+				}
+			}
+			if !hasChild {
+				allAttributed = false
+			}
+			return
+		}
+		if single, ok := e.(interface{ Unwrap() error }); ok {
+			inner := single.Unwrap()
+			if inner == nil {
+				allAttributed = false
+				return
+			}
+			walk(inner)
+			return
+		}
+		allAttributed = false
+	}
+
+	walk(err)
+	return userIDs, allAttributed
+}
+
+func failedUsersForLoadError(err error, configs map[string]rulespb.RuleGroupList) []string {
+	if failedUsers, allAttributed := extractUserErrorIDs(err); allAttributed && len(failedUsers) > 0 {
+		return failedUsers
+	}
+	failedUsers := make([]string, 0, len(configs))
+	for userID := range configs {
+		failedUsers = append(failedUsers, userID)
+	}
+	return failedUsers
 }
 
 // filterRuleGroupsByOwnership returns map of rule groups that given instance "owns" based on supplied ring.
