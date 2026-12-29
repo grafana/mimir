@@ -2897,6 +2897,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Open at least 5 querier-worker connections to each query-scheduler, up from 4, so that the strong read consistency queue of each query-scheduler has a prioritized querier-worker. Enable it on every querier before you enable -query-frontend.strong-read-consistency-queue-enabled.
   -querier.timeout duration
     	The timeout for a query. This config option should be set on query-frontend too when query sharding is enabled. This also applies to queries evaluated by the ruler (internally or remotely). (default 2m0s)
+  -querier.use-start-timestamps
+    	[experimental] Use the start timestamps of samples in PromQL functions, equivalent to the Prometheus use-start-timestamps feature flag. The X-Prometheus-Use-Start-Timestamps header overrides it per query.
   -query-frontend.active-series-framed-responses
     	[experimental] Request active series responses from queriers in a length-delimited framed format that the query-frontend can merge using significantly less CPU. Queriers that don't support the format fall back to JSON transparently.
   -query-frontend.active-series-max-shard-concurrency int

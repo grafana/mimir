@@ -476,6 +476,7 @@ func newQueryMiddlewares(
 		// Track query range statistics. Added first before any subsequent middleware modifies the request.
 		queryStatsMiddleware,
 		newLimitsMiddleware(limits, log),
+		newStartTimestampsMiddleware(limits),
 		queryBlockerMiddleware,
 		queryLimiterMiddleware,
 		blockInternalFunctionsMiddleware,
@@ -489,6 +490,7 @@ func newQueryMiddlewares(
 	queryInstantMiddleware = append(queryInstantMiddleware,
 		queryStatsMiddleware,
 		newLimitsMiddleware(limits, log),
+		newStartTimestampsMiddleware(limits),
 		queryBlockerMiddleware,
 		queryLimiterMiddleware,
 		blockInternalFunctionsMiddleware,

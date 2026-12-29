@@ -145,6 +145,9 @@ type Limits interface {
 
 	// LabelsQueryOptimizerEnabled returns whether labels query optimizations are enabled.
 	LabelsQueryOptimizerEnabled(userID string) bool
+
+	// UseStartTimestamps returns whether PromQL functions use the start timestamps of samples by default.
+	UseStartTimestamps(userID string) bool
 }
 
 type limitsMiddleware struct {

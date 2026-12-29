@@ -2066,6 +2066,43 @@ func TestTenantQueryLimitsProvider_EnableDelayedNameRemoval(t *testing.T) {
 	}
 }
 
+func TestTenantQueryLimitsProvider_UseStartTimestamps(t *testing.T) {
+	tenantLimits := &staticTenantLimits{
+		limits: map[string]*validation.Limits{
+			"user-1": {UseStartTimestamps: false},
+			"user-2": {UseStartTimestamps: true},
+			"user-3": {UseStartTimestamps: true},
+		},
+	}
+
+	overrides := validation.NewOverrides(defaultLimitsConfig(), tenantLimits)
+	provider := NewTenantQueryLimitsProvider(overrides)
+
+	testCases := map[string]struct {
+		tenantID                   string
+		expectedUseStartTimestamps bool
+	}{
+		"single tenant, disabled":                    {tenantID: "user-1"},
+		"single tenant, enabled":                     {tenantID: "user-2", expectedUseStartTimestamps: true},
+		"single tenant, unspecified":                 {tenantID: "user-4"},
+		"multiple tenants, all enabled":              {tenantID: "user-2|user-3", expectedUseStartTimestamps: true},
+		"multiple tenants, some disabled":            {tenantID: "user-1|user-2|user-3"},
+		"multiple tenants, some unspecified":         {tenantID: "user-2|user-4"},
+		"multiple tenants, disabled and unspecified": {tenantID: "user-1|user-4"},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			actual, err := provider.GetUseStartTimestamps(user.InjectOrgID(t.Context(), testCase.tenantID))
+			require.NoError(t, err)
+			require.Equal(t, testCase.expectedUseStartTimestamps, actual)
+		})
+	}
+
+	_, err := provider.GetUseStartTimestamps(t.Context())
+	require.ErrorIs(t, err, user.ErrNoOrgID)
+}
+
 type staticTenantLimits struct {
 	limits map[string]*validation.Limits
 }

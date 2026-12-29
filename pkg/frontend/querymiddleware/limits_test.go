@@ -807,6 +807,10 @@ func (m multiTenantMockLimits) LabelsQueryOptimizerEnabled(userID string) bool {
 	return m.byTenant[userID].labelsQueryOptimizerEnabled
 }
 
+func (m multiTenantMockLimits) UseStartTimestamps(userID string) bool {
+	return m.byTenant[userID].useStartTimestamps
+}
+
 type mockLimits struct {
 	maxQueryLookback                      time.Duration
 	maxQueryLength                        time.Duration
@@ -842,6 +846,7 @@ type mockLimits struct {
 	ingestStorageReadConsistency          string
 	subquerySpinOffEnabled                bool
 	labelsQueryOptimizerEnabled           bool
+	useStartTimestamps                    bool
 }
 
 func (m mockLimits) MaxQueryLookback(string) time.Duration {
@@ -982,6 +987,10 @@ func (m mockLimits) LabelsQueryOptimizerEnabled(string) bool {
 	return m.labelsQueryOptimizerEnabled
 }
 
+func (m mockLimits) UseStartTimestamps(string) bool {
+	return m.useStartTimestamps
+}
+
 // mockQueryLimits implements QueryLimitsProvider
 type mockQueryLimitsProvider struct {
 	m *mockLimits
@@ -997,6 +1006,10 @@ func (m mockQueryLimitsProvider) GetMaxEstimatedMemoryConsumptionPerQuery(ctx co
 
 func (m mockQueryLimitsProvider) GetEnableDelayedNameRemoval(ctx context.Context) (bool, error) {
 	return false, nil
+}
+
+func (m mockQueryLimitsProvider) GetUseStartTimestamps(ctx context.Context) (bool, error) {
+	return m.m.useStartTimestamps, nil
 }
 
 func (m mockQueryLimitsProvider) GetMaxOutOfOrderTimeWindow(ctx context.Context) (time.Duration, error) {

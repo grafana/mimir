@@ -3985,7 +3985,7 @@ func TestQuery_StartTimestamps_StoreGateway(t *testing.T) {
 				EnableAtModifier:     true,
 				EnableNegativeOffset: true,
 				Parser:               promqlext.NewPromQLParser(),
-			})
+			}, nil)
 			query, err := engine.NewInstantQuery(ctx, queryable, promql.NewPrometheusQueryOpts(false, 0, useST), "start_timestamp(counter)", time.Unix(200, 0))
 			require.NoError(t, err)
 			defer query.Close()
@@ -4222,7 +4222,7 @@ func TestQueryHTTP_StartTimestamps_StoreGateway(t *testing.T) {
 				EnableAtModifier:     true,
 				EnableNegativeOffset: true,
 				Parser:               promqlext.NewPromQLParser(),
-			})
+			}, nil)
 			handler := createPrometheusAPIWithEngine(sampleOnlyTestQueryable{Queryable: queryable}, engine)
 
 			// Exercise header parsing and storage selection through the HTTP API.

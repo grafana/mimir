@@ -135,8 +135,8 @@ type QueryParameters struct {
 	EnableDelayedNameRemoval bool
 	LookbackDelta            time.Duration
 	// UseStartTimestamps is the query's override of whether PromQL functions use sample start timestamps,
-	// or nil if the query has none. MQE uses it to decide which selectors collect start timestamps, but only
-	// start_timestamp() reads them so far.
+	// or nil if the query has none and the tenant default is disabled. MQE uses it to decide which selectors
+	// collect start timestamps, but only start_timestamp() reads them so far.
 	UseStartTimestamps *bool
 	Explain            []types.ExplainValue
 
@@ -151,7 +151,7 @@ type QueryParameters struct {
 
 // StartTimestampsRequested returns true if the query asked for PromQL functions to use sample start timestamps.
 //
-// MQE has no engine-wide default for this setting yet, so a query without an override doesn't use start timestamps.
+// The engine sets the override from the tenant default before planning, so a plan without an override doesn't use start timestamps.
 func (p *QueryParameters) StartTimestampsRequested() bool {
 	return p != nil && p.UseStartTimestamps != nil && *p.UseStartTimestamps
 }

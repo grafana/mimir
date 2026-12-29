@@ -30,6 +30,8 @@ import (
 	"github.com/prometheus/prometheus/promql/parser/posrange"
 	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/util/annotations"
 	promstats "github.com/prometheus/prometheus/util/stats"
@@ -6550,4 +6552,55 @@ func TestEvaluationStatsLogsOriginalExpressionLast(t *testing.T) {
 	}
 	require.NotEmpty(t, statsLine)
 	require.True(t, strings.HasSuffix(statsLine, " status=success originalExpression=some_metric"), "unexpected log line: %s", statsLine)
+}
+
+func TestEngine_UseStartTimestampsTenantDefault(t *testing.T) {
+	storage := promqltest.LoadedStorage(t, `
+		load 1m
+			some_metric{env="prod"}@st _ -5s
+			some_metric{env="prod"}    _ 1
+	`, func(opt *tsdb.Options) {
+		opt.EnableSTStorage = true
+		opt.FloatChunkEncoding = chunkenc.EncXOR2
+	})
+
+	testCases := map[string]struct {
+		tenantDefault   bool
+		override        *bool
+		expectedEnabled bool
+	}{
+		"tenant default disabled, no override":       {},
+		"tenant default disabled, override enabled":  {override: new(true), expectedEnabled: true},
+		"tenant default disabled, override disabled": {override: new(false)},
+		"tenant default enabled, no override":        {tenantDefault: true, expectedEnabled: true},
+		"tenant default enabled, override enabled":   {tenantDefault: true, override: new(true), expectedEnabled: true},
+		"tenant default enabled, override disabled":  {tenantDefault: true, override: new(false)},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			limits := NewStaticQueryLimitsProvider()
+			limits.UseStartTimestamps = testCase.tenantDefault
+			opts := NewTestEngineOpts()
+			opts.Limits = limits
+			planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+			require.NoError(t, err)
+			engine, err := NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+			require.NoError(t, err)
+
+			q, err := engine.NewInstantQuery(t.Context(), storage, types.NewMimirQueryOpts(false, 0, testCase.override, nil), "start_timestamp(some_metric)", timestamp.Time(0).Add(time.Minute))
+			require.NoError(t, err)
+			defer q.Close()
+
+			result := q.Exec(t.Context())
+			require.NoError(t, result.Err)
+			vector, err := result.Vector()
+			require.NoError(t, err)
+			if testCase.expectedEnabled {
+				require.Len(t, vector, 1)
+			} else {
+				require.Empty(t, vector)
+			}
+		})
+	}
 }

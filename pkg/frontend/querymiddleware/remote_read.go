@@ -378,6 +378,10 @@ func (r *remoteReadQueryRequest) WithExplain([]string) (MetricsQueryRequest, err
 	return nil, apierror.New(apierror.TypeInternal, "remoteReadQueryRequest.WithExplain not implemented")
 }
 
+func (r *remoteReadQueryRequest) WithUseStartTimestamps(*bool) (MetricsQueryRequest, error) {
+	return nil, apierror.New(apierror.TypeInternal, "remoteReadQueryRequest.WithUseStartTimestamps not implemented")
+}
+
 // cloneRemoteReadQuery returns a deep copy of the input prompb.Query. To keep this function safe,
 // this function does a full marshal and then unmarshal of the prompb.Query.
 func cloneRemoteReadQuery(orig *prompb.Query) (*prompb.Query, error) {

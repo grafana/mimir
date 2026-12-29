@@ -230,7 +230,7 @@ func New(
 
 	switch cfg.QueryEngine {
 	case PrometheusEngine:
-		eng = engine.NewPrometheusEngine(opts.PrometheusEngineOpts())
+		eng = engine.NewPrometheusEngine(opts.PrometheusEngineOpts(), opts.Limits)
 	case MimirEngine:
 		var err error
 		streamingEngine, err = streamingpromql.NewEngine(opts, queryMetrics, planner)
@@ -239,7 +239,7 @@ func New(
 		}
 
 		if cfg.EnableQueryEngineFallback {
-			prometheusEngine := engine.NewPrometheusEngine(opts.PrometheusEngineOpts())
+			prometheusEngine := engine.NewPrometheusEngine(opts.PrometheusEngineOpts(), opts.Limits)
 			eng = compat.NewEngineWithFallback(streamingEngine, prometheusEngine, reg, logger)
 		} else {
 			eng = streamingEngine
@@ -847,6 +847,15 @@ func (p *TenantQueryLimitsProvider) GetEnableDelayedNameRemoval(ctx context.Cont
 	}
 
 	return hasEnabled, nil
+}
+
+func (p *TenantQueryLimitsProvider) GetUseStartTimestamps(ctx context.Context) (bool, error) {
+	tenantIDs, err := tenant.TenantIDs(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	return validation.AllTrueBooleansPerTenant(tenantIDs, p.limits.UseStartTimestamps), nil
 }
 
 func (p *TenantQueryLimitsProvider) GetMinResultsCacheTTL(ctx context.Context) (time.Duration, error) {

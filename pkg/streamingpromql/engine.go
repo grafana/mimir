@@ -251,7 +251,19 @@ func (e *Engine) newQueryFromPlanner(ctx context.Context, queryable storage.Quer
 		lookbackDelta = e.lookbackDelta
 	}
 
-	plan, err := e.planner.NewQueryPlan(ctx, qs, timeRange, lookbackDelta, opts.UseStartTimestamps(), enableDelayedNameRemoval, explain, NoopPlanningObserver{})
+	useStartTimestamps := opts.UseStartTimestamps()
+	if useStartTimestamps == nil {
+		tenantDefault, err := e.limitsProvider.GetUseStartTimestamps(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("could not get 'use start timestamps' setting for tenant: %w", err)
+		}
+		// Only set the override when it's enabled, so that plans of tenants without it stay unchanged.
+		if tenantDefault {
+			useStartTimestamps = &tenantDefault
+		}
+	}
+
+	plan, err := e.planner.NewQueryPlan(ctx, qs, timeRange, lookbackDelta, useStartTimestamps, enableDelayedNameRemoval, explain, NoopPlanningObserver{})
 	if err != nil {
 		return nil, err
 	}
@@ -371,6 +383,8 @@ type QueryLimitsProvider interface {
 	GetMaxEstimatedMemoryConsumptionPerQuery(ctx context.Context) (uint64, error)
 	// GetEnableDelayedNameRemoval indicates if the experimental feature for delayed name removal should be enabled.
 	GetEnableDelayedNameRemoval(ctx context.Context) (bool, error)
+	// GetUseStartTimestamps indicates if PromQL functions use the start timestamps of samples for queries that don't override it.
+	GetUseStartTimestamps(ctx context.Context) (bool, error)
 	// GetMaxOutOfOrderTimeWindow returns the out-of-order time window for the tenant(s) in the context.
 	GetMaxOutOfOrderTimeWindow(ctx context.Context) (time.Duration, error)
 	// GetMinResultsCacheTTL returns the TTL for cached results for the tenant(s) in the context.
@@ -395,6 +409,7 @@ func NewStaticQueryLimitsProvider() StaticQueryLimitsProvider {
 type StaticQueryLimitsProvider struct {
 	MaxEstimatedMemoryConsumptionPerQuery uint64
 	EnableDelayedNameRemoval              bool
+	UseStartTimestamps                    bool
 	MaxOutOfOrderTimeWindow               time.Duration
 	MinResultsCacheTTL                    time.Duration
 	MinOutOfOrderResultsCacheTTL          time.Duration
@@ -408,6 +423,10 @@ func (p StaticQueryLimitsProvider) GetMaxEstimatedMemoryConsumptionPerQuery(_ co
 
 func (p StaticQueryLimitsProvider) GetEnableDelayedNameRemoval(_ context.Context) (bool, error) {
 	return p.EnableDelayedNameRemoval, nil
+}
+
+func (p StaticQueryLimitsProvider) GetUseStartTimestamps(_ context.Context) (bool, error) {
+	return p.UseStartTimestamps, nil
 }
 
 func (p StaticQueryLimitsProvider) GetMaxOutOfOrderTimeWindow(_ context.Context) (time.Duration, error) {

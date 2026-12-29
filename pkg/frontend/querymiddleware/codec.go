@@ -159,6 +159,8 @@ type MetricsQueryRequest interface {
 	WithStats(string) (MetricsQueryRequest, error)
 	// WithExplain returns a copy of the current request with the provided value for the "explain" parameter.
 	WithExplain([]string) (MetricsQueryRequest, error)
+	// WithUseStartTimestamps returns a copy of the current request with the provided X-Prometheus-Use-Start-Timestamps override.
+	WithUseStartTimestamps(*bool) (MetricsQueryRequest, error)
 }
 
 // LabelsSeriesQueryRequest represents a label names, label values, or series query request that can be process by middlewares.
