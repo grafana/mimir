@@ -65,6 +65,9 @@ func NewQueryable(upstream storage.Queryable, bypassWithSingleID bool, maxConcur
 			}, nil
 		},
 	}
+	if sampler, ok := upstream.(storage.CostStatsQueryable); ok {
+		callbacks.SampleQueryCost = sampler.SampleQueryCost
+	}
 	return NewMergeQueryable(defaultTenantLabel, callbacks, tenant.NewMultiResolver(), bypassWithSingleID, maxConcurrency, reg, logger, nil)
 }
 
@@ -72,6 +75,8 @@ func NewQueryable(upstream storage.Queryable, bypassWithSingleID bool, maxConcur
 type MergeQueryableCallbacks struct {
 	// Querier returns a MergeQuerierUpstream implementation for mint and maxt.
 	Querier func(mint, maxt int64) (MergeQuerierUpstream, error)
+	// SampleQueryCost optionally forwards bounded query cost sampling for single-tenant bypass requests.
+	SampleQueryCost func(ctx context.Context, mint, maxt int64, skipHistogramBuckets bool, matchers ...*labels.Matcher) (storage.CostSamplingStats, annotations.Annotations, error)
 }
 
 // MergeQuerierUpstream mirrors storage.Querier, except every query method also takes a federation ID.
@@ -226,6 +231,22 @@ func (m *mergeQueryable) Querier(mint int64, maxt int64) (storage.Querier, error
 		upstreamQueryWaitDuration: m.upstreamQueryWaitDuration,
 		multiTenantSelectFunc:     m.multiTenantSelectFunc,
 	}, nil
+}
+
+// SampleQueryCost forwards bounded sampling only when single-tenant bypass applies;
+// multi-tenant federated queries fall back to configured estimates.
+func (m *mergeQueryable) SampleQueryCost(ctx context.Context, mint, maxt int64, skipHistogramBuckets bool, matchers ...*labels.Matcher) (storage.CostSamplingStats, annotations.Annotations, error) {
+	if m.callbacks.SampleQueryCost == nil || !m.bypassWithSingleID {
+		return storage.CostSamplingStats{}, nil, storage.ErrCostSamplingUnsupported
+	}
+	ids, err := m.resolver.TenantIDs(ctx)
+	if err != nil {
+		return storage.CostSamplingStats{}, nil, err
+	}
+	if len(ids) != 1 {
+		return storage.CostSamplingStats{}, nil, storage.ErrCostSamplingUnsupported
+	}
+	return m.callbacks.SampleQueryCost(user.InjectOrgID(ctx, ids[0]), mint, maxt, skipHistogramBuckets, matchers...)
 }
 
 // mergeQuerier aggregates the results for involved federation IDs, and adds a

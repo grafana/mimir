@@ -18,7 +18,6 @@ import (
 	"github.com/grafana/mimir/pkg/ingester"
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/storage/cost"
-	"github.com/grafana/mimir/pkg/storegateway"
 	"github.com/grafana/mimir/pkg/storegateway/storegatewaypb"
 )
 
@@ -130,7 +129,7 @@ func TestSamplingRPCOlderServer(t *testing.T) {
 }
 
 func TestSamplingRPCCustomClientContextErrors(t *testing.T) {
-	conn := newSamplingRPCConnection(t, &ingester.Ingester{}, &storegateway.StoreGateway{})
+	conn := newSamplingRPCConnection(t, &ingester.Ingester{}, &storegatewaypb.UnimplementedStoreGatewayServer{})
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -158,22 +157,17 @@ func TestSamplingRPCCustomClientContextErrors(t *testing.T) {
 	}
 }
 
-func TestSamplingRPCUnimplemented(t *testing.T) {
+func TestSamplingRPCIngesterWrappers(t *testing.T) {
 	for name, ing := range map[string]client.IngesterServer{
 		"ingester": &ingester.Ingester{},
 		"wrapped ingester": ingester.NewIngesterProfilingWrapper(
 			ingester.NewIngesterActivityTracker(&ingester.Ingester{}, nil)),
 	} {
 		t.Run(name, func(t *testing.T) {
-			conn := newSamplingRPCConnection(t, ing, &storegateway.StoreGateway{})
-			for _, sample := range []func(context.Context, *cost.SamplingRequest, ...grpc.CallOption) (*cost.SamplingResponse, error){
-				client.NewIngesterClient(conn).SampleQueryCost,
-				storegatewaypb.NewCustomStoreGatewayClient(conn).SampleQueryCost,
-			} {
-				res, err := sample(t.Context(), &cost.SamplingRequest{})
-				require.Equal(t, codes.Unimplemented, status.Code(err))
-				require.Nil(t, res)
-			}
+			conn := newSamplingRPCConnection(t, ing, &storegatewaypb.UnimplementedStoreGatewayServer{})
+			res, err := client.NewIngesterClient(conn).SampleQueryCost(t.Context(), &cost.SamplingRequest{})
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			require.Nil(t, res)
 		})
 	}
 }

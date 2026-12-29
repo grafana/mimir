@@ -122,7 +122,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 
 	f.BoolVar(&cfg.ExperimentalSearchAPIEnabled, "querier.experimental-search-api-enabled", false, "If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). Mirrors Prometheus's experimental.search-api feature gate.")
 	f.BoolVar(&cfg.ExperimentalQueryCostAPIEnabled, "querier.experimental-query-cost-api-enabled", false, "Enable the experimental /api/v1/query_cost and /api/v1/query_range_cost endpoints to estimate query storage input without evaluating the query.")
-	f.DurationVar(&cfg.QueryCostEstimatedScrapeInterval, "querier.query-cost-estimated-scrape-interval", time.Minute, "Assumed scrape interval for experimental query cost estimates. Mimir cannot determine the actual scrape interval or native histogram size through bounded storage sampling.")
+	f.DurationVar(&cfg.QueryCostEstimatedScrapeInterval, "querier.query-cost-estimated-scrape-interval", time.Minute, "Fallback scrape interval for experimental query cost estimates when bounded storage sampling cannot determine the actual interval.")
 
 	cfg.EngineConfig.RegisterFlags(f)
 }
@@ -220,6 +220,7 @@ func New(
 	exemplarQueryable := newDistributorExemplarQueryable(distributor, logger)
 	distributorQueryable := NewDistributorQueryable(distributor, limits, queryMetrics, logger)
 	queryable := newMultiQueryable(cfg, distributorQueryable, storeQueryable, limits, queryMetrics, logger)
+	samplingQueryable := queryable
 
 	opts := engine.NewPromQLEngineOptions(cfg.EngineConfig, tracker, logger, reg, limitsProvider)
 
@@ -256,7 +257,11 @@ func New(
 		return lazyquery.NewLazyQuerier(querier), nil
 	})
 
-	return NewSampleAndChunkQueryable(lazyQueryable), exemplarQueryable, eng, streamingEngine, nil
+	result := NewSampleAndChunkQueryable(lazyQueryable)
+	if cfg.ExperimentalQueryCostAPIEnabled {
+		result = &costSamplingQueryable{SampleAndChunkQueryable: result, sampling: samplingQueryable}
+	}
+	return result, exemplarQueryable, eng, streamingEngine, nil
 }
 
 // NewSampleAndChunkQueryable creates a SampleAndChunkQueryable from a Queryable.
@@ -266,6 +271,14 @@ func NewSampleAndChunkQueryable(q storage.Queryable) storage.SampleAndChunkQuery
 
 type sampleAndChunkQueryable struct {
 	storage.Queryable
+}
+
+func (q *sampleAndChunkQueryable) SampleQueryCost(ctx context.Context, mint, maxt int64, skipHistogramBuckets bool, matchers ...*labels.Matcher) (storage.CostSamplingStats, annotations.Annotations, error) {
+	sampler, ok := q.Queryable.(storage.CostStatsQueryable)
+	if !ok {
+		return storage.CostSamplingStats{}, nil, storage.ErrCostSamplingUnsupported
+	}
+	return sampler.SampleQueryCost(ctx, mint, maxt, skipHistogramBuckets, matchers...)
 }
 
 func (q *sampleAndChunkQueryable) ChunkQuerier(minT, maxT int64) (storage.ChunkQuerier, error) {

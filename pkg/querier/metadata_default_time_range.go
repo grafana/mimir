@@ -164,6 +164,14 @@ func (q metadataDefaultTimeRangeQueryable) Querier(mint, maxt int64) (storage.Qu
 	return metadataDefaultTimeRangeQuerier{Querier: querier}, nil
 }
 
+func (q metadataDefaultTimeRangeQueryable) SampleQueryCost(ctx context.Context, mint, maxt int64, skipHistogramBuckets bool, matchers ...*labels.Matcher) (storage.CostSamplingStats, annotations.Annotations, error) {
+	sampler, ok := q.SampleAndChunkQueryable.(storage.CostStatsQueryable)
+	if !ok {
+		return storage.CostSamplingStats{}, nil, storage.ErrCostSamplingUnsupported
+	}
+	return sampler.SampleQueryCost(ctx, mint, maxt, skipHistogramBuckets, matchers...)
+}
+
 type metadataDefaultTimeRangeQuerier struct {
 	storage.Querier
 }
