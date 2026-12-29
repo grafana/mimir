@@ -313,7 +313,6 @@ The following features are currently experimental:
   - Separate query-scheduler queue for strong read consistency requests: `-query-frontend.strong-read-consistency-queue-enabled`
 - Query-scheduler
   - `-query-scheduler.querier-forget-delay`
-  - `-query-scheduler.queue-max-wait-metric-enabled`
   - `-query-scheduler.max-queue-length-metric-enabled`
   - `-query-scheduler.queue-reservation-enabled`
   - `-query-scheduler.queue-reservation-timeout`

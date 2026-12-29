@@ -115,6 +115,8 @@ func TestPartitionHandler(t *testing.T) {
 		// Track 2, this should publish an event.
 		requireTrackSeries(t, ph, tenantID, []uint64{2}, nil)
 		h.expectEvents(t, expectedSeriesCreatedEvent{tenantID, []uint64{2}})
+
+		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph))
 	})
 
 	t.Run("create and load snapshots", func(t *testing.T) {
@@ -710,8 +712,8 @@ func TestPartitionHandler(t *testing.T) {
 		requireTrackSeries(t, ph1, tenantID, []uint64{1, 2}, noRejected)
 		h.expectEvents(t, expectedSeriesCreatedEvent{tenantID, []uint64{1, 2}})
 		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph1))
-		// Stop the helper's reader, so only the new partition handler fetches the events topic.
-		h.eventsKafkaReader.PauseFetchPartitions(map[string][]int32{eventsTopic: {0}})
+		// Close the helper's reader, so only the new partition handler fetches the events topic.
+		h.eventsKafkaReader.Close()
 
 		// The first end offset lookup says the log ends at offset 6, as it did before Kafka lost records.
 		var listedEndOffset atomic.Bool
@@ -724,7 +726,7 @@ func TestPartitionHandler(t *testing.T) {
 			return listOffsetsResponse(listReq, 6), nil, true
 		})
 		// After reading offset 0, Kafka reports that the log now ends at offset 0, so offsets 1 to 5 never arrive.
-		dataLoss := h.injectDataLoss(eventsTopic, 1, 0, nil)
+		dataLoss := h.injectDataLoss(eventsTopic, 1, 0, listedEndOffset.Load)
 
 		// New partitionHandler with a long idle timeout, so waiting for the lost events would exceed the test timeout.
 		ph := h.newHandler(t, func(cfg *Config) { cfg.IdleTimeout = time.Hour })
@@ -758,7 +760,8 @@ func TestPartitionHandler(t *testing.T) {
 
 		// The idle timeout lookups say loading starts at offset 2. Then Kafka reports that the log ends at offset 1, so
 		// the client resumes at offset 1 before any event was read, and offsets 1 and 2 never arrive.
-		dataLoss := h.injectDataLoss(eventsTopic, 2, 1, nil)
+		var listedOffsetAfter, listedEndOffsetAfterDataLoss atomic.Bool
+		dataLoss := h.injectDataLoss(eventsTopic, 2, 1, listedOffsetAfter.Load)
 		topicID := h.cluster.TopicInfo(eventsTopic).TopicID
 		h.cluster.ControlKey(kmsg.Fetch.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
 			h.cluster.KeepControl()
@@ -768,7 +771,6 @@ func TestPartitionHandler(t *testing.T) {
 			resp, ok := noRecordsFetchResponse(req.(*kmsg.FetchRequest), eventsTopic, topicID, func(offset int64) bool { return offset >= 1 })
 			return resp, nil, ok
 		})
-		var listedOffsetAfter, listedEndOffsetAfterDataLoss atomic.Bool
 		h.cluster.ControlKey(kmsg.ListOffsets.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
 			h.cluster.KeepControl()
 			listReq := req.(*kmsg.ListOffsetsRequest)
@@ -877,11 +879,6 @@ func TestPartitionHandler(t *testing.T) {
 			cfg.SnapshotsLoadBackoff.MaxRetries = 2
 		})
 		ph.snapshotsBucket = &erroringBucket{ph.snapshotsBucket, io.ErrClosedPipe}
-		// Failed startup doesn't run the stopping function, so close the readers to avoid leaking goroutines.
-		t.Cleanup(func() {
-			ph.eventsKafkaReader.Close()
-			ph.snapshotsKafkaReader.Close()
-		})
 
 		err := services.StartAndAwaitRunning(ctx, ph)
 		require.Error(t, err)
@@ -1008,6 +1005,13 @@ func (h *partitionHandlerTestHelper) newHandlerForPartitionID(t *testing.T, part
 
 	p, err := newPartitionHandler(partitionID, cfg, h.pkv, h.eventsKafkaWriter, h.snapshotsKafkaWriter, h.snapshotsBucket, h.limiter, newTestShardFactoryWithShards(cfg.NumShards), logger, reg)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		if s := p.State(); s == services.Starting || s == services.Running {
+			_ = services.StopAndAwaitTerminated(context.Background(), p)
+		}
+		p.eventsKafkaReader.Close()
+		p.snapshotsKafkaReader.Close()
+	})
 	return p
 }
 

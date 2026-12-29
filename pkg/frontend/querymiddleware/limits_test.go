@@ -1742,7 +1742,7 @@ func TestEngineQueryRequestRoundTripperHandler_SelectorFreeInfoQuery(t *testing.
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			t.Logf("query: %s", tc.expr)
-			req := NewPrometheusInstantQueryRequest("/", nil, queryTimeMs, lookbackDelta, parseQuery(t, tc.expr), requestoptions.Options{}, nil, "", nil)
+			req := NewPrometheusInstantQueryRequest("/", nil, queryTimeMs, lookbackDelta, nil, parseQuery(t, tc.expr), requestoptions.Options{}, nil, "", nil)
 
 			resp, err := handler.Do(t.Context(), req)
 			require.NoError(t, err)

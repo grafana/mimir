@@ -802,3 +802,12 @@ func (ts *TimeSeries) MakeReferencesSafeToRetain() {
 		}
 	}
 }
+
+// StartTimestamp returns the start timestamp of a sample or histogram: its own start timestamp if set,
+// otherwise the per-series created timestamp, which older distributors write instead.
+func StartTimestamp(sampleStartTimestamp, seriesCreatedTimestamp int64) int64 {
+	if sampleStartTimestamp != 0 {
+		return sampleStartTimestamp
+	}
+	return seriesCreatedTimestamp
+}
