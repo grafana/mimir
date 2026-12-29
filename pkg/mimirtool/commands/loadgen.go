@@ -122,6 +122,9 @@ func (c *LoadgenCommand) run(_ *kingpin.ParseContext) error {
 	if c.writeURL == "" && c.queryURL == "" {
 		return errors.New("either a -write-url or -query-url flag must be provided to run the loadgen command")
 	}
+	if c.writeURL != "" && (c.activeSeries < 1 || c.parallelism < 1 || c.batchSize < 1) {
+		return errors.New("-active-series, -parallelism and -batch-size must be greater than 0")
+	}
 
 	http.Handle("/metrics", promhttp.Handler())
 	go func() {
@@ -137,28 +140,8 @@ func (c *LoadgenCommand) run(_ *kingpin.ParseContext) error {
 
 	if c.writeURL != "" {
 		stdlog.Printf("setting up write load gen:\n  url=%s\n  parallelism: %v\n  active_series: %d\n interval: %v\n", c.writeURL, c.parallelism, c.activeSeries, c.scrapeInterval)
-		writeURL, err := url.Parse(c.writeURL)
-		if err != nil {
+		if err := c.startWrites(); err != nil {
 			return err
-		}
-
-		writeClient, err := remote.NewWriteClient("loadgen", &remote.ClientConfig{
-			URL:     &config.URL{URL: writeURL},
-			Timeout: model.Duration(c.writeTimeout),
-			Headers: map[string]string{
-				"User-Agent": client.UserAgent(),
-			},
-		})
-		if err != nil {
-			return err
-		}
-		c.writeClient = writeClient
-
-		c.wg.Add(c.parallelism)
-
-		metricsPerShard := c.activeSeries / c.parallelism
-		for i := 0; i < c.activeSeries; i += metricsPerShard {
-			go c.runWriteShard(i, i+metricsPerShard)
 		}
 	} else {
 		stdlog.Println("write load generation is disabled, -write-url flag has not been set")
@@ -187,8 +170,34 @@ func (c *LoadgenCommand) run(_ *kingpin.ParseContext) error {
 	return nil
 }
 
+func (c *LoadgenCommand) startWrites() error {
+	writeURL, err := url.Parse(c.writeURL)
+	if err != nil {
+		return err
+	}
+
+	writeClient, err := remote.NewWriteClient("loadgen", &remote.ClientConfig{
+		URL:     &config.URL{URL: writeURL},
+		Timeout: model.Duration(c.writeTimeout),
+		Headers: map[string]string{
+			"User-Agent": client.UserAgent(),
+		},
+	})
+	if err != nil {
+		return err
+	}
+	c.writeClient = writeClient
+
+	// Round up, so that there are never more shards than the configured parallelism.
+	seriesPerShard := (c.activeSeries + c.parallelism - 1) / c.parallelism
+	for from := 0; from < c.activeSeries; from += seriesPerShard {
+		to := min(from+seriesPerShard, c.activeSeries)
+		c.wg.Go(func() { c.runWriteShard(from, to) })
+	}
+	return nil
+}
+
 func (c *LoadgenCommand) runWriteShard(from, to int) {
-	defer c.wg.Done()
 	ticker := time.NewTicker(c.scrapeInterval)
 	c.runScrape(from, to)
 	for range ticker.C {
@@ -198,7 +207,7 @@ func (c *LoadgenCommand) runWriteShard(from, to int) {
 
 func (c *LoadgenCommand) runScrape(from, to int) {
 	for i := from; i < to; i += c.batchSize {
-		if err := c.runBatch(i, i+c.batchSize); err != nil {
+		if err := c.runBatch(i, min(i+c.batchSize, to)); err != nil {
 			stdlog.Printf("error sending batch: %v", err)
 		}
 	}
