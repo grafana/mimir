@@ -121,9 +121,12 @@ func (st *sampleTracker) collectCostAttribution(out chan<- prometheus.Metric) {
 	st.observedMtx.RLock()
 
 	if !st.overflowSince.IsZero() {
+		// Purge can reset both counters as soon as we release the lock.
+		received := st.overflowCounter.receivedSample.Load()
+		discarded := st.overflowCounter.totalDiscarded.Load()
 		st.observedMtx.RUnlock()
-		out <- st.receivedSamplesAttribution.counter(st.overflowCounter.receivedSample.Load(), st.overflowLabels[:len(st.overflowLabels)-1]...)
-		out <- st.discardedSampleAttribution.counter(st.overflowCounter.totalDiscarded.Load(), st.overflowLabels...)
+		out <- st.receivedSamplesAttribution.counter(received, st.overflowLabels[:len(st.overflowLabels)-1]...)
+		out <- st.discardedSampleAttribution.counter(discarded, st.overflowLabels...)
 		return
 	}
 
