@@ -388,6 +388,15 @@
 * [ENHANCEMENT] kafkatool: Cap the ApiVersions request at version 4, so the tool keeps working with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. #17560
 * [BUGFIX] query-tee: Don't serve the `/debug/pprof/*` endpoints from the preferred backend when `-proxy.passthrough-non-registered-routes` is enabled. #17090 #17159
 * [BUGFIX] query-tee: Forward the `Server-Timing` response header from the backend whose response is returned, so clients get the query stats the query-frontend reports. #17502
+
+## 3.2.8
+
+### Grafana Mimir
+
+* [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17767
+* [BUGFIX] Upgrade Go to 1.26.12 to address [CVE-2026-97044](https://pkg.go.dev/vuln/GO-2026-7051), [CVE-2026-97047](https://pkg.go.dev/vuln/GO-2026-7052), [CVE-2026-97048](https://pkg.go.dev/vuln/GO-2026-7037), [CVE-2026-97049](https://pkg.go.dev/vuln/GO-2026-7039), and [CVE-2026-97053](https://pkg.go.dev/vuln/GO-2026-7049). #17901
+* [BUGFIX] Update `golang.org/x/net` to v0.64.0 to address [CVE-2026-97044](https://pkg.go.dev/vuln/GO-2026-7051) and [CVE-2026-97047](https://pkg.go.dev/vuln/GO-2026-7052). #17722
+
 ## 3.2.7
 
 ### Grafana Mimir
