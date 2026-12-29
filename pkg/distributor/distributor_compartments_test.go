@@ -297,6 +297,7 @@ func TestDistributor_Push_Compartments_ReceivedMetrics(t *testing.T) {
 		rejectedHashesA []uint64
 		rejectedHashesD []uint64
 		trackErrA       error
+		trackErrD       error
 		writeFailsInA   bool
 		expectedErr     string
 		expected        receivedMetrics
@@ -334,6 +335,12 @@ func TestDistributor_Push_Compartments_ReceivedMetrics(t *testing.T) {
 				samplesByTeam: map[string]int{"one": 1, "two": 1, "three": 1},
 			},
 		},
+		"counts only the whole body size when the limit checks of all the read compartments fail": {
+			trackErrA:   errors.New("usage-tracker service is unavailable"),
+			trackErrD:   errors.New("usage-tracker service is unavailable"),
+			expectedErr: "failed to enforce max series limit",
+			expected:    receivedMetrics{bytes: bodySize},
+		},
 		"counts everything when the write of one read compartment fails": {
 			writeFailsInA: true,
 			expectedErr:   ring.ErrNoActivePartitionFound.Error(),
@@ -369,7 +376,7 @@ func TestDistributor_Push_Compartments_ReceivedMetrics(t *testing.T) {
 			usageTracker := &usageTrackerClientMock{}
 			usageTracker.On("CanTrackAsync", mock.Anything).Return(false)
 			usageTracker.On("TrackSeries", mock.Anything, trackerUserA, hashesA).Return(testData.rejectedHashesA, testData.trackErrA)
-			usageTracker.On("TrackSeries", mock.Anything, trackerUserD, hashesD).Return(testData.rejectedHashesD, nil)
+			usageTracker.On("TrackSeries", mock.Anything, trackerUserD, hashesD).Return(testData.rejectedHashesD, testData.trackErrD)
 			d.cfg.UsageTrackerEnabled = true
 			d.usageTrackerClient = usageTracker
 

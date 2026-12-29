@@ -216,6 +216,9 @@ func TestDistributor_Push_ShouldEnforceMaxSeriesLimits(t *testing.T) {
 				require.Equal(t, map[int32][]string{0: testData.expectedAcceptedSeries}, actualSeriesByPartition)
 			}
 
+			// The received bytes include the requests that the max series limit rejects.
+			require.Equal(t, float64(createWriteRequest().Size()), testutil.ToFloat64(distributors[0].receivedBytes.WithLabelValues(metricUserID)))
+
 			// Ensure the number of discarded samples has been correctly tracked.
 			if testData.expectedResourceExhaustedErrorCode {
 				require.NoError(t, testutil.GatherAndCompare(regs[0], strings.NewReader(fmt.Sprintf(`

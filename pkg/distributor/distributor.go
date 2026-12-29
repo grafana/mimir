@@ -617,7 +617,7 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 		}, []string{"user"}),
 		receivedBytes: promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 			Name: "cortex_distributor_received_bytes_total",
-			Help: "The total number of uncompressed bytes received in the original request body (before any protocol conversion). Excludes requests rejected by middleware (e.g., rate limiting, size limits, HA deduplication) but includes bytes from requests where individual samples may be filtered or rejected during processing.",
+			Help: "The total number of uncompressed bytes received in the original request body (before any protocol conversion). Excludes requests rejected by middleware (e.g., rate limiting, size limits, HA deduplication), but includes requests rejected by the max series limit and requests where individual samples may be filtered or rejected during processing.",
 		}, []string{"user"}),
 		incomingRequests: promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 			Name: "cortex_distributor_requests_in_total",
@@ -1907,12 +1907,10 @@ func (d *Distributor) logLabelValueTooLongSummaries(userID string, valueTooLongS
 // prePushSplitByReadCompartmentMiddleware splits the request into one request for each read compartment
 // that has series or metadata, when compartments are enabled. The next middlewares and the push run for
 // each of these requests, so they handle the requests in the same way as when compartments are disabled.
+// The body size can't be split by read compartment, so this middleware also counts the received bytes, with
+// or without compartments.
 func (d *Distributor) prePushSplitByReadCompartmentMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
-		if !d.cfg.Compartments.Enabled {
-			return next(ctx, pushReq)
-		}
-
 		req, err := pushReq.WriteRequest()
 		if err != nil {
 			return err
@@ -1921,6 +1919,19 @@ func (d *Distributor) prePushSplitByReadCompartmentMiddleware(next PushFunc) Pus
 		userID, err := tenant.TenantID(ctx)
 		if err != nil {
 			return err
+		}
+
+		// Use the uncompressed body size (original wire bytes).
+		// This properly accounts for different protocols (e.g., RW2, OTLP).
+		bodySize := pushReq.UncompressedBodySize()
+		if bodySize == 0 {
+			// Fallback if unknown.
+			bodySize = req.Size()
+		}
+		d.receivedBytes.WithLabelValues(userID).Add(float64(bodySize))
+
+		if !d.cfg.Compartments.Enabled {
+			return next(ctx, pushReq)
 		}
 
 		indexes, initialMetadataIndex := indexesByReadCompartment(d.compartmentRouter, userID, req)
@@ -1947,18 +1958,11 @@ func (d *Distributor) prePushSplitByReadCompartmentMiddleware(next PushFunc) Pus
 // request, so we cancel the requests of the other read compartments and return the error of that write.
 func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next PushFunc, pushReq *Request, req *mimirpb.WriteRequest, indexes [][]int, initialMetadataIndex int, readCompartments []int) error {
 	var (
-		totalSeries = len(req.Timeseries)
-		bodySize    = pushReq.UncompressedBodySize()
-
+		totalSeries              = len(req.Timeseries)
 		compartmentWriteRequests = make([]*mimirpb.WriteRequest, len(readCompartments))
 		compartmentRequests      = make([]*Request, len(readCompartments))
 		unreleasedRequests       = atomic.NewInt64(int64(len(readCompartments)))
 	)
-
-	if bodySize == 0 {
-		// Fallback if unknown.
-		bodySize = req.Size()
-	}
 
 	// The requests of the read compartments use the decoded data of pushReq, so pushReq releases it after
 	// all of them. The max series limit returns the series that it rejects to the pool, so pushReq
@@ -1983,18 +1987,16 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 	abortWrites, cancelWrites := context.WithCancelCause(context.Background())
 	defer cancelWrites(nil)
 
-	receivedBytesOnce := &sync.Once{}
 	for i, compartment := range readCompartments {
 		compartmentWriteRequest := req.ForIndexes(indexes[compartment], initialMetadataIndex)
 		compartmentWriteRequests[i] = compartmentWriteRequest
 
 		compartmentRequest := newRequest(func() (*mimirpb.WriteRequest, func(), int, error) {
-			return compartmentWriteRequest, releaseCompartmentRequest, bodySize, nil
+			return compartmentWriteRequest, releaseCompartmentRequest, pushReq.UncompressedBodySize(), nil
 		})
 		compartmentRequest.group = pushReq.group
 		compartmentRequest.readCompartment = compartment
 		compartmentRequest.abortWrites = abortWrites
-		compartmentRequest.receivedBytesOnce = receivedBytesOnce
 		// Initialize the request now, so that its cleanup releases it even if no middleware reads it.
 		compartmentRequest.initWriteRequest()
 		compartmentRequests[i] = compartmentRequest
@@ -2860,20 +2862,6 @@ func (d *Distributor) updateReceivedMetrics(ctx context.Context, pushReq *Reques
 	d.receivedNativeHistogramBuckets.WithLabelValues(userID).Add(float64(receivedHistogramBuckets))
 	d.receivedExemplars.WithLabelValues(userID).Add(float64(receivedExemplars))
 	d.receivedMetadata.WithLabelValues(userID).Add(float64(receivedMetadata))
-
-	// Use the uncompressed body size (original wire bytes).
-	// This properly accounts for different protocols (e.g., RW2, OTLP).
-	reqSize := pushReq.UncompressedBodySize()
-	if reqSize == 0 {
-		// Fallback if unknown.
-		reqSize = req.Size()
-	}
-	updateReceivedBytes := func() { d.receivedBytes.WithLabelValues(userID).Add(float64(reqSize)) }
-	if pushReq.receivedBytesOnce != nil {
-		pushReq.receivedBytesOnce.Do(updateReceivedBytes)
-	} else {
-		updateReceivedBytes()
-	}
 }
 
 // forReplicationSets runs f, in parallel, for all ingesters in the input replicationSets.
