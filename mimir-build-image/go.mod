@@ -1,6 +1,6 @@
 module github.com/grafana/mimir/mimir-build-image
 
-go 1.26.10
+go 1.27.0
 
 tool (
 	// All of the tools listed below are automatically installed in the build image with "go install".
@@ -15,7 +15,6 @@ tool (
 	github.com/jsonnet-bundler/jsonnet-bundler/cmd/jb
 	github.com/mikefarah/yq/v4
 	github.com/monitoring-mixins/mixtool/cmd/mixtool
-	github.com/norwoodj/helm-docs/cmd/helm-docs
 	github.com/open-policy-agent/conftest
 	github.com/uber-go/gopatch
 	github.com/weaveworks/tools/cover
@@ -204,7 +203,7 @@ require (
 	github.com/jinzhu/copier v0.4.0 // indirect
 	github.com/jpillora/backoff v1.0.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
-	github.com/jsonnet-bundler/jsonnet-bundler v0.6.0 // indirect
+	github.com/jsonnet-bundler/jsonnet-bundler v0.6.1 // indirect
 	github.com/jstemmer/go-junit-report v1.0.0 // indirect
 	github.com/klauspost/compress v1.20.3 // indirect
 	github.com/klauspost/pgzip v1.3.0 // indirect
@@ -215,6 +214,7 @@ require (
 	github.com/lestrrat-go/httprc/v3 v3.0.6 // indirect
 	github.com/lestrrat-go/jwx/v3 v3.0.13 // indirect
 	github.com/lestrrat-go/option/v2 v2.0.0 // indirect
+	github.com/lib/pq v1.10.9 // indirect
 	github.com/logrusorgru/aurora v2.0.3+incompatible // indirect
 	github.com/magiconair/properties v1.8.10 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect
@@ -238,7 +238,6 @@ require (
 	github.com/muhammadmuzzammil1998/jsonc v1.0.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f // indirect
-	github.com/norwoodj/helm-docs v1.14.2 // indirect
 	github.com/olekukonko/cat v0.0.0-20250911104152-50322a0618f6 // indirect
 	github.com/olekukonko/errors v1.2.0 // indirect
 	github.com/olekukonko/ll v0.1.8 // indirect
@@ -381,7 +380,6 @@ require (
 	gopkg.in/inf.v0 v0.9.1 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
-	helm.sh/helm/v3 v3.20.2 // indirect
 	k8s.io/apimachinery v0.35.3 // indirect
 	k8s.io/client-go v0.35.3 // indirect
 	k8s.io/klog/v2 v2.140.0 // indirect

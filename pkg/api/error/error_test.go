@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gogo/status"
 	"github.com/grafana/regexp"
@@ -191,4 +192,54 @@ func TestTypeForError(t *testing.T) {
 			require.Equal(t, testCase.expected, TypeForError(err, fallback))
 		})
 	}
+}
+
+func TestRetryHintFromError(t *testing.T) {
+	testCases := map[string]struct {
+		err      error
+		expected RetryHint
+	}{
+		"not an APIError": {
+			err: errors.New("something bad"),
+		},
+		"APIError without a retry mark": {
+			err: New(TypeTooManyRequests, "too many requests"),
+		},
+		"APIError marked for the Retry-After header config": {
+			err:      New(TypeTooManyRequests, "too many requests").WithRetryAfterFromConfig(),
+			expected: RetryAfterFromConfig{},
+		},
+		"APIError with a wait of 0 is not marked": {
+			err: New(TypeTooManyRequests, "too many requests").WithRetryAfter(0),
+		},
+		"APIError with a negative wait is not marked": {
+			err: New(TypeTooManyRequests, "too many requests").WithRetryAfter(-time.Second),
+		},
+		"APIError marked with an exact wait": {
+			err:      New(TypeTooManyRequests, "too many requests").WithRetryAfter(time.Minute),
+			expected: RetryAfterWait{Wait: time.Minute},
+		},
+		"wrapped APIError marked with an exact wait": {
+			err:      fmt.Errorf("one level down: %w", New(TypeTooManyRequests, "too many requests").WithRetryAfter(time.Minute)),
+			expected: RetryAfterWait{Wait: time.Minute},
+		},
+		"AddDetails keeps the retry mark": {
+			err:      AddDetails(New(TypeTooManyRequests, "too many requests").WithRetryAfter(time.Minute), "details"),
+			expected: RetryAfterWait{Wait: time.Minute},
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, testCase.expected, RetryHintFromError(testCase.err))
+		})
+	}
+}
+
+func TestRetryAfterMarks_LeaveTheReceiverUnchanged(t *testing.T) {
+	shared := New(TypeTooManyRequests, "too many requests")
+	require.NotSame(t, shared, shared.WithRetryAfter(time.Minute))
+	require.NotSame(t, shared, shared.WithRetryAfterFromConfig())
+
+	require.Nil(t, RetryHintFromError(shared))
 }

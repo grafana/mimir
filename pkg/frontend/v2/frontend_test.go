@@ -1068,6 +1068,9 @@ func TestFrontend_HTTPGRPC_TooManyRequests(t *testing.T) {
 	resp, _, err := f.RoundTripGRPC(user.InjectOrgID(context.Background(), "test"), req)
 	require.NoError(t, err)
 	require.Equal(t, int32(http.StatusTooManyRequests), resp.Code)
+	headers := http.Header{}
+	httpgrpc.ToHeader(resp.Headers, headers)
+	require.Empty(t, headers.Get("Content-Type"), "the codec and the query-frontend handler read a 429 with no Content-Type as a full queue")
 
 	require.Equal(t, int64(1), schedulerEnqueueAttempts.Load(), "should not retry on 'too many outstanding requests' error")
 }
@@ -1091,7 +1094,7 @@ func TestFrontend_Protobuf_TooManyRequests(t *testing.T) {
 	defer resp.Close()
 
 	msg, err := resp.Next(ctx)
-	require.Equal(t, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests"), err)
+	require.Equal(t, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfterFromConfig(), err)
 	require.Nil(t, msg)
 
 	require.Equal(t, int64(1), schedulerEnqueueAttempts.Load(), "should not retry on 'too many outstanding requests' error")

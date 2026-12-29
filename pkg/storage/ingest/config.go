@@ -593,7 +593,10 @@ func WriteCompartmentConfigs(base KafkaConfig, numCompartments int, topic string
 
 // divideBudget splits a per-client resource budget across numCompartments clients.
 // A non-positive budget (commonly 0, meaning disabled or unlimited) is left untouched. A
-// positive budget is floored at 1 so it never collapses to 0.
+// positive budget is floored at 1 so it never collapses to 0, which would switch the client to a
+// different mode (for example, sequential ingestion or non-concurrent fetching). As a consequence,
+// when the budget is smaller than numCompartments, the per-client values add up to more than the
+// budget (for example, a budget of 8 across 16 compartments gives 16 clients 1 each).
 func divideBudget(budget, numCompartments int) int {
 	if budget <= 0 || numCompartments <= 1 {
 		return budget

@@ -204,6 +204,12 @@ func TestCases(metricSizes []int) []BenchCase {
 			Expr: "changes(a_X[1d])",
 		},
 		{
+			Expr: "changes(nh_X[5m])",
+		},
+		{
+			Expr: "resets(a_X[1h])",
+		},
+		{
 			Expr: "rate(a_X[1d])",
 		},
 		// last_over_time only looks at the last point, so this shows the per-step cost of a long range that does not

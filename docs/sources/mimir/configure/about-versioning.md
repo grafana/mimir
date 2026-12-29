@@ -133,7 +133,7 @@ The following features are currently experimental:
   - `cortex_distributor_otlp_requests_with_job_or_instance_resource_attribute_total` metric. Counts OTLP requests, per tenant, whose payload carries `job` or `instance` as a raw resource attribute key. Temporary measurement metric to inform work on the [OpenTelemetry specification](https://github.com/open-telemetry/opentelemetry-specification/pull/4956); will be removed once we have collected enough data.
   - Configure how to handle label values over the length limit
     - `-validation.label-value-length-over-limit-strategy`
-  - Reject series carrying a value for a label name whose distinct label value bytes have reached `-ingester.label-value-bytes-metric-threshold`
+  - Reject series carrying a value for a label name whose distinct label value bytes have reached `label_value_bytes_metric_threshold`
     - `-validation.blocked-label-names-for-label-value-bytes`
   - Enforce the out-of-order time window on the distributor when `past_grace_period` is 0
     - `-validation.enforce-out-of-order-window-on-distributor`
@@ -162,7 +162,9 @@ The following features are currently experimental:
     - `-ingester.early-compaction-non-owned-series-min-grace-period`
     - `-ingester.early-compaction-non-owned-series-max-grace-period`
   - Timely head compaction (`-blocks-storage.tsdb.timely-head-compaction-enabled`)
-  - Per-label-name metric threshold on the total size of distinct label values (`-ingester.label-value-bytes-metric-threshold`)
+  - Per-label-name metric threshold on the total size of distinct label values:
+    - `ingester_limits.label_value_bytes_metric_threshold` (runtime configuration)
+    - `label_value_bytes_metric_threshold` (per-tenant override)
   - Logging the tenant and labels of series that have both float samples and native histograms in a write request (`-ingester.log-series-with-floats-and-histograms`)
   - Count owned series and use them to enforce series limits:
     - `-ingester.track-ingester-owned-series`
@@ -304,11 +306,11 @@ The following features are currently experimental:
     - `cortex_mimir_query_engine_cardinality_estimation_cache_key_size_bytes`
   - Process memory snapshots in query stats logs and histograms: `-query-frontend.query-stats-memory-tracking-enabled`
   - Peak in-flight request count and age metrics: `-query-frontend.max-inflight-metrics-enabled`
+  - Including a `Retry-After` header on HTTP 429 responses: all flags beginning with `-query-frontend.retry-after-header`
   - Queue reservation for the remote execution sub-requests of a query evaluation: `-query-frontend.queue-reservation-enabled`
   - Separate query-scheduler queue for strong read consistency requests: `-query-frontend.strong-read-consistency-queue-enabled`
 - Query-scheduler
   - `-query-scheduler.querier-forget-delay`
-  - `-query-scheduler.queue-max-wait-metric-enabled`
   - `-query-scheduler.max-queue-length-metric-enabled`
   - `-query-scheduler.queue-reservation-enabled`
   - `-query-scheduler.queue-reservation-timeout`
