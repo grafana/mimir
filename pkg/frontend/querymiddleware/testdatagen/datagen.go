@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/prometheus/prometheus/model/histogram"
@@ -279,12 +280,28 @@ func StorageSeriesQueryable(series []storage.Series) storage.Queryable {
 
 type QuerierMock struct {
 	Series []storage.Series
+
+	mtx    sync.Mutex
+	shards []string
+}
+
+// ShardLabelValues returns the label value of each shard selector received by Select, in any order.
+// Full-label shards look like "1_of_4", subset-label shards like "1_of_4_by_job,zone".
+func (m *QuerierMock) ShardLabelValues() []string {
+	m.mtx.Lock()
+	defer m.mtx.Unlock()
+	return slices.Clone(m.shards)
 }
 
 func (m *QuerierMock) Select(_ context.Context, sorted bool, _ *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
 	shard, matchers, err := sharding.RemoveShardFromMatchers(matchers)
 	if err != nil {
 		return storage.ErrSeriesSet(err)
+	}
+	if shard != nil {
+		m.mtx.Lock()
+		m.shards = append(m.shards, shard.LabelValue())
+		m.mtx.Unlock()
 	}
 
 	// Filter series by label matchers.
@@ -336,8 +353,13 @@ func filterSeriesByShard(series []storage.Series, shard *sharding.ShardSelector)
 
 	var filtered []storage.Series
 
+	var hashBuffer []byte
 	for _, s := range series {
-		if labels.StableHash(s.Labels())%shard.ShardCount == shard.ShardIndex {
+		hash := labels.StableHash(s.Labels())
+		if len(shard.ByLabels) > 0 {
+			hash, hashBuffer = s.Labels().HashForLabels(hashBuffer, shard.ByLabels...)
+		}
+		if hash%shard.ShardCount == shard.ShardIndex {
 			filtered = append(filtered, s)
 		}
 	}

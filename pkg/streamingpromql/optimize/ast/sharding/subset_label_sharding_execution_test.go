@@ -4,8 +4,6 @@ package sharding
 
 import (
 	"context"
-	"fmt"
-	"sync"
 	"testing"
 	"time"
 
@@ -17,7 +15,6 @@ import (
 
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/shardingtest"
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/testdatagen"
-	storagesharding "github.com/grafana/mimir/pkg/storage/sharding"
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/streamingpromql/testutils"
 )
@@ -29,40 +26,104 @@ func TestQuerySharding_SubsetLabelShardingCorrectness(t *testing.T) {
 	step := 30 * time.Second
 	expr := `histogram_quantile(0.5, sum by (job, zone, le) (rate(request_duration_seconds_bucket[2m])))`
 
-	groups := []struct {
-		job, zone string
-		quantile  float64
-	}{
-		{"api", "east", 1.5},
-		{"api", "west", 4.0 / 3},
-		{"worker", "east", 7.0 / 6},
-		{"worker", "west", 1},
+	// Each output group (job, zone) is a histogram whose buckets (le) come from separate series, with
+	// contributions from two instances (0 and 1).
+	// Instances 0 and 1 have different latencies.
+	// Sharding by anything other than (job, zone), like the full label set, would split a histogram
+	// across shards and change the quantile.
+	//
+	//   api/east:    1, 4, 5 (x3)    -> median 1.5
+	//   api/west:    2, 5, 6 (x3)    -> median 4/3
+	//   worker/east: 3, 6, 7 (x3)    -> median 7/6
+	//   worker/west: 4, 7, 8 (x3)    -> median 1
+	bucket := func(job, zone, instance, le string, increment float64) storage.Series {
+		return testdatagen.NewSeries(labels.FromStrings(
+			"__name__", "request_duration_seconds_bucket",
+			"job", job, "zone", zone, "instance", instance, "le", le,
+		), dataStart, end, step, testdatagen.Factor(increment))
 	}
-	var series []storage.Series
-	for groupIndex, group := range groups {
-		for instance := range 2 {
-			for bucketIndex, le := range []string{"1", "2", "+Inf"} {
-				// Each histogram needs buckets from separate series and contributions
-				// from both instances. Hashing le or instance would split the histogram.
-				// Give instances different distributions, while their sum remains
-				// proportional to [1+groupIndex, 4+groupIndex, 5+groupIndex].
-				increment := float64(([]int{1, 4, 5}[bucketIndex]+groupIndex)*(instance+1) + (1-2*instance)*(1-bucketIndex))
-				series = append(series, testdatagen.NewSeries(labels.FromStrings(
-					"__name__", "request_duration_seconds_bucket",
-					"job", group.job, "zone", group.zone,
-					"instance", fmt.Sprint(instance), "le", le,
-				), dataStart, end, step, testdatagen.Factor(increment)))
-			}
-		}
+	series := []storage.Series{
+		bucket("api", "east", "0", "1", 2), bucket("api", "east", "0", "2", 4), bucket("api", "east", "0", "+Inf", 4),
+		bucket("api", "east", "1", "1", 1), bucket("api", "east", "1", "2", 8), bucket("api", "east", "1", "+Inf", 11),
+		bucket("api", "west", "0", "1", 3), bucket("api", "west", "0", "2", 5), bucket("api", "west", "0", "+Inf", 5),
+		bucket("api", "west", "1", "1", 3), bucket("api", "west", "1", "2", 10), bucket("api", "west", "1", "+Inf", 13),
+		bucket("worker", "east", "0", "1", 4), bucket("worker", "east", "0", "2", 6), bucket("worker", "east", "0", "+Inf", 6),
+		bucket("worker", "east", "1", "1", 5), bucket("worker", "east", "1", "2", 12), bucket("worker", "east", "1", "+Inf", 15),
+		bucket("worker", "west", "0", "1", 5), bucket("worker", "west", "0", "2", 7), bucket("worker", "west", "0", "+Inf", 7),
+		bucket("worker", "west", "1", "1", 7), bucket("worker", "west", "1", "2", 14), bucket("worker", "west", "1", "+Inf", 17),
 	}
 
-	for _, rangeQuery := range []bool{false, true} {
-		t.Run(fmt.Sprintf("range=%t", rangeQuery), func(t *testing.T) {
+	apiEast := labels.FromStrings("job", "api", "zone", "east")
+	apiWest := labels.FromStrings("job", "api", "zone", "west")
+	workerEast := labels.FromStrings("job", "worker", "zone", "east")
+	workerWest := labels.FromStrings("job", "worker", "zone", "west")
+
+	// Timestamps are in milliseconds: the query evaluates at 5m, 5m30s and 6m.
+	expectedInstant := &promql.Result{Value: promql.Vector{
+		{Metric: apiEast, T: 360_000, F: 1.5},
+		{Metric: apiWest, T: 360_000, F: 4.0 / 3},
+		{Metric: workerEast, T: 360_000, F: 7.0 / 6},
+		{Metric: workerWest, T: 360_000, F: 1},
+	}}
+	expectedRange := &promql.Result{Value: promql.Matrix{
+		{Metric: apiEast, Floats: []promql.FPoint{{T: 300_000, F: 1.5}, {T: 330_000, F: 1.5}, {T: 360_000, F: 1.5}}},
+		{Metric: apiWest, Floats: []promql.FPoint{{T: 300_000, F: 4.0 / 3}, {T: 330_000, F: 4.0 / 3}, {T: 360_000, F: 4.0 / 3}}},
+		{Metric: workerEast, Floats: []promql.FPoint{{T: 300_000, F: 7.0 / 6}, {T: 330_000, F: 7.0 / 6}, {T: 360_000, F: 7.0 / 6}}},
+		{Metric: workerWest, Floats: []promql.FPoint{{T: 300_000, F: 1}, {T: 330_000, F: 1}, {T: 360_000, F: 1}}},
+	}}
+
+	testCases := map[string]struct {
+		rangeQuery     bool
+		numShards      int
+		expectedResult *promql.Result
+		// expectedShards are the selectors received by the queryable, in any order.
+		expectedShards []string
+	}{
+		"instant query, 2 shards": {
+			rangeQuery:     false,
+			numShards:      2,
+			expectedResult: expectedInstant,
+			expectedShards: []string{"1_of_2_by_job,zone", "2_of_2_by_job,zone"},
+		},
+		"instant query, 4 shards": {
+			rangeQuery:     false,
+			numShards:      4,
+			expectedResult: expectedInstant,
+			expectedShards: []string{"1_of_4_by_job,zone", "2_of_4_by_job,zone", "3_of_4_by_job,zone", "4_of_4_by_job,zone"},
+		},
+		"instant query, 8 shards": {
+			rangeQuery:     false,
+			numShards:      8,
+			expectedResult: expectedInstant,
+			expectedShards: []string{"1_of_8_by_job,zone", "2_of_8_by_job,zone", "3_of_8_by_job,zone", "4_of_8_by_job,zone", "5_of_8_by_job,zone", "6_of_8_by_job,zone", "7_of_8_by_job,zone", "8_of_8_by_job,zone"},
+		},
+		"range query, 2 shards": {
+			rangeQuery:     true,
+			numShards:      2,
+			expectedResult: expectedRange,
+			expectedShards: []string{"1_of_2_by_job,zone", "2_of_2_by_job,zone"},
+		},
+		"range query, 4 shards": {
+			rangeQuery:     true,
+			numShards:      4,
+			expectedResult: expectedRange,
+			expectedShards: []string{"1_of_4_by_job,zone", "2_of_4_by_job,zone", "3_of_4_by_job,zone", "4_of_4_by_job,zone"},
+		},
+		"range query, 8 shards": {
+			rangeQuery:     true,
+			numShards:      8,
+			expectedResult: expectedRange,
+			expectedShards: []string{"1_of_8_by_job,zone", "2_of_8_by_job,zone", "3_of_8_by_job,zone", "4_of_8_by_job,zone", "5_of_8_by_job,zone", "6_of_8_by_job,zone", "7_of_8_by_job,zone", "8_of_8_by_job,zone"},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
 			ctx := user.InjectOrgID(t.Context(), "test-user")
 			newQuery := func(ctx context.Context, engine promql.QueryEngine, queryable storage.Queryable) promql.Query {
 				var query promql.Query
 				var err error
-				if rangeQuery {
+				if tc.rangeQuery {
 					query, err = engine.NewRangeQuery(ctx, queryable, nil, expr, start, end, step)
 				} else {
 					query, err = engine.NewInstantQuery(ctx, queryable, nil, expr, end)
@@ -72,112 +133,26 @@ func TestQuerySharding_SubsetLabelShardingCorrectness(t *testing.T) {
 				return query
 			}
 
+			// The unsharded result must match the expectation too, otherwise the test data or the expectation is wrong.
 			unshardedEngine, _ := createEngine(t, 0)
-			unshardedQuery := newQuery(ctx, unshardedEngine, testdatagen.StorageSeriesQueryable(series))
-			unshardedResult := unshardedQuery.Exec(ctx)
+			unshardedResult := newQuery(ctx, unshardedEngine, testdatagen.StorageSeriesQueryable(series)).Exec(ctx)
 			require.NoError(t, unshardedResult.Err)
 			require.Empty(t, unshardedResult.Warnings)
+			testutils.RequireEqualResults(t, expr, tc.expectedResult, unshardedResult, false)
 
-			// Check concrete labels, timestamps and quantiles, not just equivalence
-			// between two executions that could both return incomplete results.
-			var expected promql.Matrix
-			for _, group := range groups {
-				resultSeries := promql.Series{Metric: labels.FromStrings("job", group.job, "zone", group.zone)}
-				first := end
-				if rangeQuery {
-					first = start
-				}
-				for ts := first; !ts.After(end); ts = ts.Add(step) {
-					resultSeries.Floats = append(resultSeries.Floats, promql.FPoint{T: ts.UnixMilli(), F: group.quantile})
-				}
-				expected = append(expected, resultSeries)
-			}
-			var expectedResult *promql.Result
-			if rangeQuery {
-				expectedResult = &promql.Result{Value: expected}
-			} else {
-				var vector promql.Vector
-				for _, s := range expected {
-					vector = append(vector, promql.Sample{Metric: s.Metric, T: s.Floats[0].T, F: s.Floats[0].F})
-				}
-				expectedResult = &promql.Result{Value: vector}
-			}
-			testutils.RequireEqualResults(t, expr, expectedResult, unshardedResult, false)
+			querier := &testdatagen.QuerierMock{Series: series}
+			queryable := storage.QueryableFunc(func(int64, int64) (storage.Querier, error) { return querier, nil })
+			shardedEngine, reg := createEngine(t, tc.numShards)
+			shardedCtx := requestoptions.ContextWithOptions(ctx, requestoptions.Options{
+				PropagatedHeaders: map[string][]string{"X-Mimir-Subset-Label-Sharding": {"true"}},
+			})
+			shardedResult := newQuery(shardedCtx, shardedEngine, queryable).Exec(shardedCtx)
+			require.NoError(t, shardedResult.Err)
+			require.Empty(t, shardedResult.Warnings)
+			testutils.RequireEqualResults(t, expr, tc.expectedResult, shardedResult, false)
+			shardingtest.AssertShardingMetricsForStrategy(t, reg, 1, tc.numShards, "subset_labels_multiple")
 
-			for _, numShards := range []int{2, 4, 8} {
-				t.Run(fmt.Sprintf("shards=%d", numShards), func(t *testing.T) {
-					// Ensure the data would expose accidental whole-series sharding:
-					// the buckets of each output group span multiple ordinary shards.
-					for _, group := range groups {
-						ordinaryShards := map[uint64]bool{}
-						for _, s := range series {
-							if s.Labels().Get("job") == group.job && s.Labels().Get("zone") == group.zone {
-								ordinaryShards[labels.StableHash(s.Labels())%uint64(numShards)] = true
-							}
-						}
-						require.Greater(t, len(ordinaryShards), 1)
-					}
-
-					querier := &subsetLabelExecutionQuerier{QuerierMock: testdatagen.QuerierMock{Series: series}}
-					queryable := storage.QueryableFunc(func(int64, int64) (storage.Querier, error) { return querier, nil })
-					shardedEngine, reg := createEngine(t, numShards)
-					shardedCtx := requestoptions.ContextWithOptions(ctx, requestoptions.Options{
-						PropagatedHeaders: map[string][]string{"X-Mimir-Subset-Label-Sharding": {"true"}},
-					})
-					query := newQuery(shardedCtx, shardedEngine, queryable)
-					result := query.Exec(shardedCtx)
-					require.NoError(t, result.Err)
-					require.Empty(t, result.Warnings)
-					testutils.RequireEqualResults(t, expr, unshardedResult, result, false)
-					shardingtest.AssertShardingMetricsForStrategy(t, reg, 1, numShards, "subset_labels_multiple")
-
-					querier.mu.Lock()
-					defer querier.mu.Unlock()
-					require.Len(t, querier.shards, numShards)
-					seen := map[uint64]bool{}
-					for _, shard := range querier.shards {
-						require.Equal(t, uint64(numShards), shard.ShardCount)
-						require.Equal(t, []string{"job", "zone"}, shard.ByLabels)
-						seen[shard.ShardIndex] = true
-					}
-					require.Len(t, seen, numShards)
-				})
-			}
+			require.ElementsMatch(t, tc.expectedShards, querier.ShardLabelValues())
 		})
 	}
-}
-
-// subsetLabelExecutionQuerier applies the shard's label projection before delegating
-// ordinary matcher filtering and sorting to QuerierMock, which only supports full-label sharding.
-type subsetLabelExecutionQuerier struct {
-	testdatagen.QuerierMock
-	mu     sync.Mutex
-	shards []storagesharding.ShardSelector
-}
-
-func (q *subsetLabelExecutionQuerier) Select(ctx context.Context, sorted bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
-	shard, matchers, err := storagesharding.RemoveShardFromMatchers(matchers)
-	if err != nil {
-		return storage.ErrSeriesSet(err)
-	}
-	if shard == nil {
-		return q.QuerierMock.Select(ctx, sorted, hints, matchers...)
-	}
-	q.mu.Lock()
-	q.shards = append(q.shards, *shard)
-	q.mu.Unlock()
-
-	var selected []storage.Series
-	var hashBuffer []byte
-	for _, s := range q.Series {
-		hash := labels.StableHash(s.Labels())
-		if len(shard.ByLabels) > 0 {
-			hash, hashBuffer = s.Labels().HashForLabels(hashBuffer, shard.ByLabels...)
-		}
-		if hash%shard.ShardCount == shard.ShardIndex {
-			selected = append(selected, s)
-		}
-	}
-	delegate := testdatagen.QuerierMock{Series: selected}
-	return delegate.Select(ctx, sorted, hints, matchers...)
 }
