@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/storage/remote"
 	"github.com/stretchr/testify/assert"
@@ -18,12 +19,14 @@ import (
 
 func TestLoadgenCommand_StartWrites(t *testing.T) {
 	tests := map[string]struct {
+		tenantID         string
 		activeSeries     int
 		parallelism      int
 		batchSize        int
 		expectedRequests int
 	}{
-		"series divisible by parallelism":        {activeSeries: 100, parallelism: 5, batchSize: 10, expectedRequests: 10},
+		"no tenant":                              {activeSeries: 100, parallelism: 5, batchSize: 10, expectedRequests: 10},
+		"with tenant":                            {tenantID: "load-generator-1", activeSeries: 100, parallelism: 5, batchSize: 10, expectedRequests: 10},
 		"more parallelism than series":           {activeSeries: 5, parallelism: 10, batchSize: 10, expectedRequests: 5},
 		"series not divisible by parallelism":    {activeSeries: 10, parallelism: 3, batchSize: 10, expectedRequests: 3},
 		"batch size bigger than shard":           {activeSeries: 100, parallelism: 5, batchSize: 1000, expectedRequests: 5},
@@ -42,6 +45,7 @@ func TestLoadgenCommand_StartWrites(t *testing.T) {
 				if !assert.NoError(t, err) {
 					return
 				}
+				assert.Equal(t, tc.tenantID, r.Header.Get(user.OrgIDHeaderName))
 
 				mtx.Lock()
 				defer mtx.Unlock()
@@ -66,7 +70,7 @@ func TestLoadgenCommand_StartWrites(t *testing.T) {
 				logger:         log.NewNopLogger(),
 			}
 			require.NoError(t, c.setup(nil, prometheus.NewRegistry()))
-			require.NoError(t, c.startWrites())
+			require.NoError(t, c.startWrites(tc.tenantID))
 
 			require.Eventually(t, func() bool {
 				mtx.Lock()

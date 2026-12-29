@@ -60,6 +60,7 @@
 
 * [CHANGE] mimirtool: `loadgen` now logs the number of samples sent at debug level. #17983
 * [ENHANCEMENT] query-tee: Proxy the experimental `/api/v1/search/metadata` endpoint to all backends. #17613
+* [ENHANCEMENT] mimirtool: Add `--tenants-count` and `--tenant-id-prefix` flags to `loadgen` to generate load for multiple tenants. #17983
 * [BUGFIX] query-tee: Avoid buffering response bodies when a preferred backend is configured and no comparison is needed, and restore mirroring of `/api/v1/cardinality/*` endpoints only when a preferred backend is configured. #17341
 * [BUGFIX] mimirtool: Fix `loadgen` sending more series than `--active-series`, or starting an unbounded number of goroutines, for some combinations of `--active-series`, `--parallelism` and `--batch-size`. #17983
 
