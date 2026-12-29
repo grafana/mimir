@@ -18,7 +18,8 @@ The workloads keep their names too.
 So the conversion is a configuration change.
 It doesn't need a new Kafka cluster, a data migration, or a second set of components.
 
-The conversion only gives a cell with 1 read compartment and 1 write compartment.
+The conversion only gives a cell with 1 read compartment and 1 write compartment,
+which by itself is not very useful unless more read and write compartments get added later.
 Adding read compartments and adding write compartments are separate procedures,
 which you do after the conversion.
 To add write compartments, see [Add write compartments](./add-write-compartments.md).
