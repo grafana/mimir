@@ -100,7 +100,6 @@ Make sure that:
    See [Ruler](./ruler.md).
 3. Every component runs a version that supports `-compartments.compartment-0-without-suffix`
    and the overrides of the topic and the bucket name.
-4. No other rollout is in progress.
 
 ## Enable compartments
 
