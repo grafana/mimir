@@ -16,6 +16,8 @@ import (
 )
 
 type SumAggregationGroup struct {
+	partial bool
+
 	// Sum, presence, and histograms for each step.
 	floatSums                    []float64
 	floatCompensatingValues      []float64 // Compensation value for Kahan summation.
@@ -106,6 +108,13 @@ func (g *SumAggregationGroup) accumulateHistograms(data types.InstantVectorSerie
 			continue
 		}
 
+		if p.H == nil {
+			// A partial sum already reported incompatible schemas. Keep the
+			// step invalid even if other shards contribute valid samples.
+			g.invalidateHistogram(outputIdx)
+			continue
+		}
+
 		if g.histogramSums[outputIdx] == nil {
 			// First sample for this output point, retain the histogram as-is if we can.
 			if mutatingDataAllowed {
@@ -130,9 +139,7 @@ func (g *SumAggregationGroup) accumulateHistograms(data types.InstantVectorSerie
 		var nhcbBoundsReconciled bool
 		g.histogramCompensatingValues[outputIdx], _, nhcbBoundsReconciled, err = g.histogramSums[outputIdx].KahanAdd(p.H, g.histogramCompensatingValues[outputIdx])
 		if err != nil {
-			// Unable to add histograms together (likely due to invalid combination of histograms). Make sure we don't emit a sample at this timestamp.
-			g.histogramSums[outputIdx] = invalidCombinationOfHistograms
-			g.histogramPointCount--
+			g.invalidateHistogram(outputIdx)
 
 			if err := functions.NativeHistogramErrorToAnnotation(err, emitAnnotation); err != nil {
 				// Unknown error: we couldn't convert the error to an annotation. Give up.
@@ -148,10 +155,19 @@ func (g *SumAggregationGroup) accumulateHistograms(data types.InstantVectorSerie
 	return nil
 }
 
-// reconcileAndCountFloatPoints will return the number of points with a float present.
-// It also takes the opportunity whilst looping through the floats to check if there
-// is a conflicting Histogram present. If both are present, an empty vector should
-// be returned. So this method removes the float+histogram where they conflict.
+func (g *SumAggregationGroup) invalidateHistogram(idx int64) {
+	if g.histogramSums[idx] != nil {
+		g.histogramPointCount--
+	}
+	g.histogramSums[idx] = invalidCombinationOfHistograms
+	if g.partial {
+		// Only partial sums emit a point for an invalid step.
+		g.histogramPointCount++
+	}
+}
+
+// Only the final sum removes conflicting floats and histograms. Partial sums
+// keep both types so a mixed group cannot be mistaken for an empty shard.
 func (g *SumAggregationGroup) reconcileAndCountFloatPoints() (int, bool) {
 	// It would be possible to calculate the number of points when constructing
 	// the series groups. However, it requires checking each point at each input
@@ -163,7 +179,7 @@ func (g *SumAggregationGroup) reconcileAndCountFloatPoints() (int, bool) {
 	// so we don't have to do it at every point.
 	floatPointCount := 0
 	haveMixedFloatsAndHistograms := false
-	if len(g.floatPresent) > 0 && len(g.histogramSums) > 0 {
+	if !g.partial && len(g.floatPresent) > 0 && len(g.histogramSums) > 0 {
 		for idx, present := range g.floatPresent {
 			if present {
 				if g.histogramSums[idx] == invalidCombinationOfHistograms {
@@ -224,8 +240,16 @@ func (g *SumAggregationGroup) ComputeOutputSeries(_ types.ScalarData, timeRange 
 		}
 
 		for i, h := range g.histogramSums {
-			if h != nil && h != invalidCombinationOfHistograms {
+			if h != nil {
 				t := timeRange.StartT + int64(i)*timeRange.IntervalMilliseconds
+				if h == invalidCombinationOfHistograms {
+					if g.partial {
+						// A timestamp without a histogram survives remote execution
+						// and identifies the conflict without inventing a float.
+						histogramPoints = append(histogramPoints, promql.HPoint{T: t})
+					}
+					continue
+				}
 
 				// Apply Kahan compensation to get the final accurate result
 				if g.histogramCompensatingValues[i] != nil {

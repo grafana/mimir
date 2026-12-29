@@ -57,6 +57,11 @@ func NewAggregation(
 	return a, nil
 }
 
+// SetPartialSum defers reconciliation of mixed samples to the final sum across shards.
+func (a *Aggregation) SetPartialSum() {
+	a.aggregator.SetPartialSum()
+}
+
 type groupWithLabels struct {
 	labels   labels.Labels
 	group    *group
@@ -287,6 +292,13 @@ func NewAggregator(
 	a.emitAnnotationFunc = a.emitAnnotation // This is an optimisation to avoid creating the EmitAnnotationFunc instance on every usage.
 
 	return a, nil
+}
+
+var partialSumGroupFactory = NewAggregationGroupFactory(func() AggregationGroup { return &SumAggregationGroup{partial: true} })
+
+// SetPartialSum configures a shard-local sum before computing groups.
+func (a *Aggregator) SetPartialSum() {
+	a.aggregationGroupFactory = partialSumGroupFactory
 }
 
 // ComputeGroups determines the groups this Aggregator will produce for the given series.

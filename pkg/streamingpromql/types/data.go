@@ -45,6 +45,8 @@ type InstantVectorSeriesData struct {
 	// Samples must be sorted in timestamp order, earliest timestamps first.
 	// Samples must not have duplicate timestamps.
 	// Samples must not share FloatHistogram instances.
+	// Only shard-local sums can return an HPoint with a nil histogram. It marks
+	// a schema conflict at that step for the final sum across shards.
 	Histograms []promql.HPoint
 }
 
@@ -60,22 +62,10 @@ func (d InstantVectorSeriesData) Clone(memoryConsumptionTracker *limiter.MemoryC
 	clone.Floats = clone.Floats[:len(d.Floats)]
 	copy(clone.Floats, d.Floats) // We can do a simple copy here, as FPoints don't contain pointers.
 
-	clone.Histograms, err = HPointSlicePool.Get(len(d.Histograms), memoryConsumptionTracker)
+	clone.Histograms, err = AppendHPointCopies(nil, d.Histograms, memoryConsumptionTracker)
 	if err != nil {
+		FPointSlicePool.Put(&clone.Floats, memoryConsumptionTracker)
 		return InstantVectorSeriesData{}, err
-	}
-
-	clone.Histograms = clone.Histograms[:len(d.Histograms)]
-
-	for i, p := range d.Histograms {
-		clone.Histograms[i].T = p.T
-
-		// Reuse existing FloatHistogram instance if we can.
-		if clone.Histograms[i].H == nil {
-			clone.Histograms[i].H = p.H.Copy()
-		} else {
-			p.H.CopyTo(clone.Histograms[i].H)
-		}
 	}
 
 	return clone, nil
@@ -362,7 +352,9 @@ func AppendHPointCopies(dest []promql.HPoint, src []promql.HPoint, memoryConsump
 		dest[destinationIdx].T = sourcePoint.T
 
 		// Reuse existing FloatHistogram instance in the destination slice if we can.
-		if dest[destinationIdx].H == nil {
+		if sourcePoint.H == nil {
+			dest[destinationIdx].H = nil
+		} else if dest[destinationIdx].H == nil {
 			dest[destinationIdx].H = sourcePoint.H.Copy()
 		} else {
 			sourcePoint.H.CopyTo(dest[destinationIdx].H)

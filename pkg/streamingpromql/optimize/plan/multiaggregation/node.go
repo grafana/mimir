@@ -146,6 +146,10 @@ func (a *MultiAggregationInstance) ExpressionPosition() (posrange.PositionRange,
 }
 
 func (a *MultiAggregationInstance) MinimumRequiredPlanVersion(types.QueryTimeRange) (planning.QueryPlanVersion, error) {
+	if a.Aggregation.PartialSum {
+		return planning.QueryPlanV22, nil
+	}
+
 	if a.Param != nil {
 		return planning.QueryPlanV15, nil
 	}
@@ -219,6 +223,10 @@ func MaterializeMultiAggregationInstance(ctx context.Context, node *MultiAggrega
 
 	if err != nil {
 		return nil, err
+	}
+
+	if node.Aggregation.PartialSum {
+		instance.aggregator.SetPartialSum()
 	}
 
 	return planning.NewSingleUseOperatorFactory(instance), nil

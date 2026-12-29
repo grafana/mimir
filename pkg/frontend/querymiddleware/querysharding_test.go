@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,7 +179,7 @@ func TestQuerySharding_Correctness(t *testing.T) {
 					require.NotEmpty(t, expectedPrometheusRes.Data.Result)
 					requireValidSamples(t, expectedPrometheusRes.Data.Result)
 
-					if testData.ExpectedShardedQueries > 0 {
+					if testData.ExpectedShardedQueries > 0 && !testData.ExpectUnshardedRetry {
 						// Remove position information from annotations, to mirror what we expect from the sharded queries below.
 						removeAllAnnotationPositionInformation(expectedPrometheusRes.Infos)
 						removeAllAnnotationPositionInformation(expectedPrometheusRes.Warnings)
@@ -195,9 +196,22 @@ func TestQuerySharding_Correctness(t *testing.T) {
 								reg,
 							)
 							durationsware := newDurationsMiddleware(log.NewNopLogger())
-							// Run the query with sharding.
-							shardedRes, err := durationsware.Wrap(shardingware.Wrap(downstream)).Do(user.InjectOrgID(context.Background(), "test"), req)
-							require.Nil(t, err)
+							var retries atomic.Int32
+							handler := HandlerFunc(func(ctx context.Context, r MetricsQueryRequest) (Response, error) {
+								if r == req && testData.ExpectedShardedQueries > 0 {
+									retries.Add(1)
+								}
+								// A remote querier accounts for its result separately from the frontend.
+								return downstream.Do(limiter.ContextWithNewUnlimitedMemoryConsumptionTracker(ctx), r)
+							})
+							shardedRes, err := durationsware.Wrap(shardingware.Wrap(handler)).Do(user.InjectOrgID(t.Context(), "test"), req)
+							require.NoError(t, err)
+							defer shardedRes.Close()
+							if testData.ExpectUnshardedRetry {
+								require.Equal(t, int32(1), retries.Load())
+							} else {
+								require.Zero(t, retries.Load())
+							}
 
 							// Ensure the two results matches (float precision can slightly differ, there's no guarantee in PromQL engine too
 							// if you rerun the same query twice).
@@ -856,6 +870,78 @@ func TestQuerySharding_ShouldReturnErrorOnDownstreamHandlerFailure(t *testing.T)
 		require.Error(t, err)
 		assert.Equal(t, downstreamErr, err)
 	})
+}
+
+func TestQuerySharding_ShardErrorWithSiblingWarning(t *testing.T) {
+	queryable := shardingtest.MixedSampleQueryable(t)
+	throttled := apierror.New(apierror.TypeTooManyRequests, "shard 2 throttled").WithRetryAfter(time.Minute)
+	for _, tc := range []struct {
+		name, team string
+		shardErr   *apierror.APIError
+	}{
+		{"mixed", "mixed", throttled},
+		{"clean", "clean", throttled},
+		{"downstream join conflict", "mixed", apierror.New(apierror.TypeExec, "multiple matches for labels: grouping labels must ensure unique matches")},
+	} {
+		expr := fmt.Sprintf(`sum by (team) (m{zone="east",team="%s"})`, tc.team)
+		for _, req := range []MetricsQueryRequest{
+			&PrometheusInstantQueryRequest{path: "/query", queryExpr: parseQuery(t, expr)},
+			&PrometheusRangeQueryRequest{path: "/query_range", end: 60000, step: 30000, queryExpr: parseQuery(t, expr)},
+		} {
+			t.Run(tc.name+req.GetPath(), func(t *testing.T) {
+				runForEngines(t, func(t *testing.T, _ promql.EngineOpts, engine promql.QueryEngine) {
+					downstream := &downstreamHandler{engine: engine, queryable: queryable}
+					firstDone := make(chan struct{})
+					var shards, fullRequests atomic.Int32
+					handler := HandlerFunc(func(ctx context.Context, r MetricsQueryRequest) (Response, error) {
+						shard, _, err := sharding.ShardFromMatchers(parser.ExtractSelectors(r.GetParsedQuery())[0])
+						if err != nil {
+							return nil, err
+						}
+						if shard == nil {
+							fullRequests.Add(1)
+							return downstream.Do(ctx, r)
+						}
+						shards.Add(1)
+						if shard.ShardIndex == 1 {
+							select {
+							case <-firstDone:
+								return nil, tc.shardErr
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							}
+						}
+
+						defer close(firstDone)
+						resp, err := downstream.Do(limiter.ContextWithNewUnlimitedMemoryConsumptionTracker(ctx), r)
+						if err == nil {
+							promResp, _ := resp.GetPrometheusResponse()
+							if tc.team == "mixed" {
+								assert.Contains(t, promResp.Warnings, mixedAggregationWarning)
+							} else {
+								assert.Empty(t, promResp.Warnings)
+							}
+						}
+						return resp, err
+					})
+
+					logger := log.NewNopLogger()
+					middleware := newQueryShardingMiddleware(logger, engine, mockLimits{totalShards: 2}, 0, nil)
+					resp, err := middleware.Wrap(newRetryMiddleware(logger, 3, nil).Wrap(handler)).Do(user.InjectOrgID(t.Context(), "test"), req)
+					if resp != nil {
+						defer resp.Close()
+					}
+					assert.ErrorIs(t, err, tc.shardErr)
+					if tc.shardErr == throttled {
+						assert.Equal(t, apierror.RetryAfterWait{Wait: time.Minute}, apierror.RetryHintFromError(err))
+					}
+					assert.Nil(t, resp)
+					assert.Equal(t, int32(2), shards.Load())
+					assert.Zero(t, fullRequests.Load())
+				})
+			})
+		}
+	}
 }
 
 func TestQuerySharding_ShouldReturnErrorInCorrectFormat(t *testing.T) {
@@ -1796,6 +1882,24 @@ func (h *downstreamHandler) Do(ctx context.Context, r MetricsQueryRequest) (Resp
 func constant(value float64) testdatagen.Generator {
 	return func(int64) float64 {
 		return value
+	}
+}
+
+func TestAnnotationAccumulatorMayHaveDroppedGroup(t *testing.T) {
+	for _, tc := range []struct {
+		warning string
+		retry   bool
+	}{
+		{"PromQL warning: encountered a mix of histograms and floats for aggregation (1:5)", true},
+		{`PromQL warning: vector contains a mix of histograms with exponential and custom buckets schemas for metric name "metric"`, true},
+		{"2 more warning annotations omitted", true},
+		{"PromQL warning: quantile value should be between 0 and 1", false},
+	} {
+		t.Run(tc.warning, func(t *testing.T) {
+			accumulator := NewAnnotationAccumulator()
+			accumulator.addWarning(tc.warning)
+			require.Equal(t, tc.retry, accumulator.mayHaveDroppedGroup())
+		})
 	}
 }
 

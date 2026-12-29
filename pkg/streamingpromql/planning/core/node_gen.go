@@ -71,6 +71,7 @@ func (a *AggregateExpression) EquivalentToIgnoringHintsAndChildren(other plannin
 	return ok &&
 		slices.Equal(a.Grouping, oi.Grouping) &&
 		a.Op == oi.Op &&
+		a.PartialSum == oi.PartialSum &&
 		a.Without == oi.Without
 }
 

@@ -37,6 +37,8 @@ message AggregateExpressionDetails {
   repeated string grouping = 2;
   bool without = 3;
   PositionRange expressionPosition = 4 [(gogoproto.nullable) = false];
+  // For shard-local sums only. Defer conflicting sample removal to the final sum.
+  bool partialSum = 5;
 }
 
 // Why don't we just use the parser.ItemType values?

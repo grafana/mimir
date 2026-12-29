@@ -101,6 +101,49 @@ func TestQuerySharding_Correctness(t *testing.T) {
 	})
 }
 
+func TestQuerySharding_IncompatibleHistogramSchemas(t *testing.T) {
+	queryable := shardingtest.MixedSampleQueryable(t)
+	for expr, legs := range map[string]int{
+		`sum(m{team="schemas"})`:     1,
+		`avg(m{team="schemas"})`:     2,
+		`sum(m{team="schemas"}) > 4`: 1,
+	} {
+		for _, instant := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/instant=%t", expr, instant), func(t *testing.T) {
+				exec := func(t *testing.T, shards int) *promql.Result {
+					ctx := user.InjectOrgID(t.Context(), "test-user")
+					engine, reg := createEngine(t, shards)
+					var q promql.Query
+					var err error
+					if instant {
+						q, err = engine.NewInstantQuery(ctx, queryable, nil, expr, time.Unix(0, 0))
+					} else {
+						q, err = engine.NewRangeQuery(ctx, queryable, nil, expr, time.Unix(0, 0), time.Unix(60, 0), 30*time.Second)
+					}
+					require.NoError(t, err)
+					t.Cleanup(q.Close)
+					res := q.Exec(ctx)
+					require.NoError(t, res.Err)
+					if shards > 0 {
+						shardingtest.AssertShardingMetrics(t, reg, legs, shards)
+					}
+					return res
+				}
+
+				want := exec(t, 0)
+				require.Empty(t, want.Value)
+				warnings, _ := want.Warnings.AsStrings(expr, 0, 0)
+				require.Len(t, warnings, 2)
+				for _, shards := range []int{2, 16} {
+					t.Run(fmt.Sprintf("shards=%d", shards), func(t *testing.T) {
+						testutils.RequireEqualResults(t, expr, want, exec(t, shards), false)
+					})
+				}
+			})
+		}
+	}
+}
+
 func TestQuerySharding_FunctionCorrectness(t *testing.T) {
 	shardingtest.RunFunctionCorrectnessTests(t, func(t *testing.T, expr string, numShards int, allowedErr error, queryable storage.Queryable) {
 		ctx := user.InjectOrgID(context.Background(), "test-user")
