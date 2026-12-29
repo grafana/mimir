@@ -41,6 +41,13 @@ and then increases `compartments_write_count`.
   to check that `-distributor.write-compartment-id` is lower than it.
 - **A new Kafka cluster is empty until a distributor writes to it.**
   An ingester that starts to consume it has nothing to replay.
+- **The rollout order of the block-builders and the block-builder-schedulers doesn't matter.**
+  A block-builder rejects a job that includes a Kafka cluster that it doesn't know.
+  A scheduler only includes a Kafka cluster in a job when that cluster has new records,
+  so no job includes the new Kafka cluster before a distributor writes to it.
+  This is safe only if both rollouts finish before the first write.
+  After that, a scheduler with the old number ignores the new Kafka cluster,
+  and a block-builder with the old number rejects the jobs that include it.
 - **Strong read consistency tolerates a different number of write compartments.**
   The ingesters restart one at a time,
   so the query-frontends and the ingesters don't agree on the number of write compartments during the rollout.
@@ -97,17 +104,13 @@ Nothing uses it.
 
 1. Set `compartments_write_consumers_count` to `N+1`.
    Keep `compartments_write_count` at `N`.
-2. Roll out the block-builders.
-   A block-builder rejects a job that includes an unknown Kafka cluster,
-   so the block-builders must know the new Kafka cluster before the schedulers do.
-3. Roll out the block-builder-schedulers.
-   They read the offsets of the new Kafka cluster when they start.
-4. Roll out the query-frontends, including the ones that serve the rulers.
+2. Roll out the block-builders and the block-builder-schedulers.
+3. Roll out the query-frontends, including the ones that serve the rulers.
    Roll them out before the ingesters.
    Otherwise, an ingester with the new number gets no offset for the new Kafka cluster from the query-frontends.
    In each query with strong read consistency, it then waits for its own next poll of the last produced offset of that cluster.
    The poll interval is `-ingest-storage.kafka.last-produced-offset-poll-interval`.
-5. Roll out the ingesters, with the usual zone-by-zone rollout.
+4. Roll out the ingesters, with the usual zone-by-zone rollout.
 
 The other components also get the new number.
 It changes nothing for them.
