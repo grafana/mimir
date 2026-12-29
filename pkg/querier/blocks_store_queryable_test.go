@@ -2225,13 +2225,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series1, series2),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block1, block2),
+							Hints:         mockNamesHints(block1, block2), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block1, block2),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series1, series2),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block1, block2),
+							Hints:         mockValuesHints(block1, block2), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block1, block2),
 						},
 					}: {block1, block2},
@@ -2277,13 +2277,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series1),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block1),
+							Hints:         mockNamesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block1),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series1),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block1),
+							Hints:         mockValuesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block1),
 						},
 					}: {block1},
@@ -2292,13 +2292,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series2),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block2),
+							Hints:         mockNamesHints(block2), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block2),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series2),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block2),
+							Hints:         mockValuesHints(block2), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block2),
 						},
 					}: {block2},
@@ -2319,13 +2319,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series1),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block1),
+							Hints:         mockNamesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block1),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series1),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block1),
+							Hints:         mockValuesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block1),
 						},
 					}: {block1},
@@ -2334,13 +2334,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series1),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block2),
+							Hints:         mockNamesHints(block2), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block2),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series1),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block2),
+							Hints:         mockValuesHints(block2), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block2),
 						},
 					}: {block2},
@@ -2364,13 +2364,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series1, series2),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block1),
+							Hints:         mockNamesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block1),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series1, series2),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block1),
+							Hints:         mockValuesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block1),
 						},
 					}: {block1},
@@ -2379,13 +2379,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series1),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block2),
+							Hints:         mockNamesHints(block2), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block2),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series1),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block2),
+							Hints:         mockValuesHints(block2), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block2),
 						},
 					}: {block2},
@@ -2394,13 +2394,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series2),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block3),
+							Hints:         mockNamesHints(block3), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block3),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series2),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block3),
+							Hints:         mockValuesHints(block3), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block3),
 						},
 					}: {block3},
@@ -2451,13 +2451,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series1),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block1),
+							Hints:         mockNamesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block1),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series1),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block1),
+							Hints:         mockValuesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block1),
 						},
 					}: {block1},
@@ -2482,13 +2482,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series1),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block1),
+							Hints:         mockNamesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block1),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series1),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block1),
+							Hints:         mockValuesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block1),
 						},
 					}: {block1},
@@ -2497,13 +2497,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series2),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block2),
+							Hints:         mockNamesHints(block2), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block2),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series2),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block2),
+							Hints:         mockValuesHints(block2), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block2),
 						},
 					}: {block2},
@@ -2532,13 +2532,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series1),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block1),
+							Hints:         mockNamesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block1),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series1),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block1),
+							Hints:         mockValuesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block1),
 						},
 					}: {block1, block3},
@@ -2547,13 +2547,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series2),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block2),
+							Hints:         mockNamesHints(block2), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block2),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series2),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block2),
+							Hints:         mockValuesHints(block2), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block2),
 						},
 					}: {block2, block4},
@@ -2565,13 +2565,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series1, series2),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block3),
+							Hints:         mockNamesHints(block3), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block3),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series1, series2),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block3),
+							Hints:         mockValuesHints(block3), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block3),
 						},
 					}: {block3, block4},
@@ -2583,13 +2583,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         []string{},
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block4),
+							Hints:         mockNamesHints(block4), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block4),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        []string{},
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block4),
+							Hints:         mockValuesHints(block4), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block4),
 						},
 					}: {block4},
@@ -2648,13 +2648,13 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 						mockedLabelNamesResponse: &storepb.LabelNamesResponse{
 							Names:         namesFromSeries(series1),
 							Warnings:      []string{},
-							Hints:         mockNamesHints(block1),
+							Hints:         mockNamesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockNamesResponseHints(block1),
 						},
 						mockedLabelValuesResponse: &storepb.LabelValuesResponse{
 							Values:        valuesFromSeries(model.MetricNameLabel, series1),
 							Warnings:      []string{},
-							Hints:         mockValuesHints(block1),
+							Hints:         mockValuesHints(block1), //nolint:staticcheck // We want to intentionally access a deprecated field
 							ResponseHints: mockValuesResponseHints(block1),
 						},
 					}: {block1},
