@@ -2571,20 +2571,22 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 		ingestersSubring ring.DoBatchRing
 		partitionSubring *ring.ActivePartitionBatchRing
 		topic            = d.cfg.IngestStorageConfig.KafkaConfig.Topic
+		readCompartment  = 0
 	)
+
+	if d.cfg.Compartments.Enabled {
+		readCompartment = pushReq.readCompartment
+		topic = d.compartmentRouter.TopicForCompartment(readCompartment)
+	}
 
 	// Shuffle-shard the partition ring of the read compartment of the request (the single partition
 	// ring when compartments are disabled).
 	if d.cfg.IngestStorageConfig.Enabled {
-		subring, err := d.ingesterPartitionRings.PartitionRing(pushReq.readCompartment).ShuffleShard(userID, d.limits.EffectiveIngestionPartitionsTenantWriteShardSize(userID))
+		subring, err := d.ingesterPartitionRings.PartitionRing(readCompartment).ShuffleShard(userID, d.limits.EffectiveIngestionPartitionsTenantWriteShardSize(userID))
 		if err != nil {
 			return err
 		}
 		partitionSubring = ring.NewActivePartitionBatchRing(subring)
-	}
-
-	if d.cfg.Compartments.Enabled {
-		topic = d.compartmentRouter.TopicForCompartment(pushReq.readCompartment)
 	}
 
 	if !d.cfg.IngestStorageConfig.Enabled || d.cfg.IngestStorageConfig.Migration.DistributorSendToIngestersEnabled {

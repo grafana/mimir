@@ -58,7 +58,7 @@ type Request struct {
 
 	// readCompartment is the read compartment of all the series and metadata of the request. It is set
 	// by prePushSplitByReadCompartmentMiddleware, also when the client request is not split because all
-	// its data is in one read compartment. It is 0 when compartments are disabled.
+	// its data is in one read compartment. It should not be read when compartments are disabled.
 	readCompartment int
 }
 
