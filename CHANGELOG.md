@@ -4,6 +4,8 @@
 
 * [BUGFIX] Alertmanager: Fix tenants without a configuration getting no Alertmanager when the fallback configuration (`-alertmanager.configs.fallback`) fails validation. For example, the fallback loads files or has an SNS receiver without explicit credentials. The load-time validation added in #17319 now checks tenant configuration only. #17436
 * [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17823
+* [BUGFIX] Upgrade Go to 1.26.12 to address [CVE-2026-97044](https://pkg.go.dev/vuln/GO-2026-7051), [CVE-2026-97047](https://pkg.go.dev/vuln/GO-2026-7052), [CVE-2026-97048](https://pkg.go.dev/vuln/GO-2026-7037), [CVE-2026-97049](https://pkg.go.dev/vuln/GO-2026-7039), and [CVE-2026-97053](https://pkg.go.dev/vuln/GO-2026-7049). #TODO
+* [BUGFIX] Update `golang.org/x/net` to v0.64.0 to address [CVE-2026-97044](https://pkg.go.dev/vuln/GO-2026-7051) and [CVE-2026-97047](https://pkg.go.dev/vuln/GO-2026-7052). #17724
 
 ## 3.1.11
 
