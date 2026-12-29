@@ -211,7 +211,7 @@ func (c *LoadgenCommand) runScrape(from, to int) {
 			stdlog.Printf("error sending batch: %v", err)
 		}
 	}
-	fmt.Printf("sent %d samples\n", to-from)
+	level.Debug(c.logger).Log("msg", "sent samples", "count", to-from)
 }
 
 func (c *LoadgenCommand) runBatch(from, to int) error {
