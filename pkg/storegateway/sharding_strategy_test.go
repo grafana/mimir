@@ -558,6 +558,7 @@ func TestShardingMetadataFilterAdapter_OwnersChanged(t *testing.T) {
 			filter := newShardingMetadataFilterAdapter(userID, strategy, func() []ulid.ULID { return nil })
 
 			synced := extprom.NewTxGaugeVec(nil, prometheus.GaugeOpts{}, []string{"state"})
+			require.False(t, filter.OwnersChanged(), "no blocks have been filtered yet, e.g. because the tenant has no bucket index")
 			require.NoError(t, filter.Filter(ctx, map[ulid.ULID]*block.Meta{}, synced))
 			require.False(t, filter.OwnersChanged())
 

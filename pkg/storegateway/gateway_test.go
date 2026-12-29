@@ -970,6 +970,91 @@ func TestStoreGateway_InitialSyncShouldFollowRingTopologyChanges(t *testing.T) {
 	}
 }
 
+func TestStoreGateway_InitialSyncShouldFollowRingTopologyChangeRevertedBeforeRunning(t *testing.T) {
+	test.VerifyNoLeak(t)
+
+	const numBlocks = 4
+
+	ctx := context.Background()
+	bucketClient, storageDir := mimir_testutil.PrepareFilesystemBucket(t)
+	now := time.Now()
+	mockTSDB(t, path.Join(storageDir, "user-1"), 8, numBlocks, now.Add(-8*time.Hour).UnixMilli(), now.UnixMilli())
+	idx := createBucketIndex(t, bucketClient, "user-1")
+	require.Len(t, idx.Blocks, numBlocks)
+	createBucketIndex(t, bucketClient, "user-2")
+
+	// The other store-gateway owns all blocks when it's in the ring.
+	var tokens, otherTokens ring.Tokens
+	for _, b := range idx.Blocks {
+		key := mimir_tsdb.HashBlockID(b.ID)
+		tokens = append(tokens, key+2)
+		otherTokens = append(otherTokens, key+1)
+	}
+	slices.Sort(tokens)
+	slices.Sort(otherTokens)
+
+	tokensFile := filepath.Join(t.TempDir(), "tokens")
+	require.NoError(t, tokens.StoreToFile(tokensFile))
+
+	gatewayCfg := mockGatewayConfig()
+	gatewayCfg.ShardingRing.ReplicationFactor = 1
+	gatewayCfg.ShardingRing.TokensFilePath = tokensFile
+	gatewayCfg.ShardingRing.RingCheckPeriod = time.Hour // Do not trigger the periodic check of the ring.
+
+	storageCfg := mockStorageConfig(t)
+	storageCfg.BucketStore.SyncInterval = time.Hour // Do not trigger the periodic sync.
+	storageCfg.BucketStore.TenantSyncConcurrency = 1
+
+	ringStore, closer := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	var g *StoreGateway
+
+	// This function doesn't run in the test goroutine, so it must not call t.FailNow().
+	updateRing := func(update func(*ring.Desc), expectedInstances int) {
+		assert.NoError(t, ringStore.CAS(ctx, RingKey, func(in interface{}) (interface{}, bool, error) {
+			ringDesc := ring.GetOrCreateRingDesc(in)
+			update(ringDesc)
+			return ringDesc, true, nil
+		}))
+		assert.Eventually(t, func() bool {
+			set, err := g.ring.GetAllHealthy(BlocksOwnerSync)
+			return err == nil && len(set.Instances) == expectedInstances
+		}, 5*time.Second, 5*time.Millisecond)
+	}
+
+	// The other store-gateway joins right before user-1 is synced, and leaves right before user-2 is synced.
+	var join, leave sync.Once
+	bkt := &bucket.ErrorInjectedBucketClient{Bucket: bucketClient, Injector: func(op bucket.Operation, name string) error {
+		if op != bucket.OpGet {
+			return nil
+		}
+		switch name {
+		case path.Join("user-1", bucketindex.IndexCompressedFilename):
+			join.Do(func() {
+				updateRing(func(desc *ring.Desc) {
+					desc.AddIngester("other", "127.0.0.2", "", otherTokens, ring.ACTIVE, now, false, time.Time{}, nil)
+				}, 2)
+			})
+		case path.Join("user-2", bucketindex.IndexCompressedFilename):
+			leave.Do(func() {
+				assert.Zero(t, g.stores.getStore("user-1").blockSet.len())
+				updateRing(func(desc *ring.Desc) { desc.RemoveIngester("other") }, 1)
+			})
+		}
+		return nil
+	}}
+
+	g, err := newStoreGateway(gatewayCfg, storageCfg, bkt, ringStore, defaultLimitsOverrides(t), log.NewNopLogger(), nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, g))
+	t.Cleanup(func() { assert.NoError(t, services.StopAndAwaitTerminated(ctx, g)) })
+
+	dstest.Poll(t, 5*time.Second, numBlocks, func() interface{} {
+		return g.stores.getStore("user-1").blockSet.len()
+	})
+}
+
 // blockLoadHookBucket is an objstore.Bucket which calls onBlockLoad when a block starts to be loaded.
 type blockLoadHookBucket struct {
 	objstore.Bucket

@@ -223,8 +223,8 @@ type shardingMetadataFilterAdapter struct {
 	// by the previous Filter() instead, because they may not have been loaded if the sync has been interrupted.
 	loadedBlocks func() []ulid.ULID
 
-	// Keep track of the owners used by the last Filter().
-	lastOwners ring.ReplicationSet
+	// Keep track of the owners used by the last Filter(). It's nil if Filter() has never been called.
+	lastOwners *ring.ReplicationSet
 }
 
 func newShardingMetadataFilterAdapter(userID string, strategy ShardingStrategy, loadedBlocks func() []ulid.ULID) *shardingMetadataFilterAdapter {
@@ -240,7 +240,8 @@ func newShardingMetadataFilterAdapter(userID string, strategy ShardingStrategy, 
 func (a *shardingMetadataFilterAdapter) Filter(ctx context.Context, metas map[ulid.ULID]*block.Meta, synced block.GaugeVec) error {
 	// Read the owners before filtering the blocks, so that a change happening in between is detected by OwnersChanged().
 	// We ignore the error because in case of error it returns an empty replication set, which differs from any other.
-	a.lastOwners, _ = a.strategy.Owners(a.userID) // nolint:errcheck
+	owners, _ := a.strategy.Owners(a.userID) // nolint:errcheck
+	a.lastOwners = &owners
 
 	loaded := map[ulid.ULID]struct{}{}
 	for _, blockID := range a.loadedBlocks() {
@@ -254,9 +255,13 @@ func (a *shardingMetadataFilterAdapter) Filter(ctx context.Context, metas map[ul
 // since the last Filter(), and so the blocks returned by it may not be the ones owned by this store-gateway anymore.
 // This function is NOT safe for use by multiple goroutines concurrently.
 func (a *shardingMetadataFilterAdapter) OwnersChanged() bool {
+	if a.lastOwners == nil {
+		return false
+	}
+
 	owners, err := a.strategy.Owners(a.userID)
 
 	// If we can't tell the current owners then we go on with the previous ones. We ignore the instances state
 	// because blocks don't move to a different owner when it changes.
-	return err == nil && ring.HasReplicationSetChangedWithoutState(a.lastOwners, owners)
+	return err == nil && ring.HasReplicationSetChangedWithoutState(*a.lastOwners, owners)
 }

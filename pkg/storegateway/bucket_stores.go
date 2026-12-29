@@ -258,6 +258,20 @@ func (u *BucketStores) SyncBlocks(ctx context.Context) error {
 	})
 }
 
+// ownersChanged returns whether the owners of any tenant's blocks have changed since the tenant was last synced.
+// This function must not be called while syncing blocks.
+func (u *BucketStores) ownersChanged() bool {
+	u.storesMu.RLock()
+	defer u.storesMu.RUnlock()
+
+	for _, store := range u.stores {
+		if store.ownersChanged() {
+			return true
+		}
+	}
+	return false
+}
+
 func (u *BucketStores) syncUsersBlocksWithRetries(ctx context.Context, f func(context.Context, *BucketStore) error) error {
 	retries := backoff.New(ctx, u.syncBackoffConfig)
 
