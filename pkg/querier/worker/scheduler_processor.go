@@ -63,6 +63,7 @@ var (
 	errQuerierQuerySchedulerProcessingLoopTerminated = cancellation.NewErrorf("querier query-scheduler processing loop terminated")
 	errQueryEvaluationFinished                       = cancellation.NewErrorf("query evaluation finished")
 	errAlreadyFailed                                 = errors.New("the query-frontend stream has already failed")
+	errFrontendClosedResponseStream                  = cancellation.NewErrorf("the query-frontend closed the response stream")
 
 	processorBackoffConfig = backoff.Config{
 		MinBackoff: 250 * time.Millisecond,
