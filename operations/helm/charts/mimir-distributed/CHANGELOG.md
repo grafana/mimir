@@ -27,6 +27,10 @@ Entries should be ordered as follows:
 
 Entries should include a reference to the Pull Request that introduced the change.
 
+## 6.2.4
+
+* [CHANGE] Upgrade Mimir to [3.2.8](https://github.com/grafana/mimir/releases/tag/mimir-3.2.8) for security and bug fixes. #17906
+
 ## 6.2.3
 
 * [CHANGE] Upgrade Mimir to [3.2.7](https://github.com/grafana/mimir/releases/tag/mimir-3.2.7) for security and bug fixes. #17569
