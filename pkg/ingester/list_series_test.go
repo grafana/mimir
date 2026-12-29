@@ -23,7 +23,7 @@ func listActiveSeries(ctx context.Context, db *userTSDB, matchers []*labels.Matc
 	if err != nil {
 		return nil, fmt.Errorf("error getting index: %w", err)
 	}
-	postings, err := getPostings(ctx, db, idx, matchers, false)
+	postings, err := getPostings(ctx, db.engine(), idx, matchers, false)
 	if err != nil {
 		return nil, err
 	}

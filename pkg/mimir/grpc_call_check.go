@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/grafana/mimir/pkg/api"
+	"github.com/grafana/mimir/pkg/mimirpb"
 )
 
 type pushReceiver interface {
@@ -79,6 +80,9 @@ func (g *grpcInflightMethodLimiter) RPCCallStarting(ctx context.Context, methodN
 		}
 
 		if err != nil {
+			if rpcCallCtxValue == rpcCallIngesterRead {
+				return ctx, wrapReadCheckError(err)
+			}
 			return ctx, status.Error(codes.Unavailable, err.Error())
 		}
 		return context.WithValue(ctx, rpcCallCtxKey, rpcCallCtxValue), nil
@@ -122,13 +126,24 @@ func (g *grpcInflightMethodLimiter) RPCCallProcessing(ctx context.Context, _ str
 			if ing := g.getIngester(); ing != nil {
 				fn, err := ing.PrepareReadRequest(ctx)
 				if err != nil {
-					return nil, status.Error(codes.Unavailable, err.Error())
+					return nil, wrapReadCheckError(err)
 				}
 				return fn, nil
 			}
 		}
 	}
 	return nil, nil
+}
+
+// wrapReadCheckError converts an error returned by an ingester read check into the error returned to the gRPC caller.
+// Errors are reported as Unavailable, except for "too busy" rejections: those keep their status code and details, so the
+// querier can tell them apart from a failure and the query-frontend doesn't retry them, which would only add load to
+// ingesters that are already overloaded.
+func wrapReadCheckError(err error) error {
+	if mimirpb.IsTooBusyError(err) {
+		return err
+	}
+	return status.Error(codes.Unavailable, err.Error())
 }
 
 func (g *grpcInflightMethodLimiter) RPCCallFinished(ctx context.Context) {

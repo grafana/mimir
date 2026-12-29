@@ -16,11 +16,40 @@ import (
 
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware"
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/astmapper"
+	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/planning"
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util/promqlext"
 )
+
+func TestPlannerCanonicalExpressionIsIndependentOfSharding(t *testing.T) {
+	opts := streamingpromql.NewTestEngineOpts()
+	opts.RangeQuerySplittingAndCaching.CaptureCanonicalExpression = true
+	planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	planner.RegisterASTOptimizationPass(NewOptimizationPass(&mockLimits{totalShards: 8}, 0, nil, opts.CommonOpts.Reg, opts.Logger))
+
+	timeRange := types.NewRangeQueryTimeRange(time.Unix(0, 0), time.Unix(3600, 0), time.Minute)
+	for _, tc := range []struct {
+		options      requestoptions.Options
+		shardMatcher string
+	}{
+		{options: requestoptions.Options{ShardingDisabled: true}},
+		{options: requestoptions.Options{TotalShards: 2}, shardMatcher: `__query_shard__="1_of_2"`},
+		{options: requestoptions.Options{TotalShards: 4}, shardMatcher: `__query_shard__="1_of_4"`},
+	} {
+		ctx := requestoptions.ContextWithOptions(user.InjectOrgID(t.Context(), "test-user"), tc.options)
+		plan, err := planner.NewQueryPlan(ctx, "sum(foo)", timeRange, streamingpromql.DefaultLookbackDelta, false, nil, streamingpromql.NoopPlanningObserver{})
+		require.NoError(t, err)
+		if tc.shardMatcher == "" {
+			require.NotContains(t, plan.String(), "__query_shard__")
+		} else {
+			require.Contains(t, plan.String(), tc.shardMatcher)
+		}
+		require.Equal(t, "sum(foo)", plan.Parameters.CanonicalExpression)
+	}
+}
 
 func TestOptimizationPass(t *testing.T) {
 	// Most of the sharding logic is already tested in the query-frontend package, so we don't need to repeat this here.

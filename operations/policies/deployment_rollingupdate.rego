@@ -51,12 +51,6 @@ deny_deployment_rollingupdate[msg] {
 	maxSurge != 0
 }
 
-# for Jsonnet
 is_single_instance_deployment(obj) {
 	obj.spec.template.metadata.labels.name in single_instance_deployments
-}
-
-# for Helm
-is_single_instance_deployment(obj) {
-	obj.spec.template.metadata.labels["app.kubernetes.io/component"] in single_instance_deployments
 }

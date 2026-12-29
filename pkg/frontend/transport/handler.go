@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"runtime/metrics"
@@ -39,6 +40,7 @@ import (
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/util"
 	util_log "github.com/grafana/mimir/pkg/util/log"
+	"github.com/grafana/mimir/pkg/util/retryafter"
 	"github.com/grafana/mimir/pkg/util/rootqueryid"
 )
 
@@ -105,6 +107,7 @@ type HandlerConfig struct {
 	QueryStatsEnabled               bool                   `yaml:"query_stats_enabled" category:"advanced"`
 	QueryStatsMemoryTrackingEnabled bool                   `yaml:"query_stats_memory_tracking_enabled" category:"experimental"`
 	ActiveSeriesWriteTimeout        time.Duration          `yaml:"active_series_write_timeout" category:"experimental"`
+	RetryAfterHeader                retryafter.Config      `yaml:"retry_after_header" category:"experimental"`
 
 	// MaxInflightMetricsEnabled is injected internally from the query-frontend config.
 	MaxInflightMetricsEnabled bool `yaml:"-"`
@@ -117,6 +120,7 @@ func (cfg *HandlerConfig) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&cfg.QueryStatsEnabled, "query-frontend.query-stats-enabled", true, "False to disable query statistics tracking. When enabled, a message with some statistics is logged for every query.")
 	f.BoolVar(&cfg.QueryStatsMemoryTrackingEnabled, "query-frontend.query-stats-memory-tracking-enabled", false, "Include process-wide Go heap and runtime memory snapshots before and after each query in query stats logs and histograms. Requires -query-frontend.query-stats-enabled. These snapshots are not per-query allocations or peak memory usage.")
 	f.DurationVar(&cfg.ActiveSeriesWriteTimeout, "query-frontend.active-series-write-timeout", 5*time.Minute, "Timeout for writing active series responses. 0 means the value from `-server.http-write-timeout` is used.")
+	cfg.RetryAfterHeader.RegisterFlagsWithPrefix("query-frontend.retry-after-header.", f, false, "429 errors when the tenant's query-scheduler queue is full")
 }
 
 // Validate the HandlerConfig.
@@ -134,7 +138,7 @@ func (cfg *HandlerConfig) Validate() error {
 	if len(rejected) > 0 {
 		return fmt.Errorf("-query-frontend.log-query-request-headers must not contain headers that carry credentials or session material: %s", strings.Join(rejected, ", "))
 	}
-	return nil
+	return cfg.RetryAfterHeader.Validate()
 }
 
 // Handler accepts queries and forwards them to RoundTripper. It can wait on in-flight requests and log slow queries,
@@ -346,7 +350,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		writeError(w, apierror.New(apierror.TypeBadData, err.Error()))
+		writeError(w, r, apierror.New(apierror.TypeBadData, err.Error()), f.cfg.RetryAfterHeader)
 		return
 	}
 
@@ -355,7 +359,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = http.NewResponseController(w).SetWriteDeadline(deadline)
 		if err != nil {
 			err := fmt.Errorf("failed to set write deadline for response writer: %w", err)
-			writeError(w, apierror.New(apierror.TypeInternal, err.Error()))
+			writeError(w, r, apierror.New(apierror.TypeInternal, err.Error()), f.cfg.RetryAfterHeader)
 			return
 		}
 		ctx, cancel := context.WithDeadlineCause(r.Context(), deadline,
@@ -369,7 +373,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	queryResponseTime := time.Since(startTime)
 
 	if err != nil {
-		statusCode := writeError(w, err)
+		statusCode := writeError(w, r, err, f.cfg.RetryAfterHeader)
 		f.reportQueryStats(r, params, startTime, queryResponseTime, 0, queryDetails, statusCode, err, memoryBefore, inflightRequestsBefore)
 		return
 	}
@@ -399,6 +403,12 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if len(parts) > 0 {
 		hs.Set(ServiceTimingHeaderName, strings.Join(parts, ", "))
+	}
+
+	// A raw response holds no APIError. It has no RetryHint.
+	// The querymiddleware codec reads a 429 with no Content-Type as a full queue. This branch uses the same rule.
+	if f.cfg.RetryAfterHeader.Enabled && resp.StatusCode == http.StatusTooManyRequests && resp.Header.Get("Content-Type") == "" {
+		hs.Set("Retry-After", f.cfg.RetryAfterHeader.Seconds(r.Header.Get("Retry-Attempt")))
 	}
 
 	w.WriteHeader(resp.StatusCode)
@@ -548,10 +558,10 @@ func (f *Handler) reportQueryStats(
 			estimatedSeriesCount, stats.LoadEstimatedSeriesCount(),
 			encodeTimeSeconds, stats.LoadEncodeTime().Seconds(),
 			remoteExecutionRequestCount, stats.LoadRemoteExecutionRequestCount(),
-			"remoteResponseSeriesCount", stats.LoadRemoteResponseSeriesCount(),
-			"remoteResponseSamplesCount", stats.LoadRemoteResponseSamplesCount(),
-			"remoteResponseSeriesBytes", stats.LoadRemoteResponseSeriesBytes(),
-			"remoteResponseSamplesBytes", stats.LoadRemoteResponseSamplesBytes(),
+			"remote_response_series_count", stats.LoadRemoteResponseSeriesCount(),
+			"remote_response_samples_count", stats.LoadRemoteResponseSamplesCount(),
+			"remote_response_series_bytes", stats.LoadRemoteResponseSeriesBytes(),
+			"remote_response_samples_bytes", stats.LoadRemoteResponseSamplesBytes(),
 			"samples_processed", samplesProcessed,
 		)
 	}
@@ -816,7 +826,8 @@ func (f *Handler) formatRequestHeaders(header *http.Header) (fields []any) {
 }
 
 // writeError writes the error response to http.ResponseWriter, and returns the response HTTP status code.
-func writeError(w http.ResponseWriter, err error) int {
+// If retryCfg.Enabled is true and err has a RetryHint, writeError also sets the Retry-After header.
+func writeError(w http.ResponseWriter, r *http.Request, err error, retryCfg retryafter.Config) int {
 	switch {
 	case errors.Is(err, context.Canceled):
 		err = errCanceled
@@ -843,6 +854,14 @@ func writeError(w http.ResponseWriter, err error) int {
 	// If we've been able to get the HTTP response from the error, then we send
 	// it with the right status code and response body content.
 	if resFound {
+		if retryCfg.Enabled {
+			switch hint := apierror.RetryHintFromError(err).(type) {
+			case apierror.RetryAfterWait:
+				w.Header().Set("Retry-After", strconv.FormatInt(int64(math.Ceil(hint.Wait.Seconds())), 10))
+			case apierror.RetryAfterFromConfig:
+				w.Header().Set("Retry-After", retryCfg.Seconds(r.Header.Get("Retry-Attempt")))
+			}
+		}
 		_ = httpgrpc.WriteResponse(w, res)
 		return int(res.Code)
 	}
