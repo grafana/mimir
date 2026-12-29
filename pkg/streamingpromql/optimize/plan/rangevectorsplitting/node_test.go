@@ -201,6 +201,48 @@ func TestMaterializer_computeRanges(t *testing.T) {
 		require.Empty(t, notApplied)
 		require.Equal(t, []Range{
 			{Start: 1 * hourInMs, End: 2*hourInMs - 1, Cacheable: false},
+			{Start: 2*hourInMs - 1, End: 4*hourInMs - 1, Cacheable: true, CacheTTL: time.Hour - time.Millisecond + cacheTTLGracePeriod},
+			{Start: 4*hourInMs - 1, End: 6*hourInMs - 1, Cacheable: true, CacheTTL: 3*time.Hour - time.Millisecond + cacheTTLGracePeriod},
+			{Start: 6*hourInMs - 1, End: 6 * hourInMs, Cacheable: false},
+		}, ranges)
+	})
+
+	t.Run("offset does not change how long blocks stay usable", func(t *testing.T) {
+		m := newMaterializer(0)
+		// Same window as a 5h range evaluated at 6h without an offset.
+		ranges, notApplied, err := m.computeRanges(t.Context(), inner(5*time.Hour, time.Hour), instantAt(7*hourInMs), 0, false)
+		require.NoError(t, err)
+		require.Empty(t, notApplied)
+		require.Equal(t, []Range{
+			{Start: 1 * hourInMs, End: 2*hourInMs - 1, Cacheable: false},
+			{Start: 2*hourInMs - 1, End: 4*hourInMs - 1, Cacheable: true, CacheTTL: time.Hour - time.Millisecond + cacheTTLGracePeriod},
+			{Start: 4*hourInMs - 1, End: 6*hourInMs - 1, Cacheable: true, CacheTTL: 3*time.Hour - time.Millisecond + cacheTTLGracePeriod},
+			{Start: 6*hourInMs - 1, End: 6 * hourInMs, Cacheable: false},
+		}, ranges)
+	})
+
+	t.Run("block starting exactly at the window start only gets the grace period", func(t *testing.T) {
+		m := newMaterializer(0)
+		ranges, notApplied, err := m.computeRanges(t.Context(), inner(4*time.Hour, 0), instantAt(6*hourInMs-1), 0, false)
+		require.NoError(t, err)
+		require.Empty(t, notApplied)
+		require.Equal(t, []Range{
+			{Start: 2*hourInMs - 1, End: 4*hourInMs - 1, Cacheable: true, CacheTTL: cacheTTLGracePeriod},
+			{Start: 4*hourInMs - 1, End: 6*hourInMs - 1, Cacheable: true, CacheTTL: 2*time.Hour + cacheTTLGracePeriod},
+		}, ranges)
+	})
+
+	t.Run("fixed @ timestamp leaves the TTL unset", func(t *testing.T) {
+		m := newMaterializer(0)
+		selector := inner(5*time.Hour, 0)
+		selectorTimestamp := timestamp.Time(6 * hourInMs)
+		selector.Timestamp = &selectorTimestamp
+
+		ranges, notApplied, err := m.computeRanges(t.Context(), selector, instantAt(50*hourInMs), 0, false)
+		require.NoError(t, err)
+		require.Empty(t, notApplied)
+		require.Equal(t, []Range{
+			{Start: 1 * hourInMs, End: 2*hourInMs - 1, Cacheable: false},
 			{Start: 2*hourInMs - 1, End: 4*hourInMs - 1, Cacheable: true},
 			{Start: 4*hourInMs - 1, End: 6*hourInMs - 1, Cacheable: true},
 			{Start: 6*hourInMs - 1, End: 6 * hourInMs, Cacheable: false},
@@ -267,8 +309,8 @@ func TestMaterializer_computeRanges(t *testing.T) {
 		require.Empty(t, notApplied)
 		require.Equal(t, []Range{
 			{Start: 1 * hourInMs, End: 2*hourInMs - 1, Cacheable: false},
-			{Start: 2*hourInMs - 1, End: 4*hourInMs - 1, Cacheable: true},
-			{Start: 4*hourInMs - 1, End: 6*hourInMs - 1, Cacheable: true},
+			{Start: 2*hourInMs - 1, End: 4*hourInMs - 1, Cacheable: true, CacheTTL: time.Hour - time.Millisecond + cacheTTLGracePeriod},
+			{Start: 4*hourInMs - 1, End: 6*hourInMs - 1, Cacheable: true, CacheTTL: 3*time.Hour - time.Millisecond + cacheTTLGracePeriod},
 			{Start: 6*hourInMs - 1, End: 6 * hourInMs, Cacheable: false},
 		}, ranges)
 	})
@@ -283,8 +325,8 @@ func TestMaterializer_computeRanges(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []Range{
 			{Start: 1 * hourInMs, End: 2*hourInMs - 1, Cacheable: false},
-			{Start: 2*hourInMs - 1, End: 4*hourInMs - 1, Cacheable: true},
-			{Start: 4*hourInMs - 1, End: 6*hourInMs - 1, Cacheable: true},
+			{Start: 2*hourInMs - 1, End: 4*hourInMs - 1, Cacheable: true, CacheTTL: time.Hour - time.Millisecond + cacheTTLGracePeriod},
+			{Start: 4*hourInMs - 1, End: 6*hourInMs - 1, Cacheable: true, CacheTTL: 3*time.Hour - time.Millisecond + cacheTTLGracePeriod},
 			{Start: 6*hourInMs - 1, End: 6 * hourInMs, Cacheable: false},
 		}, ranges)
 	})

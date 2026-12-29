@@ -51,8 +51,8 @@ func TestCacheGetMulti(t *testing.T) {
 	undecodable := GetRange{Start: 300, End: 400}
 	collision := GetRange{Start: 400, End: 500}
 
-	require.NoError(t, c.Set(ctx, testFunction, inner, hit1.Start, hit1.End, nil, querierpb.Annotations{}, []int{1, 2}, types.EncodedOperatorEvaluationStats{}, 2, &CacheStats{}))
-	require.NoError(t, c.Set(ctx, testFunction, inner, hit2.Start, hit2.End, nil, querierpb.Annotations{}, []int{3}, types.EncodedOperatorEvaluationStats{}, 1, &CacheStats{}))
+	require.NoError(t, c.Set(ctx, testFunction, inner, hit1.Start, hit1.End, 0, nil, querierpb.Annotations{}, []int{1, 2}, types.EncodedOperatorEvaluationStats{}, 2, &CacheStats{}))
+	require.NoError(t, c.Set(ctx, testFunction, inner, hit2.Start, hit2.End, 0, nil, querierpb.Annotations{}, []int{3}, types.EncodedOperatorEvaluationStats{}, 1, &CacheStats{}))
 
 	// Store bytes that don't decode as a CachedSeries
 	undecodableKey, err := TestGenerateHashedCacheKey(ctx, keyGenerator, testFunction, inner, undecodable.Start, undecodable.End)
@@ -127,7 +127,7 @@ func TestCacheIsolatesTenants(t *testing.T) {
 	inner := []byte("inner")
 	ranges := []GetRange{{Start: 0, End: 100}}
 
-	require.NoError(t, c.Set(ctx, function, inner, ranges[0].Start, ranges[0].End, nil, querierpb.Annotations{}, []int{1}, types.EncodedOperatorEvaluationStats{}, 1, &CacheStats{}))
+	require.NoError(t, c.Set(ctx, function, inner, ranges[0].Start, ranges[0].End, 0, nil, querierpb.Annotations{}, []int{1}, types.EncodedOperatorEvaluationStats{}, 1, &CacheStats{}))
 
 	results, err := c.GetMulti(ctx, function, inner, ranges, &CacheStats{})
 	require.NoError(t, err)
@@ -137,4 +137,33 @@ func TestCacheIsolatesTenants(t *testing.T) {
 	results, err = c.GetMulti(ctx, function, inner, ranges, &CacheStats{})
 	require.NoError(t, err)
 	require.False(t, results[0].Found, "entry written under one prefix must not be visible under another prefix")
+}
+
+func TestCacheSet_TTL(t *testing.T) {
+	testCases := map[string]struct {
+		ttl      time.Duration
+		expected time.Duration
+	}{
+		"shorter than the tenant's TTL": {ttl: 20 * time.Minute, expected: 20 * time.Minute},
+		"longer than the tenant's TTL":  {ttl: 2 * time.Hour, expected: time.Hour},
+		"not set":                       {ttl: 0, expected: time.Hour},
+		"negative":                      {ttl: -time.Minute, expected: time.Hour},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			backend := caching.NewInMemoryCache()
+			keyGenerator := caching.NewCacheKeyGenerator(nil, caching.StaticPrefixGenerator("tenant-a:"), false)
+			factory := NewCacheFactoryWithBackend(backend, testTTLProvider{}, keyGenerator, prometheus.NewRegistry(), log.NewNopLogger())
+			c := NewCache[int](factory, testCodec{})
+			ctx := user.InjectOrgID(t.Context(), "tenant-a")
+
+			require.NoError(t, c.Set(ctx, testFunction, []byte("inner"), 0, 100, tc.ttl, nil, querierpb.Annotations{}, []int{1}, types.EncodedOperatorEvaluationStats{}, 1, &CacheStats{}))
+
+			key, err := TestGenerateHashedCacheKey(ctx, keyGenerator, testFunction, []byte("inner"), 0, 100)
+			require.NoError(t, err)
+			require.Contains(t, backend.Entries, key)
+			require.Equal(t, tc.expected, backend.Entries[key].TTL)
+		})
+	}
 }
