@@ -29,7 +29,7 @@ Entries should include a reference to the Pull Request that introduced the chang
 
 ## 6.2.4
 
-* [CHANGE] Upgrade Mimir to [3.2.8](https://github.com/grafana/mimir/releases/tag/mimir-3.2.8) for security and bug fixes. #TODO
+* [CHANGE] Upgrade Mimir to [3.2.8](https://github.com/grafana/mimir/releases/tag/mimir-3.2.8) for security and bug fixes. #17906
 
 ## 6.2.3
 
