@@ -1,6 +1,6 @@
 # Changelog
 
-## main / unreleased
+## 3.2.8
 
 ### Grafana Mimir
 
