@@ -667,13 +667,13 @@ func (i *Ingester) pushSamplesToAppender(
 		// To find out if any sample was added to this series, we keep old value.
 		oldSucceededSamplesCount := stats.succeededSamplesCount
 
-		// A zero sample is only appended if its start timestamp is after the previous sample of the series in
+		// A zero sample is only appended if its start timestamp is after all previous samples of the series in
 		// this request, otherwise it would duplicate the zero sample of a repeated start timestamp, or conflict
-		// with the previous sample, which is only detected and counted as discarded on commit.
+		// with a previous sample.
 		// TODO(krajorama): Series mixing float and histogram samples are intentionally not handled, because they
 		// are not compliant with the Remote Write 2.0 specification. We are considering rejecting such input.
 		// See https://github.com/grafana/mimir/pull/17777.
-		var previousTimestamp int64
+		var highestPreviousTimestamp int64
 
 		for _, s := range ts.Samples {
 			var err error
@@ -688,7 +688,7 @@ func (i *Ingester) pushSamplesToAppender(
 			}
 
 			startTimestamp := mimirpb.StartTimestamp(s.StartTimestamp, ts.CreatedTimestamp)
-			if startTimestampStrategy == validation.StartTimestampStrategyZeroSample && startTimestamp > previousTimestamp && startTimestamp < s.TimestampMs {
+			if startTimestampStrategy == validation.StartTimestampStrategyZeroSample && startTimestamp > highestPreviousTimestamp && startTimestamp < s.TimestampMs {
 				if ref != 0 {
 					_, err = app.Append(ref, copiedLabels, 0, startTimestamp, 0, nil, nil, zeroSampleOptions)
 				} else {
@@ -708,7 +708,7 @@ func (i *Ingester) pushSamplesToAppender(
 					errProcessor.ProcessErr(err, startTimestamp, ts.Labels)
 				}
 			}
-			previousTimestamp = s.TimestampMs
+			highestPreviousTimestamp = max(highestPreviousTimestamp, s.TimestampMs)
 			if startTimestampStrategy != validation.StartTimestampStrategyStore {
 				startTimestamp = 0
 			}
@@ -763,7 +763,7 @@ func (i *Ingester) pushSamplesToAppender(
 				}
 
 				startTimestamp := mimirpb.StartTimestamp(h.StartTimestamp, ts.CreatedTimestamp)
-				if startTimestampStrategy == validation.StartTimestampStrategyZeroSample && startTimestamp > previousTimestamp && startTimestamp < h.Timestamp {
+				if startTimestampStrategy == validation.StartTimestampStrategyZeroSample && startTimestamp > highestPreviousTimestamp && startTimestamp < h.Timestamp {
 					zih, zfh := mimir_tsdb.ZeroHistogramFor(ih, fh)
 					if ref != 0 {
 						_, err = app.Append(ref, copiedLabels, 0, startTimestamp, 0, zih, zfh, zeroSampleOptions)
@@ -784,7 +784,7 @@ func (i *Ingester) pushSamplesToAppender(
 						errProcessor.ProcessErr(err, startTimestamp, ts.Labels)
 					}
 				}
-				previousTimestamp = h.Timestamp
+				highestPreviousTimestamp = max(highestPreviousTimestamp, h.Timestamp)
 				if startTimestampStrategy != validation.StartTimestampStrategyStore {
 					startTimestamp = 0
 				}

@@ -977,6 +977,7 @@ func TestBuilderCreatedTimestamp(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
+		users           []string             // Defaults to all users.
 		input           []mimirpb.TimeSeries // We'll generate the Labels, just set the samples and created timestamp.
 		expectSamples   []test.Sample
 		expectDiscarded int
@@ -1187,6 +1188,28 @@ func TestBuilderCreatedTimestamp(t *testing.T) {
 				{TS: lastEnd + 700, Val: 4},
 			},
 		},
+		"float samples with a start timestamp before an earlier sample with a higher timestamp": {
+			// The out-of-order samples are only ingested with the out-of-order window enabled.
+			users: []string{user2},
+			input: []mimirpb.TimeSeries{
+				{
+					Samples: []mimirpb.Sample{
+						{TimestampMs: lastEnd + 200, Value: 1, StartTimestamp: lastEnd + 100},
+						{TimestampMs: lastEnd + 400, Value: 3, StartTimestamp: lastEnd + 100},
+						{TimestampMs: lastEnd + 300, Value: 2, StartTimestamp: lastEnd + 100},
+						// The zero sample at lastEnd+350 would go to the out-of-order head, because of the sample at lastEnd+400.
+						{TimestampMs: lastEnd + 500, Value: 4, StartTimestamp: lastEnd + 350},
+					},
+				},
+			},
+			expectSamples: []test.Sample{
+				{TS: lastEnd + 100, Val: 0},
+				{TS: lastEnd + 200, Val: 1},
+				{TS: lastEnd + 300, Val: 2},
+				{TS: lastEnd + 400, Val: 3},
+				{TS: lastEnd + 500, Val: 4},
+			},
+		},
 		"histogram samples with multiple per-sample start timestamps": {
 			input: []mimirpb.TimeSeries{
 				{
@@ -1253,7 +1276,11 @@ func TestBuilderCreatedTimestamp(t *testing.T) {
 	tcNumber := 0
 	discarded := 0
 	for name, tc := range testCases {
-		for _, userID := range []string{user1, user2, user3, user4} {
+		users := tc.users
+		if len(users) == 0 {
+			users = []string{user1, user2, user3, user4}
+		}
+		for _, userID := range users {
 			for _, mode := range startTimestampModes {
 				tcName := fmt.Sprintf("number=%d tc=%s user=%s start_timestamp=%s", tcNumber, name, userID, mode.name)
 				t.Run(tcName, func(t *testing.T) {
