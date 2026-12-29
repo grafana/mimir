@@ -259,7 +259,7 @@ func (e *Engine) newQueryFromPlanner(ctx context.Context, queryable storage.Quer
 		}
 		// Only set the override when it's enabled, so that plans of tenants without it stay unchanged.
 		if tenantDefault {
-			useStartTimestamps = &tenantDefault
+			useStartTimestamps = new(true)
 		}
 	}
 

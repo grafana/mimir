@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestStartTimestampsMiddleware checks that a query without an override uses start timestamps only if all of its
+// tenants enable them by default, and that an explicit override always wins.
 func TestStartTimestampsMiddleware(t *testing.T) {
 	limits := multiTenantMockLimits{byTenant: map[string]mockLimits{
 		"enabled-1": {useStartTimestamps: true},

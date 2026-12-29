@@ -546,7 +546,7 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	_ = l.QueryIngestersWithin.Set("13h")
 	f.Var(&l.QueryIngestersWithin, QueryIngestersWithinFlag, "Maximum lookback beyond which queries are not sent to ingester. 0 means all queries are sent to ingester.")
 	f.BoolVar(&l.EnableDelayedNameRemoval, EnableDelayedNameRemovalFlag, false, "Enable the experimental Prometheus feature for delayed name removal within MQE, which only works if remote execution and running sharding within MQE is enabled.")
-	f.BoolVar(&l.UseStartTimestamps, UseStartTimestampsFlag, false, "Use the start timestamps of samples in PromQL functions, equivalent to the Prometheus use-start-timestamps feature flag. The X-Prometheus-Use-Start-Timestamps header overrides it per query.")
+	f.BoolVar(&l.UseStartTimestamps, UseStartTimestampsFlag, false, "Use the start timestamps of samples in PromQL functions, equivalent to the Prometheus use-start-timestamps feature flag. A query over multiple tenants only uses start timestamps by default if all of them enable it. The X-Prometheus-Use-Start-Timestamps header overrides it per query.")
 
 	_ = l.RulerEvaluationDelay.Set("1m")
 	f.Var(&l.RulerEvaluationDelay, "ruler.evaluation-delay-duration", "Duration to delay the evaluation of rules to ensure the underlying metrics have been pushed.")

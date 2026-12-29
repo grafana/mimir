@@ -78,14 +78,13 @@ func (e *prometheusEngine) resolveStartTimestamps(ctx context.Context, opts prom
 
 // withUseStartTimestamps returns a copy of opts with start timestamps enabled, keeping per-query cost overrides.
 func withUseStartTimestamps(opts promql.QueryOpts) promql.QueryOpts {
-	enabled := true
 	if opts == nil {
-		return promql.NewPrometheusQueryOpts(false, 0, &enabled)
+		return promql.NewPrometheusQueryOpts(false, 0, new(true))
 	}
 	if costOpts, ok := opts.(promql.QueryCostOpts); ok {
-		return promql.NewPrometheusQueryOptsWithLimits(opts.EnablePerStepStats(), opts.LookbackDelta(), costOpts.MaxSeries(), costOpts.MaxSamplesRead(), costOpts.MaxQueryDuration(), &enabled)
+		return promql.NewPrometheusQueryOptsWithLimits(opts.EnablePerStepStats(), opts.LookbackDelta(), costOpts.MaxSeries(), costOpts.MaxSamplesRead(), costOpts.MaxQueryDuration(), new(true))
 	}
-	return promql.NewPrometheusQueryOpts(opts.EnablePerStepStats(), opts.LookbackDelta(), &enabled)
+	return promql.NewPrometheusQueryOpts(opts.EnablePerStepStats(), opts.LookbackDelta(), new(true))
 }
 
 type startTimestampQuery struct {

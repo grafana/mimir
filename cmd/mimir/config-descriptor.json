@@ -6511,7 +6511,7 @@
           "kind": "field",
           "name": "use_start_timestamps",
           "required": false,
-          "desc": "Use the start timestamps of samples in PromQL functions, equivalent to the Prometheus use-start-timestamps feature flag. The X-Prometheus-Use-Start-Timestamps header overrides it per query.",
+          "desc": "Use the start timestamps of samples in PromQL functions, equivalent to the Prometheus use-start-timestamps feature flag. A query over multiple tenants only uses start timestamps by default if all of them enable it. The X-Prometheus-Use-Start-Timestamps header overrides it per query.",
           "fieldValue": null,
           "fieldDefaultValue": false,
           "fieldFlag": "querier.use-start-timestamps",
