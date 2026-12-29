@@ -7,10 +7,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -203,39 +206,70 @@ func TestSampleTracker_extendsOverflow(t *testing.T) {
 }
 
 func TestSampleTracker_Concurrency(t *testing.T) {
-	// Disabled due to spurious failures. See https://github.com/grafana/mimir/issues/10482
-	t.Skip()
-
 	m, _, costAttributionReg := newTestManager()
 	cst := m.SampleTracker("user1")
-	st := m.sampleTrackers.trackerByName("user1", costattributionmodel.DefaultTrackerName)
+	st := getSampleTracker(m, "user1")
 
+	record := func(i int) {
+		now := time.Unix(int64(i), 0)
+		req := createRequest([]series{{LabelValues: []string{"team", fmt.Sprint(i)}, SamplesCount: 1}})
+		cst.IncrementReceivedSamples(req, now)
+		cst.IncrementDiscardedSamples(req.Timeseries[0].Labels, 1, "sample-out-of-order", now)
+	}
+
+	// Fill the tracker first so both increments for every new team go to overflow.
+	for i := range st.maxCardinality {
+		record(i)
+	}
 	var wg sync.WaitGroup
-	var i int64
-	for i = 0; i < 100; i++ {
-		wg.Add(1)
-		go func(i int64) {
-			defer wg.Done()
-			cst.IncrementReceivedSamples(createRequest([]series{{LabelValues: []string{"team", string(rune('A' + (i % 26)))}, SamplesCount: 1}}), time.Unix(i, 0))
-			cst.IncrementDiscardedSamples([]mimirpb.LabelAdapter{{Name: "team", Value: string(rune('A' + (i % 26)))}}, 1, "sample-out-of-order", time.Unix(i, 0))
-		}(i)
+	for i := st.maxCardinality; i < 100; i++ {
+		wg.Go(func() { record(i) })
 	}
 	wg.Wait()
 
-	assert.True(t, len(st.observed) > 0, "Observed set should not be empty after concurrent updates")
-	assert.LessOrEqual(t, len(st.observed), st.maxCardinality, "Observed count should not exceed max cardinality")
-	assert.NotEqual(t, st.overflowSince.IsZero(), "Expected state to be Overflow")
+	assert.Len(t, st.observed, st.maxCardinality)
+	assert.False(t, st.overflowSince.IsZero())
 
 	expectedMetrics := `
 	# HELP cortex_discarded_attributed_samples_total The total number of samples that were discarded per attribution.
-    # TYPE cortex_discarded_attributed_samples_total counter
-    cortex_discarded_attributed_samples_total{reason="__overflow__",team="__overflow__",tenant="user1",tracker="cost-attribution"} 95
-    # HELP cortex_distributor_received_attributed_samples_total The total number of samples that were received per attribution.
-    # TYPE cortex_distributor_received_attributed_samples_total counter
-	cortex_distributor_received_attributed_samples_total{team="__overflow__",tenant="user1",tracker="cost-attribution"} 95
-
+	# TYPE cortex_discarded_attributed_samples_total counter
+	cortex_discarded_attributed_samples_total{my_team="__overflow__",reason="__overflow__",tenant="user1",tracker="cost-attribution"} 95
+	# HELP cortex_distributor_received_attributed_samples_total The total number of samples that were received per attribution.
+	# TYPE cortex_distributor_received_attributed_samples_total counter
+	cortex_distributor_received_attributed_samples_total{my_team="__overflow__",tenant="user1",tracker="cost-attribution"} 95
 `
 	assert.NoError(t, testutil.GatherAndCompare(costAttributionReg, strings.NewReader(expectedMetrics), "cortex_distributor_received_attributed_samples_total", "cortex_discarded_attributed_samples_total"))
+}
+
+func TestSampleTracker_CollectDuringOverflowRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _, _ := newTestManager()
+		st := m.SampleTracker("user7")
+		now := time.Now()
+		for _, team := range []string{"a", "b", "c"} {
+			req := createRequest([]series{{LabelValues: []string{"team", team}, SamplesCount: 3}})
+			st.IncrementReceivedSamples(req, now)
+			st.IncrementDiscardedSamples(req.Timeseries[0].Labels, 2, "sample-out-of-order", now)
+		}
+
+		// Let the scrape block on its first send, then recover from overflow.
+		out := make(chan prometheus.Metric)
+		go func() {
+			m.collectCostAttribution(out)
+			close(out)
+		}()
+		synctest.Wait()
+		m.purgeInactiveAttributionsUntil(now.Add(testAttributionCooldown + time.Minute))
+
+		var counts []float64
+		for metric := range out {
+			var sample dto.Metric
+			require.NoError(t, metric.Write(&sample))
+			counts = append(counts, sample.GetCounter().GetValue())
+		}
+		require.Nil(t, getSampleTracker(m, "user7"))
+		require.ElementsMatch(t, []float64{3, 2}, counts)
+	})
 }
 
 func BenchmarkSampleTracker_IncrementReceivedSamples(b *testing.B) {
