@@ -570,7 +570,6 @@ func TestIngester_Push(t *testing.T) {
 		logMixedSeries            bool
 		errorSampleRate           int64
 		expectedLogs              []string
-		startTimestampStrategy    validation.StartTimestampStrategy
 	}{
 		"should succeed on valid series and metadata": {
 			reqs: []*mimirpb.WriteRequest{
@@ -3989,174 +3988,6 @@ func TestIngester_Push(t *testing.T) {
 				cortex_ingester_tsdb_out_of_order_samples_appended_total{user="test"} 0
 			`,
 		},
-		"should not ingest created timestamp with ignore start timestamp strategy": {
-			startTimestampStrategy: validation.StartTimestampStrategyIgnore,
-			allowOOO:               true,
-			nativeHistograms:       true,
-			reqs: []*mimirpb.WriteRequest{
-				{
-					Timeseries: []mimirpb.PreallocTimeseries{
-						{
-							TimeSeries: &mimirpb.TimeSeries{
-								Labels: []mimirpb.LabelAdapter{metricLabelAdapters[0]}, // Cannot reuse test slice var because it is cleared and returned to the pool
-								Samples: []mimirpb.Sample{
-									{Value: 1, TimestampMs: 600},
-								},
-								CreatedTimestamp: 500,
-							},
-						},
-					},
-				},
-				{
-					Timeseries: []mimirpb.PreallocTimeseries{
-						{
-							TimeSeries: &mimirpb.TimeSeries{
-								Labels: []mimirpb.LabelAdapter{metricLabelAdapters[0]}, // Cannot reuse test slice var because it is cleared and returned to the pool
-								Histograms: []mimirpb.Histogram{
-									mimirpb.FromHistogramToHistogramProto(800, util_test.GenerateTestHistogram(1)),
-								},
-								CreatedTimestamp: 700,
-							},
-						},
-					},
-				},
-			},
-			expectedErr: nil,
-			expectedIngested: model.Matrix{
-				&model.SampleStream{
-					Metric: metricLabelSet,
-					Values: []model.SamplePair{
-						{Value: 1, Timestamp: model.Time(600)},
-					},
-					Histograms: []model.SampleHistogramPair{
-						{Histogram: mimirpb.FromHistogramToPromHistogram(util_test.GenerateTestHistogram(1)), Timestamp: model.Time(800)},
-					},
-				},
-			},
-			additionalMetrics: []string{"cortex_ingester_tsdb_out_of_order_samples_appended_total"},
-			expectedMetrics: `
-				# HELP cortex_ingester_active_native_histogram_buckets Number of currently active native histogram buckets per user.
-				# TYPE cortex_ingester_active_native_histogram_buckets gauge
-				cortex_ingester_active_native_histogram_buckets{user="test"} 8
-				# HELP cortex_ingester_active_native_histogram_series Number of currently active native histogram series per user.
-				# TYPE cortex_ingester_active_native_histogram_series gauge
-				cortex_ingester_active_native_histogram_series{user="test"} 1
-				# HELP cortex_ingester_active_series Number of currently active series per user.
-				# TYPE cortex_ingester_active_series gauge
-				cortex_ingester_active_series{user="test"} 1
-				# HELP cortex_ingester_ingested_samples_failures_total The total number of samples that errored on ingestion per user.
-				# TYPE cortex_ingester_ingested_samples_failures_total counter
-				cortex_ingester_ingested_samples_failures_total{user="test"} 0
-				# HELP cortex_ingester_ingested_samples_total The total number of samples ingested per user.
-				# TYPE cortex_ingester_ingested_samples_total counter
-				cortex_ingester_ingested_samples_total{user="test"} 2
-				# HELP cortex_ingester_memory_series The current number of series in memory.
-				# TYPE cortex_ingester_memory_series gauge
-				cortex_ingester_memory_series 1
-				# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
-				# TYPE cortex_ingester_memory_series_created_total counter
-				cortex_ingester_memory_series_created_total{user="test"} 1
-				# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
-				# TYPE cortex_ingester_memory_series_removed_total counter
-				cortex_ingester_memory_series_removed_total{user="test"} 0
-				# HELP cortex_ingester_memory_users The current number of users in memory.
-				# TYPE cortex_ingester_memory_users gauge
-				cortex_ingester_memory_users 1
-				# HELP cortex_ingester_tsdb_head_max_timestamp_seconds Maximum timestamp of the head block across all tenants.
-				# TYPE cortex_ingester_tsdb_head_max_timestamp_seconds gauge
-				cortex_ingester_tsdb_head_max_timestamp_seconds 0.8
-				# HELP cortex_ingester_tsdb_head_min_timestamp_seconds Minimum timestamp of the head block across all tenants.
-				# TYPE cortex_ingester_tsdb_head_min_timestamp_seconds gauge
-				cortex_ingester_tsdb_head_min_timestamp_seconds 0.6
-				# HELP cortex_ingester_tsdb_out_of_order_samples_appended_total Total number of out-of-order samples appended.
-				# TYPE cortex_ingester_tsdb_out_of_order_samples_appended_total counter
-				cortex_ingester_tsdb_out_of_order_samples_appended_total{user="test"} 0
-			`,
-		},
-		"should not ingest created timestamp with store start timestamp strategy": {
-			startTimestampStrategy: validation.StartTimestampStrategyStore,
-			allowOOO:               true,
-			nativeHistograms:       true,
-			reqs: []*mimirpb.WriteRequest{
-				{
-					Timeseries: []mimirpb.PreallocTimeseries{
-						{
-							TimeSeries: &mimirpb.TimeSeries{
-								Labels: []mimirpb.LabelAdapter{metricLabelAdapters[0]}, // Cannot reuse test slice var because it is cleared and returned to the pool
-								Samples: []mimirpb.Sample{
-									{Value: 1, TimestampMs: 600},
-								},
-								CreatedTimestamp: 500,
-							},
-						},
-					},
-				},
-				{
-					Timeseries: []mimirpb.PreallocTimeseries{
-						{
-							TimeSeries: &mimirpb.TimeSeries{
-								Labels: []mimirpb.LabelAdapter{metricLabelAdapters[0]}, // Cannot reuse test slice var because it is cleared and returned to the pool
-								Histograms: []mimirpb.Histogram{
-									mimirpb.FromHistogramToHistogramProto(800, util_test.GenerateTestHistogram(1)),
-								},
-								CreatedTimestamp: 700,
-							},
-						},
-					},
-				},
-			},
-			expectedErr: nil,
-			expectedIngested: model.Matrix{
-				&model.SampleStream{
-					Metric: metricLabelSet,
-					Values: []model.SamplePair{
-						{Value: 1, Timestamp: model.Time(600)},
-					},
-					Histograms: []model.SampleHistogramPair{
-						{Histogram: mimirpb.FromHistogramToPromHistogram(util_test.GenerateTestHistogram(1)), Timestamp: model.Time(800)},
-					},
-				},
-			},
-			additionalMetrics: []string{"cortex_ingester_tsdb_out_of_order_samples_appended_total"},
-			expectedMetrics: `
-				# HELP cortex_ingester_active_native_histogram_buckets Number of currently active native histogram buckets per user.
-				# TYPE cortex_ingester_active_native_histogram_buckets gauge
-				cortex_ingester_active_native_histogram_buckets{user="test"} 8
-				# HELP cortex_ingester_active_native_histogram_series Number of currently active native histogram series per user.
-				# TYPE cortex_ingester_active_native_histogram_series gauge
-				cortex_ingester_active_native_histogram_series{user="test"} 1
-				# HELP cortex_ingester_active_series Number of currently active series per user.
-				# TYPE cortex_ingester_active_series gauge
-				cortex_ingester_active_series{user="test"} 1
-				# HELP cortex_ingester_ingested_samples_failures_total The total number of samples that errored on ingestion per user.
-				# TYPE cortex_ingester_ingested_samples_failures_total counter
-				cortex_ingester_ingested_samples_failures_total{user="test"} 0
-				# HELP cortex_ingester_ingested_samples_total The total number of samples ingested per user.
-				# TYPE cortex_ingester_ingested_samples_total counter
-				cortex_ingester_ingested_samples_total{user="test"} 2
-				# HELP cortex_ingester_memory_series The current number of series in memory.
-				# TYPE cortex_ingester_memory_series gauge
-				cortex_ingester_memory_series 1
-				# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
-				# TYPE cortex_ingester_memory_series_created_total counter
-				cortex_ingester_memory_series_created_total{user="test"} 1
-				# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
-				# TYPE cortex_ingester_memory_series_removed_total counter
-				cortex_ingester_memory_series_removed_total{user="test"} 0
-				# HELP cortex_ingester_memory_users The current number of users in memory.
-				# TYPE cortex_ingester_memory_users gauge
-				cortex_ingester_memory_users 1
-				# HELP cortex_ingester_tsdb_head_max_timestamp_seconds Maximum timestamp of the head block across all tenants.
-				# TYPE cortex_ingester_tsdb_head_max_timestamp_seconds gauge
-				cortex_ingester_tsdb_head_max_timestamp_seconds 0.8
-				# HELP cortex_ingester_tsdb_head_min_timestamp_seconds Minimum timestamp of the head block across all tenants.
-				# TYPE cortex_ingester_tsdb_head_min_timestamp_seconds gauge
-				cortex_ingester_tsdb_head_min_timestamp_seconds 0.6
-				# HELP cortex_ingester_tsdb_out_of_order_samples_appended_total Total number of out-of-order samples appended.
-				# TYPE cortex_ingester_tsdb_out_of_order_samples_appended_total counter
-				cortex_ingester_tsdb_out_of_order_samples_appended_total{user="test"} 0
-			`,
-		},
 		"should ingest per-sample start timestamp with correct type": {
 			allowOOO:         true,
 			nativeHistograms: true,
@@ -5160,7 +4991,6 @@ func TestIngester_Push(t *testing.T) {
 			limits.NativeHistogramsIngestionEnabled = testData.nativeHistograms
 			limits.IgnoreOOOExemplars = testData.ignoreOOOExemplars
 			limits.PastGracePeriod = model.Duration(testData.pastGracePeriod)
-			limits.StartTimestampStrategy = testData.startTimestampStrategy
 			var oooTimeWindow int64
 			if testData.allowOOO {
 				oooTimeWindow = int64(1 * time.Hour.Seconds())
@@ -13778,9 +13608,9 @@ func testIngesterXOR2Encoding(t *testing.T, xor2Enabled bool) {
 	verifyChunkSample(t, expectedChunkEnc, chunks[0].Data, ts, 42)
 }
 
-// TestIngester_PushCreatedTimestampXOR2Encoding covers how each start timestamp strategy writes a created timestamp
-// to XOR2 chunks. Only the store strategy stores start timestamps: ingesting a created timestamp as a zero sample
-// mustn't, because that would switch the chunks to the costlier per-sample start timestamp encoding.
+// TestIngester_PushCreatedTimestampXOR2Encoding covers how each start timestamp strategy writes series and per-sample
+// start timestamps to XOR2 chunks. Only the store strategy stores start timestamps: ingesting a start timestamp as a
+// zero sample mustn't, because that would switch the chunks to the costlier per-sample start timestamp encoding.
 func TestIngester_PushCreatedTimestampXOR2Encoding(t *testing.T) {
 	const (
 		metricName       = "testmetric_xor2_created_timestamp"
@@ -13792,21 +13622,63 @@ func TestIngester_PushCreatedTimestampXOR2Encoding(t *testing.T) {
 		v     float64
 	}
 
+	// The start timestamp changes between the second and third samples.
+	perSampleStartTimestamps := []mimirpb.Sample{
+		{StartTimestamp: 500, TimestampMs: 1000, Value: 1},
+		{StartTimestamp: 500, TimestampMs: 2000, Value: 2},
+		{StartTimestamp: 2500, TimestampMs: 3000, Value: 3},
+	}
+
 	tests := map[string]struct {
 		startTimestampStrategy validation.StartTimestampStrategy
+		createdTimestamp       int64
+		samples                []mimirpb.Sample
 		expectedSamples        []expectedSample
 	}{
 		"zero_sample": {
 			startTimestampStrategy: validation.StartTimestampStrategyZeroSample,
+			createdTimestamp:       createdTimestamp,
+			samples:                []mimirpb.Sample{{TimestampMs: ts, Value: 42}},
 			expectedSamples:        []expectedSample{{t: createdTimestamp, v: 0}, {t: ts, v: 42}},
 		},
 		"ignore": {
 			startTimestampStrategy: validation.StartTimestampStrategyIgnore,
+			createdTimestamp:       createdTimestamp,
+			samples:                []mimirpb.Sample{{TimestampMs: ts, Value: 42}},
 			expectedSamples:        []expectedSample{{t: ts, v: 42}},
 		},
 		"store": {
 			startTimestampStrategy: validation.StartTimestampStrategyStore,
+			createdTimestamp:       createdTimestamp,
+			samples:                []mimirpb.Sample{{TimestampMs: ts, Value: 42}},
 			expectedSamples:        []expectedSample{{st: createdTimestamp, t: ts, v: 42}},
+		},
+		"zero_sample with per-sample start timestamps": {
+			startTimestampStrategy: validation.StartTimestampStrategyZeroSample,
+			samples:                perSampleStartTimestamps,
+			expectedSamples: []expectedSample{
+				{t: 500, v: 0}, {t: 1000, v: 1}, {t: 2000, v: 2}, {t: 2500, v: 0}, {t: 3000, v: 3},
+			},
+		},
+		"ignore with per-sample start timestamps": {
+			startTimestampStrategy: validation.StartTimestampStrategyIgnore,
+			samples:                perSampleStartTimestamps,
+			expectedSamples:        []expectedSample{{t: 1000, v: 1}, {t: 2000, v: 2}, {t: 3000, v: 3}},
+		},
+		"store with per-sample start timestamps": {
+			startTimestampStrategy: validation.StartTimestampStrategyStore,
+			samples:                perSampleStartTimestamps,
+			expectedSamples: []expectedSample{
+				{st: 500, t: 1000, v: 1}, {st: 500, t: 2000, v: 2}, {st: 2500, t: 3000, v: 3},
+			},
+		},
+		"store with per-sample start timestamps taking precedence over series start timestamp": {
+			startTimestampStrategy: validation.StartTimestampStrategyStore,
+			createdTimestamp:       100,
+			samples:                perSampleStartTimestamps,
+			expectedSamples: []expectedSample{
+				{st: 500, t: 1000, v: 1}, {st: 500, t: 2000, v: 2}, {st: 2500, t: 3000, v: 3},
+			},
 		},
 	}
 
@@ -13826,12 +13698,12 @@ func TestIngester_PushCreatedTimestampXOR2Encoding(t *testing.T) {
 
 			ctx := user.InjectOrgID(t.Context(), "user1")
 
-			req := mimirpb.ToWriteRequest(
-				[][]mimirpb.LabelAdapter{{{Name: model.MetricNameLabel, Value: metricName}}},
-				[]mimirpb.Sample{{TimestampMs: ts, Value: 42}},
-				nil, nil, mimirpb.API,
-			)
-			req.Timeseries[0].CreatedTimestamp = createdTimestamp
+			req := mimirpb.NewWriteRequest(nil, mimirpb.API)
+			req.Timeseries = append(req.Timeseries, mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
+				Labels:           []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: metricName}},
+				Samples:          slices.Clone(testData.samples),
+				CreatedTimestamp: testData.createdTimestamp,
+			}})
 			_, err = i.Push(ctx, req)
 			require.NoError(t, err)
 
@@ -13928,6 +13800,7 @@ func TestIngesterHistogramSTEncoding(t *testing.T) {
 		encoding               string
 		startTimestampStrategy validation.StartTimestampStrategy
 		createdTimestamp       int64
+		sampleStartTimestamp   int64
 		floatEncoding          string
 		expectedChunkEnc       chunkenc.Encoding
 		expectedClientEnc      chunk.Encoding
@@ -13959,6 +13832,40 @@ func TestIngesterHistogramSTEncoding(t *testing.T) {
 			expectedFloatChunkEnc:  chunkenc.EncFloatHistogramST,
 			expectedFloatClientEnc: chunk.PrometheusFloatHistogramSTChunk,
 			expectedST:             500,
+		},
+		"histogram_st with store start timestamp strategy and per-sample start timestamp": {
+			encoding:               "histogram_st",
+			startTimestampStrategy: validation.StartTimestampStrategyStore,
+			sampleStartTimestamp:   600,
+			floatEncoding:          "xor2",
+			expectedChunkEnc:       chunkenc.EncHistogramST,
+			expectedClientEnc:      chunk.PrometheusHistogramSTChunk,
+			expectedFloatChunkEnc:  chunkenc.EncFloatHistogramST,
+			expectedFloatClientEnc: chunk.PrometheusFloatHistogramSTChunk,
+			expectedST:             600,
+		},
+		"histogram_st with store start timestamp strategy and per-sample start timestamp taking precedence": {
+			encoding:               "histogram_st",
+			startTimestampStrategy: validation.StartTimestampStrategyStore,
+			createdTimestamp:       500,
+			sampleStartTimestamp:   600,
+			floatEncoding:          "xor2",
+			expectedChunkEnc:       chunkenc.EncHistogramST,
+			expectedClientEnc:      chunk.PrometheusHistogramSTChunk,
+			expectedFloatChunkEnc:  chunkenc.EncFloatHistogramST,
+			expectedFloatClientEnc: chunk.PrometheusFloatHistogramSTChunk,
+			expectedST:             600,
+		},
+		"histogram_st with ignore start timestamp strategy": {
+			encoding:               "histogram_st",
+			startTimestampStrategy: validation.StartTimestampStrategyIgnore,
+			createdTimestamp:       500,
+			sampleStartTimestamp:   600,
+			floatEncoding:          "xor2",
+			expectedChunkEnc:       chunkenc.EncHistogramST,
+			expectedClientEnc:      chunk.PrometheusHistogramSTChunk,
+			expectedFloatChunkEnc:  chunkenc.EncFloatHistogramST,
+			expectedFloatClientEnc: chunk.PrometheusFloatHistogramSTChunk,
 		},
 	}
 
@@ -13993,6 +13900,7 @@ func TestIngesterHistogramSTEncoding(t *testing.T) {
 			)
 			for _, series := range req.Timeseries {
 				series.CreatedTimestamp = testData.createdTimestamp
+				series.Histograms[0].StartTimestamp = testData.sampleStartTimestamp
 			}
 			_, err = i.Push(ctx, req)
 			require.NoError(t, err)

@@ -1406,6 +1406,7 @@ func TestTSDBBuilderChunkEncoding(t *testing.T) {
 		floatEncoding             string
 		histogramEncoding         string
 		withCreatedTimestamp      bool
+		perSampleStartTimestamp   bool // Send the created timestamp as the per-sample start timestamp.
 		startTimestampStrategy    validation.StartTimestampStrategy
 		expectedFloatEnc          chunkenc.Encoding
 		expectedHistogramEnc      chunkenc.Encoding
@@ -1423,6 +1424,9 @@ func TestTSDBBuilderChunkEncoding(t *testing.T) {
 		{name: "xor2 and histogram_st with created timestamp", floatEncoding: "xor2", histogramEncoding: "histogram_st", withCreatedTimestamp: true, expectedFloatEnc: chunkenc.EncXOR2, expectedHistogramEnc: chunkenc.EncHistogramST, expectedFloatHistogramEnc: chunkenc.EncFloatHistogramST},
 		{name: "xor2 and histogram_st with created timestamp and ignore strategy", floatEncoding: "xor2", histogramEncoding: "histogram_st", withCreatedTimestamp: true, startTimestampStrategy: validation.StartTimestampStrategyIgnore, expectedFloatEnc: chunkenc.EncXOR2, expectedHistogramEnc: chunkenc.EncHistogramST, expectedFloatHistogramEnc: chunkenc.EncFloatHistogramST},
 		{name: "xor2 and histogram_st with created timestamp and store strategy", floatEncoding: "xor2", histogramEncoding: "histogram_st", withCreatedTimestamp: true, startTimestampStrategy: validation.StartTimestampStrategyStore, expectedFloatEnc: chunkenc.EncXOR2, expectedHistogramEnc: chunkenc.EncHistogramST, expectedFloatHistogramEnc: chunkenc.EncFloatHistogramST},
+		{name: "xor2 and histogram_st with per-sample start timestamp", floatEncoding: "xor2", histogramEncoding: "histogram_st", withCreatedTimestamp: true, perSampleStartTimestamp: true, expectedFloatEnc: chunkenc.EncXOR2, expectedHistogramEnc: chunkenc.EncHistogramST, expectedFloatHistogramEnc: chunkenc.EncFloatHistogramST},
+		{name: "xor2 and histogram_st with per-sample start timestamp and ignore strategy", floatEncoding: "xor2", histogramEncoding: "histogram_st", withCreatedTimestamp: true, perSampleStartTimestamp: true, startTimestampStrategy: validation.StartTimestampStrategyIgnore, expectedFloatEnc: chunkenc.EncXOR2, expectedHistogramEnc: chunkenc.EncHistogramST, expectedFloatHistogramEnc: chunkenc.EncFloatHistogramST},
+		{name: "xor2 and histogram_st with per-sample start timestamp and store strategy", floatEncoding: "xor2", histogramEncoding: "histogram_st", withCreatedTimestamp: true, perSampleStartTimestamp: true, startTimestampStrategy: validation.StartTimestampStrategyStore, expectedFloatEnc: chunkenc.EncXOR2, expectedHistogramEnc: chunkenc.EncHistogramST, expectedFloatHistogramEnc: chunkenc.EncFloatHistogramST},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			limits := map[string]*validation.Limits{
@@ -1471,7 +1475,15 @@ func TestTSDBBuilderChunkEncoding(t *testing.T) {
 					createWriteRequest("_float", nil, []mimirpb.Histogram{mimirpb.FromFloatHistogramToHistogramProto(sampleTS, h.ToFloat(nil))}),
 					createWriteRequest("_float_custom", nil, []mimirpb.Histogram{mimirpb.FromFloatHistogramToHistogramProto(sampleTS, cbh.ToFloat(nil))}),
 				} {
-					if tc.withCreatedTimestamp {
+					switch {
+					case tc.perSampleStartTimestamp:
+						for i := range req.Timeseries[0].Samples {
+							req.Timeseries[0].Samples[i].StartTimestamp = createdTs
+						}
+						for i := range req.Timeseries[0].Histograms {
+							req.Timeseries[0].Histograms[i].StartTimestamp = createdTs
+						}
+					case tc.withCreatedTimestamp:
 						req.Timeseries[0].CreatedTimestamp = createdTs
 					}
 					require.NoError(t, builder.PushToStorageAndReleaseRequest(ctx, &req))
