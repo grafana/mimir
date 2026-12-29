@@ -2016,6 +2016,10 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 			}
 		}()
 	}
+
+	// We can't return early when a write fails. When this function returns, the decoded data of pushReq goes
+	// back to the pool, and the requests of the other read compartments might still use it. We could return
+	// the data to the pool asynchronously, after all the requests are done, but waiting is simpler.
 	wg.Wait()
 
 	if writeFailure != nil {
