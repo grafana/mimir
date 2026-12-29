@@ -89,6 +89,8 @@ type BucketStore struct {
 	bkt             objstore.InstrumentedBucketReader
 	bucketIndexMeta BucketIndexMetadataReader
 	fetcher         block.MetadataFetcher
+	// ownersChanged returns whether the owners of the tenant's blocks have changed since the last fetcher.Fetch().
+	ownersChanged   func() bool
 	dir             string
 	indexCache      indexcache.IndexCache
 	indexReaderPool *indexheader.ReaderPool
@@ -197,6 +199,14 @@ func WithLazyLoadingGate(lazyLoadingGate gate.Gate) BucketStoreOption {
 	}
 }
 
+// WithOwnersChanged sets the function used to check whether the owners of the tenant's blocks have changed
+// since the last time the blocks have been fetched. By default, they never change.
+func WithOwnersChanged(ownersChanged func() bool) BucketStoreOption {
+	return func(s *BucketStore) {
+		s.ownersChanged = ownersChanged
+	}
+}
+
 // NewBucketStore creates a new bucket backed store that implements the store API against
 // an object store bucket. It is optimized to work against high latency backends.
 func NewBucketStore(
@@ -219,6 +229,7 @@ func NewBucketStore(
 		bkt:                    bkt,
 		bucketIndexMeta:        bucketIndexMeta,
 		fetcher:                fetcher,
+		ownersChanged:          func() bool { return false },
 		dir:                    dir,
 		indexCache:             noopCache{},
 		blockSet:               newBucketBlockSet(),
@@ -327,9 +338,15 @@ func (s *BucketStore) syncBlocks(ctx context.Context) error {
 		}()
 	}
 
+	ownersChanged := false
 	for id, meta := range metas {
 		if s.blockSet.contains(id) {
 			continue
+		}
+		// Loading all blocks can take a long time. Stop as soon as the owners change, because this
+		// store-gateway may not own the remaining blocks anymore, and may not have enough disk for them.
+		if ownersChanged = s.ownersChanged(); ownersChanged {
+			break
 		}
 		select {
 		case <-ctx.Done():
@@ -339,6 +356,11 @@ func (s *BucketStore) syncBlocks(ctx context.Context) error {
 
 	close(blockc)
 	wg.Wait()
+
+	if ownersChanged {
+		level.Info(s.logger).Log("msg", "store-gateway ring has changed while loading blocks, restarting the blocks sync")
+		return s.syncBlocks(ctx)
+	}
 
 	if metaFetchErr != nil {
 		return metaFetchErr

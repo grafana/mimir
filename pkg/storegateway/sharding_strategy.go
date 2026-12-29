@@ -32,9 +32,13 @@ type ShardingStrategy interface {
 	FilterUsers(ctx context.Context, userIDs []string) ([]string, error)
 
 	// FilterBlocks filters metas in-place keeping only blocks that should be loaded by the store-gateway.
-	// The provided loaded map contains blocks which have been previously returned by this function and
-	// are now loaded or loading in the store-gateway.
+	// The provided loaded map contains blocks which are currently loaded in the store-gateway.
 	FilterBlocks(ctx context.Context, userID string, metas map[ulid.ULID]*block.Meta, loaded map[ulid.ULID]struct{}, synced block.GaugeVec) error
+
+	// Owners returns the healthy store-gateways which the blocks of the given tenant are sharded across.
+	// It returns an error if this store-gateway is unhealthy in the ring, because in that case it can't
+	// tell which blocks it owns.
+	Owners(userID string) (ring.ReplicationSet, error)
 }
 
 // ShardingLimits is the interface that should be implemented by the limits provider,
@@ -168,6 +172,18 @@ func (s *ShuffleShardingStrategy) FilterBlocks(_ context.Context, userID string,
 	return nil
 }
 
+// Owners implements ShardingStrategy.
+func (s *ShuffleShardingStrategy) Owners(userID string) (ring.ReplicationSet, error) {
+	// Check the health in the full ring, because this store-gateway may not belong to the tenant's shard.
+	if set, err := s.r.GetAllHealthy(BlocksOwnerSync); err != nil {
+		return ring.ReplicationSet{}, err
+	} else if !set.Includes(s.instanceAddr) {
+		return ring.ReplicationSet{}, errStoreGatewayUnhealthy
+	}
+
+	return GetShuffleShardingSubring(s.r, userID, s.limits).GetAllHealthy(BlocksOwnerSync)
+}
+
 // GetShuffleShardingSubring returns the subring to be used for a given user. This function
 // should be used both by store-gateway and querier in order to guarantee the same logic is used.
 func GetShuffleShardingSubring(ring *ring.Ring, userID string, limits ShardingLimits) ring.ReadRing {
@@ -203,30 +219,44 @@ type shardingMetadataFilterAdapter struct {
 	userID   string
 	strategy ShardingStrategy
 
-	// Keep track of the last blocks returned by the Filter() function.
-	lastBlocks map[ulid.ULID]struct{}
+	// loadedBlocks returns the blocks currently loaded in the store-gateway. We can't use the blocks returned
+	// by the previous Filter() instead, because they may not have been loaded if the sync has been interrupted.
+	loadedBlocks func() []ulid.ULID
+
+	// Keep track of the owners used by the last Filter().
+	lastOwners ring.ReplicationSet
 }
 
-func NewShardingMetadataFilterAdapter(userID string, strategy ShardingStrategy) block.MetadataFilter {
+func newShardingMetadataFilterAdapter(userID string, strategy ShardingStrategy, loadedBlocks func() []ulid.ULID) *shardingMetadataFilterAdapter {
 	return &shardingMetadataFilterAdapter{
-		userID:     userID,
-		strategy:   strategy,
-		lastBlocks: map[ulid.ULID]struct{}{},
+		userID:       userID,
+		strategy:     strategy,
+		loadedBlocks: loadedBlocks,
 	}
 }
 
 // Filter implements block.MetadataFilter.
 // This function is NOT safe for use by multiple goroutines concurrently.
 func (a *shardingMetadataFilterAdapter) Filter(ctx context.Context, metas map[ulid.ULID]*block.Meta, synced block.GaugeVec) error {
-	if err := a.strategy.FilterBlocks(ctx, a.userID, metas, a.lastBlocks, synced); err != nil {
-		return err
+	// Read the owners before filtering the blocks, so that a change happening in between is detected by OwnersChanged().
+	// We ignore the error because in case of error it returns an empty replication set, which differs from any other.
+	a.lastOwners, _ = a.strategy.Owners(a.userID) // nolint:errcheck
+
+	loaded := map[ulid.ULID]struct{}{}
+	for _, blockID := range a.loadedBlocks() {
+		loaded[blockID] = struct{}{}
 	}
 
-	// Keep track of the last filtered blocks.
-	a.lastBlocks = make(map[ulid.ULID]struct{}, len(metas))
-	for blockID := range metas {
-		a.lastBlocks[blockID] = struct{}{}
-	}
+	return a.strategy.FilterBlocks(ctx, a.userID, metas, loaded, synced)
+}
 
-	return nil
+// OwnersChanged returns whether the store-gateways which the tenant's blocks are sharded across have changed
+// since the last Filter(), and so the blocks returned by it may not be the ones owned by this store-gateway anymore.
+// This function is NOT safe for use by multiple goroutines concurrently.
+func (a *shardingMetadataFilterAdapter) OwnersChanged() bool {
+	owners, err := a.strategy.Owners(a.userID)
+
+	// If we can't tell the current owners then we go on with the previous ones. We ignore the instances state
+	// because blocks don't move to a different owner when it changes.
+	return err == nil && ring.HasReplicationSetChangedWithoutState(a.lastOwners, owners)
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/concurrency"
+	"github.com/grafana/dskit/ring"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -260,4 +261,8 @@ func (s *noShardingStrategy) FilterUsers(_ context.Context, userIDs []string) ([
 
 func (s *noShardingStrategy) FilterBlocks(_ context.Context, _ string, _ map[ulid.ULID]*block.Meta, _ map[ulid.ULID]struct{}, _ block.GaugeVec) error {
 	return nil
+}
+
+func (s *noShardingStrategy) Owners(string) (ring.ReplicationSet, error) {
+	return ring.ReplicationSet{}, nil
 }

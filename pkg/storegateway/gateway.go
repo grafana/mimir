@@ -134,6 +134,9 @@ type StoreGateway struct {
 	ringLifecycler *ring.BasicLifecycler
 	ring           *ring.Ring
 
+	// Ring state right before the initial blocks sync. It's used to detect if the ring has changed in the meanwhile.
+	ringBeforeInitialSync ring.ReplicationSet
+
 	// Subservices manager (ring, lifecycler)
 	subservices        *services.Manager
 	subservicesWatcher *services.FailureWatcher
@@ -317,6 +320,10 @@ func (g *StoreGateway) starting(ctx context.Context) (err error) {
 		}
 	}
 
+	// We ignore the error because in case of error it will return an empty
+	// replication set which we use to compare with the state after the initial sync.
+	g.ringBeforeInitialSync, _ = g.ring.GetAllHealthy(BlocksOwnerSync) // nolint:errcheck
+
 	// At this point, the instance is registered with some tokens
 	// and we can start the bucket stores.
 	g.bucketSync.WithLabelValues(syncReasonInitial).Inc()
@@ -353,6 +360,12 @@ func (g *StoreGateway) running(ctx context.Context) error {
 	ringLastState, _ := g.ring.GetAllHealthy(BlocksOwnerSync) // nolint:errcheck
 	ringTicker := time.NewTicker(util.DurationWithJitter(g.gatewayCfg.ShardingRing.RingCheckPeriod, 0.2))
 	defer ringTicker.Stop()
+
+	// The ring may have changed after the blocks of some tenants have been synced by the initial sync.
+	// We ignore the instances state because this instance has switched from JOINING to ACTIVE since then.
+	if ring.HasReplicationSetChangedWithoutState(g.ringBeforeInitialSync, ringLastState) {
+		g.syncStores(ctx, syncReasonRingChange)
+	}
 
 	for {
 		select {

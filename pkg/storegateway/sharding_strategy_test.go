@@ -495,6 +495,102 @@ func TestShuffleShardingStrategy(t *testing.T) {
 	}
 }
 
+func TestShardingMetadataFilterAdapter_OwnersChanged(t *testing.T) {
+	const userID = "user-1"
+
+	now := time.Now()
+	addInstance := func(id int, state ring.InstanceState) func(*ring.Desc, string) {
+		return func(d *ring.Desc, _ string) {
+			d.AddIngester(fmt.Sprintf("instance-%d", id), fmt.Sprintf("127.0.0.%d", id), "", ring.Tokens{uint32(id)}, state, now, false, time.Time{}, nil)
+		}
+	}
+	removeInstance := func(id string) func(*ring.Desc, string) {
+		return func(d *ring.Desc, _ string) { d.RemoveIngester(id) }
+	}
+	setUnhealthy := func(id string) func(*ring.Desc, string) {
+		return func(d *ring.Desc, _ string) {
+			instance := d.Ingesters[id]
+			instance.Timestamp = now.Add(-time.Hour).Unix()
+			d.Ingesters[id] = instance
+		}
+	}
+
+	// The tested store-gateway is instance-1. The ring initially has 3 ACTIVE instances.
+	tests := map[string]struct {
+		shardSize int
+		// updateRing gets the ID of an instance which isn't instance-1 and doesn't belong to the tenant's shard (if any).
+		updateRing func(d *ring.Desc, outOfShardID string)
+		expected   bool
+	}{
+		"the ring doesn't change":                                  {expected: false},
+		"another instance is added":                                {updateRing: addInstance(4, ring.JOINING), expected: true},
+		"another instance is removed":                              {updateRing: removeInstance("instance-2"), expected: true},
+		"another instance becomes unhealthy":                       {updateRing: setUnhealthy("instance-2"), expected: true},
+		"another instance only changes state":                      {updateRing: addInstance(2, ring.LEAVING), expected: false},
+		"another instance out of the tenant's shard is removed":    {shardSize: 1, updateRing: func(d *ring.Desc, id string) { d.RemoveIngester(id) }, expected: false},
+		"this instance becomes unhealthy, so it can't tell":        {updateRing: setUnhealthy("instance-1"), expected: false},
+		"this instance is removed from the ring, so it can't tell": {updateRing: removeInstance("instance-1"), expected: false},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			ctx := context.Background()
+			store, closer := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
+			t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+			require.NoError(t, store.CAS(ctx, "test", func(interface{}) (interface{}, bool, error) {
+				d := ring.NewDesc()
+				for id := 1; id <= 3; id++ {
+					addInstance(id, ring.ACTIVE)(d, "")
+				}
+				return d, true, nil
+			}))
+
+			cfg := ring.Config{ReplicationFactor: 1, HeartbeatTimeout: time.Minute}
+			r, err := ring.NewWithStoreClientAndStrategy(cfg, "test", "test", store, ring.NewIgnoreUnhealthyInstancesReplicationStrategy(), nil, log.NewNopLogger())
+			require.NoError(t, err)
+			require.NoError(t, services.StartAndAwaitRunning(ctx, r))
+			t.Cleanup(func() { assert.NoError(t, services.StopAndAwaitTerminated(ctx, r)) })
+			require.NoError(t, ring.WaitInstanceState(ctx, r, "instance-1", ring.ACTIVE))
+
+			limits := &shardingLimitsMock{storeGatewayTenantShardSize: testData.shardSize}
+			strategy := NewShuffleShardingStrategy(r, "instance-1", "127.0.0.1", NewNopDynamicReplication(1), limits, log.NewNopLogger())
+			filter := newShardingMetadataFilterAdapter(userID, strategy, func() []ulid.ULID { return nil })
+
+			synced := extprom.NewTxGaugeVec(nil, prometheus.GaugeOpts{}, []string{"state"})
+			require.NoError(t, filter.Filter(ctx, map[ulid.ULID]*block.Meta{}, synced))
+			require.False(t, filter.OwnersChanged())
+
+			if testData.updateRing != nil {
+				outOfShardID := ""
+				for _, id := range []string{"instance-2", "instance-3"} {
+					if !GetShuffleShardingSubring(r, userID, limits).HasInstance(id) {
+						outOfShardID = id
+					}
+				}
+
+				before, err := r.GetAllHealthy(BlocksOwnerSync)
+				require.NoError(t, err)
+				require.NoError(t, store.CAS(ctx, "test", func(in interface{}) (interface{}, bool, error) {
+					d := ring.GetOrCreateRingDesc(in)
+					testData.updateRing(d, outOfShardID)
+					return d, true, nil
+				}))
+				require.Eventually(t, func() bool {
+					after, err := r.GetAllHealthy(BlocksOwnerSync)
+					return err == nil && ring.HasReplicationSetChanged(before, after)
+				}, 5*time.Second, 5*time.Millisecond)
+			}
+
+			assert.Equal(t, testData.expected, filter.OwnersChanged())
+
+			// Once the blocks have been filtered again, the change has been taken into account.
+			require.NoError(t, filter.Filter(ctx, map[ulid.ULID]*block.Meta{}, synced))
+			assert.False(t, filter.OwnersChanged())
+		})
+	}
+}
+
 type shardingLimitsMock struct {
 	storeGatewayTenantShardSize        int
 	storeGatewayTenantShardSizePerZone int

@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -215,6 +216,12 @@ func TestStoreGateway_InitialSyncWithDefaultShardingEnabled(t *testing.T) {
 			}
 
 			onBucketIndexGet = func() {
+				// Blocks are synced again once the store-gateway is running if the ring has changed since
+				// the initial sync started (e.g. the ring client had not received the new tokens yet).
+				if g.State() != services.Starting {
+					return
+				}
+
 				// During the initial sync, we expect the instance to always be in the JOINING
 				// state within the ring.
 				assert.True(t, g.ringLifecycler.IsRegistered())
@@ -788,6 +795,219 @@ func TestStoreGateway_SyncOnRingTopologyChanged(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStoreGateway_InitialSyncShouldFollowRingTopologyChanges(t *testing.T) {
+	test.VerifyNoLeak(t)
+
+	const (
+		userID    = "user-1"
+		numBlocks = 8
+
+		// The test loads 1 block at a time. When the ring changes, 1 block is loading and
+		// the next one may have already been handed over to be loaded.
+		maxInFlightBlocks = 2
+	)
+
+	bucketClient, storageDir := mimir_testutil.PrepareFilesystemBucket(t)
+	now := time.Now()
+	mockTSDB(t, path.Join(storageDir, userID), 16, numBlocks, now.Add(-16*time.Hour).UnixMilli(), now.UnixMilli())
+	idx := createBucketIndex(t, bucketClient, userID)
+	require.Len(t, idx.Blocks, numBlocks)
+
+	// The tested store-gateway owns all blocks when it's alone in the ring. The other store-gateway
+	// takes most of them when it's in the ring.
+	const numBlocksOwnedByOther = 6
+	var (
+		tokens, otherTokens ring.Tokens
+		allBlocks           []ulid.ULID
+		remainingBlocks     []ulid.ULID
+	)
+	for i, b := range idx.Blocks {
+		key := mimir_tsdb.HashBlockID(b.ID)
+		tokens = append(tokens, key+2)
+		allBlocks = append(allBlocks, b.ID)
+		if i < numBlocksOwnedByOther {
+			otherTokens = append(otherTokens, key+1)
+		} else {
+			remainingBlocks = append(remainingBlocks, b.ID)
+		}
+	}
+	slices.Sort(tokens)
+	slices.Sort(otherTokens)
+
+	setOther := func(state ring.InstanceState) func(*ring.Desc) {
+		return func(desc *ring.Desc) {
+			desc.AddIngester("other", "127.0.0.2", "", otherTokens, state, now, false, time.Time{}, nil)
+		}
+	}
+	removeOther := func(desc *ring.Desc) { desc.RemoveIngester("other") }
+
+	tests := map[string]struct {
+		setupRing  func(*ring.Desc)
+		updateRing func(*ring.Desc)
+		// The ring is updated while the store-gateway is loading the Nth block.
+		updateRingAtBlock int
+		// Whether blocks not owned anymore are expected to be kept if they were loaded before the ring update.
+		keepsLoadedBlocks       bool
+		expectedBlocks          []ulid.ULID
+		expectedMaxBlockLoads   int
+		expectedRingChangeSyncs int
+	}{
+		"another store-gateway joins while loading the first block, and it's ACTIVE": {
+			updateRing:              setOther(ring.ACTIVE),
+			updateRingAtBlock:       1,
+			expectedBlocks:          remainingBlocks,
+			expectedMaxBlockLoads:   len(remainingBlocks) + maxInFlightBlocks,
+			expectedRingChangeSyncs: 1,
+		},
+		"another store-gateway joins while loading the first block, and it's still JOINING": {
+			updateRing:              setOther(ring.JOINING),
+			updateRingAtBlock:       1,
+			keepsLoadedBlocks:       true,
+			expectedBlocks:          remainingBlocks,
+			expectedMaxBlockLoads:   len(remainingBlocks) + maxInFlightBlocks,
+			expectedRingChangeSyncs: 1,
+		},
+		"another store-gateway joins while loading the last block": {
+			updateRing:              setOther(ring.ACTIVE),
+			updateRingAtBlock:       numBlocks,
+			expectedBlocks:          remainingBlocks,
+			expectedMaxBlockLoads:   numBlocks,
+			expectedRingChangeSyncs: 1,
+		},
+		"another store-gateway leaves while loading the first block": {
+			setupRing:               setOther(ring.ACTIVE),
+			updateRing:              removeOther,
+			updateRingAtBlock:       1,
+			expectedBlocks:          allBlocks,
+			expectedMaxBlockLoads:   numBlocks,
+			expectedRingChangeSyncs: 1,
+		},
+		"another store-gateway leaves while loading the last block": {
+			setupRing:               setOther(ring.ACTIVE),
+			updateRing:              removeOther,
+			updateRingAtBlock:       len(remainingBlocks),
+			expectedBlocks:          allBlocks,
+			expectedMaxBlockLoads:   numBlocks,
+			expectedRingChangeSyncs: 1,
+		},
+		"another store-gateway switches from JOINING to ACTIVE while loading the first block": {
+			setupRing:               setOther(ring.JOINING),
+			updateRing:              setOther(ring.ACTIVE),
+			updateRingAtBlock:       1,
+			expectedBlocks:          remainingBlocks,
+			expectedMaxBlockLoads:   len(remainingBlocks),
+			expectedRingChangeSyncs: 0,
+		},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			ctx := context.Background()
+
+			tokensFile := filepath.Join(t.TempDir(), "tokens")
+			require.NoError(t, tokens.StoreToFile(tokensFile))
+
+			gatewayCfg := mockGatewayConfig()
+			gatewayCfg.ShardingRing.ReplicationFactor = 1
+			gatewayCfg.ShardingRing.TokensFilePath = tokensFile
+			gatewayCfg.ShardingRing.RingCheckPeriod = time.Hour // Do not trigger the periodic check of the ring.
+
+			storageCfg := mockStorageConfig(t)
+			storageCfg.BucketStore.SyncInterval = time.Hour // Do not trigger the periodic sync.
+			storageCfg.BucketStore.BlockSyncConcurrency = 1
+
+			ringStore, closer := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
+			t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+			updateRing := func(update func(*ring.Desc)) error {
+				return ringStore.CAS(ctx, RingKey, func(in interface{}) (interface{}, bool, error) {
+					ringDesc := ring.GetOrCreateRingDesc(in)
+					update(ringDesc)
+					return ringDesc, true, nil
+				})
+			}
+			if testData.setupRing != nil {
+				require.NoError(t, updateRing(testData.setupRing))
+			}
+
+			var g *StoreGateway
+			bkt := &blockLoadHookBucket{Bucket: bucketClient, onBlockLoad: func(n int) {
+				if n != testData.updateRingAtBlock {
+					return
+				}
+
+				// This function doesn't run in the test goroutine, so it must not call t.FailNow().
+				before, err := g.ring.GetAllHealthy(BlocksOwnerSync)
+				assert.NoError(t, err)
+				assert.NoError(t, updateRing(testData.updateRing))
+				assert.Eventually(t, func() bool {
+					after, err := g.ring.GetAllHealthy(BlocksOwnerSync)
+					return err == nil && ring.HasReplicationSetChanged(before, after)
+				}, 5*time.Second, 5*time.Millisecond)
+			}}
+
+			reg := prometheus.NewPedanticRegistry()
+			g, err := newStoreGateway(gatewayCfg, storageCfg, bkt, ringStore, defaultLimitsOverrides(t), log.NewNopLogger(), reg, nil)
+			require.NoError(t, err)
+			require.NoError(t, services.StartAndAwaitRunning(ctx, g))
+			t.Cleanup(func() { assert.NoError(t, services.StopAndAwaitTerminated(ctx, g)) })
+
+			// The sync triggered by the ring change (if any) runs in background, once the store-gateway is running.
+			require.EventuallyWithT(t, func(t *assert.CollectT) {
+				loadedBlocks := g.stores.getStore(userID).blockSet.openBlocksULIDs()
+				if testData.keepsLoadedBlocks {
+					assert.Subset(t, loadedBlocks, testData.expectedBlocks)
+				} else {
+					assert.ElementsMatch(t, testData.expectedBlocks, loadedBlocks)
+				}
+				assert.Equal(t, float64(testData.expectedRingChangeSyncs), testutil.ToFloat64(g.bucketSync.WithLabelValues(syncReasonRingChange)))
+			}, 5*time.Second, 10*time.Millisecond)
+
+			assert.LessOrEqual(t, bkt.numLoadedBlocks(), testData.expectedMaxBlockLoads)
+		})
+	}
+}
+
+// blockLoadHookBucket is an objstore.Bucket which calls onBlockLoad when a block starts to be loaded.
+type blockLoadHookBucket struct {
+	objstore.Bucket
+
+	// onBlockLoad gets the number of different blocks loaded so far, including the one being loaded.
+	onBlockLoad func(n int)
+
+	mu     sync.Mutex
+	blocks map[string]struct{}
+}
+
+func (b *blockLoadHookBucket) GetRange(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {
+	if path.Base(name) == block.IndexFilename {
+		if n, added := b.addLoadedBlock(name); added {
+			b.onBlockLoad(n)
+		}
+	}
+	return b.Bucket.GetRange(ctx, name, off, length)
+}
+
+func (b *blockLoadHookBucket) addLoadedBlock(name string) (int, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if _, ok := b.blocks[name]; ok {
+		return len(b.blocks), false
+	}
+	if b.blocks == nil {
+		b.blocks = map[string]struct{}{}
+	}
+	b.blocks[name] = struct{}{}
+	return len(b.blocks), true
+}
+
+func (b *blockLoadHookBucket) numLoadedBlocks() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.blocks)
 }
 
 func TestStoreGateway_SyncShouldKeepPreviousBlocksIfInstanceIsUnhealthyInTheRing(t *testing.T) {
@@ -1720,6 +1940,11 @@ func (m *mockShardingStrategy) FilterUsers(ctx context.Context, userIDs []string
 func (m *mockShardingStrategy) FilterBlocks(ctx context.Context, userID string, metas map[ulid.ULID]*block.Meta, loaded map[ulid.ULID]struct{}, synced block.GaugeVec) error {
 	args := m.Called(ctx, userID, metas, loaded, synced)
 	return args.Error(0)
+}
+
+func (m *mockShardingStrategy) Owners(userID string) (ring.ReplicationSet, error) {
+	args := m.Called(userID)
+	return args.Get(0).(ring.ReplicationSet), args.Error(1)
 }
 
 func createBucketIndex(t testing.TB, bkt objstore.Bucket, userID string) *bucketindex.Index {
