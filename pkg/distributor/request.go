@@ -3,7 +3,6 @@
 package distributor
 
 import (
-	"context"
 	"fmt"
 	"time"
 
@@ -61,11 +60,6 @@ type Request struct {
 	// by prePushSplitByReadCompartmentMiddleware, also when the client request is not split because all
 	// its data is in one read compartment. It is 0 when compartments are disabled.
 	readCompartment int
-
-	// abortWrites is canceled when the write of another read compartment of the same client request
-	// fails, to stop the writes of this request to the backends. It is nil when the client request
-	// is not split by read compartment.
-	abortWrites context.Context
 }
 
 func newRequest(p supplierFunc) *Request {

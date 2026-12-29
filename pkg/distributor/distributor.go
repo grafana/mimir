@@ -1956,6 +1956,7 @@ func (d *Distributor) prePushSplitByReadCompartmentMiddleware(next PushFunc) Pus
 // pushReadCompartmentRequests calls next with one request for each of the readCompartments in parallel,
 // and waits for all of them. When the write of one read compartment fails, the client must retry the whole
 // request, so we cancel the requests of the other read compartments and return the error of that write.
+// This doesn't stop the writes that have started, because they are detached from the request context.
 func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next PushFunc, pushReq *Request, req *mimirpb.WriteRequest, indexes [][]int, initialMetadataIndex int, readCompartments []int) error {
 	var (
 		totalSeries              = len(req.Timeseries)
@@ -1978,14 +1979,8 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 		pushReq.releaseWriteRequest()
 	}
 
-	// We need two contexts because canceling compartmentsCtx doesn't stop writes that have started: the push
-	// uses sendWriteRequestToBackends, which detaches the writes from the request context. It is shared with
-	// the non-ingest-storage mode, where writes must continue after the push returns. So abortWrites stops
-	// the writes.
 	compartmentsCtx, cancelCompartments := context.WithCancelCause(ctx)
 	defer cancelCompartments(nil)
-	abortWrites, cancelWrites := context.WithCancelCause(context.Background())
-	defer cancelWrites(nil)
 
 	for i, compartment := range readCompartments {
 		compartmentWriteRequest := req.ForIndexes(indexes[compartment], initialMetadataIndex)
@@ -1996,7 +1991,6 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 		})
 		compartmentRequest.group = pushReq.group
 		compartmentRequest.readCompartment = compartment
-		compartmentRequest.abortWrites = abortWrites
 		// Initialize the request now, so that its cleanup releases it even if no middleware reads it.
 		compartmentRequest.initWriteRequest()
 		compartmentRequests[i] = compartmentRequest
@@ -2017,9 +2011,7 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 			if isReadCompartmentWriteFailure(errs[i]) {
 				failureOnce.Do(func() {
 					writeFailure = errs[i]
-					cause := errors.Wrap(writeFailure, "the write of another read compartment failed")
-					cancelCompartments(cause)
-					cancelWrites(cause)
+					cancelCompartments(errors.Wrap(writeFailure, "the write of another read compartment failed"))
 				})
 			}
 		}()
@@ -2598,7 +2590,7 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 	// that may outlive this call. Ingest storage can release decoded data earlier.
 	cleanupInDefer = false
 
-	return d.sendWriteRequestToBackends(ctx, userID, req, ingestersSubring, partitionSubring, topic, pushReq.abortWrites, pushReq.releaseWriteRequest, pushReq.CleanUp)
+	return d.sendWriteRequestToBackends(ctx, userID, req, ingestersSubring, partitionSubring, topic, pushReq.releaseWriteRequest, pushReq.CleanUp)
 }
 
 // sendWriteRequestToBackends sends the input req data to backends. The backends could be:
@@ -2607,8 +2599,7 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 //
 // The input cleanup function is guaranteed to be called after all requests to all backends have completed.
 // When ingest storage is the only backend, releaseRequest is called once req has been serialized.
-// When abortWrites is not nil, its cancellation stops the requests to the backends.
-func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID string, req *mimirpb.WriteRequest, ingestersSubring ring.DoBatchRing, partitionSubring *ring.ActivePartitionBatchRing, topic string, abortWrites context.Context, releaseRequest, cleanup func()) error {
+func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID string, req *mimirpb.WriteRequest, ingestersSubring ring.DoBatchRing, partitionSubring *ring.ActivePartitionBatchRing, topic string, releaseRequest, cleanup func()) error {
 	var (
 		wg            = sync.WaitGroup{}
 		partitionsErr error
@@ -2625,7 +2616,7 @@ func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID s
 	// It will still take a while to lookup the ring and calculate which instance gets which series,
 	// so we'll start the remote timeout once the first callback is called.
 	remoteRequestContextAndCancel := sync.OnceValues(func() (context.Context, context.CancelFunc) {
-		return backendRequestContext(ctx, d.cfg.RemoteTimeout, abortWrites)
+		return context.WithTimeout(context.WithoutCancel(ctx), d.cfg.RemoteTimeout)
 	})
 
 	remoteRequestContext := func() context.Context {
@@ -2640,7 +2631,7 @@ func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID s
 		// Create a separate context for partitions with shorter timeout during migration
 		partitionsRequestContextAndCancel = sync.OnceValues(func() (context.Context, context.CancelFunc) {
 			timeout := d.cfg.IngestStorageConfig.Migration.IngestStorageMaxWaitTime
-			return backendRequestContext(ctx, timeout, abortWrites)
+			return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		})
 
 		partitionsRequestContext = func() context.Context {
@@ -2781,20 +2772,6 @@ func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID
 
 	// Since data may be written to different backends it may be helpful to clearly identify which backend failed.
 	return errors.Wrap(err, "send data to partitions")
-}
-
-// backendRequestContext returns a context for the requests to the backends that is not canceled with
-// ctx, and that is canceled after timeout or when abortWrites is canceled. abortWrites can be nil.
-func backendRequestContext(ctx context.Context, timeout time.Duration, abortWrites context.Context) (context.Context, context.CancelFunc) {
-	requestCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	if abortWrites == nil {
-		return requestCtx, cancel
-	}
-	stopAbort := context.AfterFunc(abortWrites, cancel)
-	return requestCtx, func() {
-		stopAbort()
-		cancel()
-	}
 }
 
 // getSeriesAndMetadataTokens returns a slice of tokens for the series and metadata from the request in this specific order.

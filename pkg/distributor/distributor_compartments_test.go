@@ -192,63 +192,51 @@ func TestDistributor_Push_Compartments_SoftErrorInOneCompartmentDoesNotCancelOth
 }
 
 func TestDistributor_Push_Compartments_HardErrorCancelsOtherCompartments(t *testing.T) {
-	ctx := user.InjectOrgID(context.Background(), "user")
+	const (
+		userID          = "user"
+		numCompartments = 3
+	)
 	now := time.Now()
 
-	const numCompartments = 3
 	d, kafkaCluster, _ := prepareCompartmentsTestDistributor(t, numCompartments)
 	router := compartmentsTestRouter(numCompartments)
 
 	// metric_a and metric_d shard to two different read compartments (asserted below as a precondition).
 	const failMetric, slowMetric = "metric_a", "metric_d"
-	failCompartment := router.CompartmentForMetric("user", failMetric)
-	slowCompartment := router.CompartmentForMetric("user", slowMetric)
+	failCompartment := router.CompartmentForMetric(userID, failMetric)
+	slowCompartment := router.CompartmentForMetric(userID, slowMetric)
 	require.NotEqual(t, failCompartment, slowCompartment, "test precondition: the two metrics must shard to different compartments")
 
-	// The failing compartment errors immediately with a hard error, while the slow compartment's Produce
-	// blocks until the test unblocks it (simulating a degraded Kafka). We then assert Push returns with the
-	// hard error before the slow compartment is unblocked, proving its in-flight write was cancelled.
-	// Each compartment's only active partition equals its compartment ID and is pinned to its own broker,
-	// so blocking the slow compartment's broker does not hold up the failing compartment's.
-	unblockSlow := make(chan struct{})
+	// The write of the failing compartment returns a hard error.
 	kafkaCluster.ControlKey(int16(kmsg.Produce), func(req kmsg.Request) (kmsg.Response, error, bool) {
 		kafkaCluster.KeepControl()
-		for _, topic := range req.(*kmsg.ProduceRequest).Topics {
-			for _, partition := range topic.Partitions {
-				switch partition.Partition {
-				case int32(failCompartment):
-					return testkafka.CreateProduceResponseError(req.GetVersion(), topic.Topic, partition.Partition, kerr.TopicAuthorizationFailed), nil, true
-				case int32(slowCompartment):
-					// SleepControl yields to other connections while this handler sleeps, so the failing
-					// compartment (on a different broker) can still fail fast. kfake otherwise runs control
-					// functions serially, which would deadlock a plain block here.
-					kafkaCluster.SleepControl(func() { <-unblockSlow })
-				}
-			}
-		}
-		return nil, nil, false
+		topic := req.(*kmsg.ProduceRequest).Topics[0]
+		return testkafka.CreateProduceResponseError(req.GetVersion(), topic.Topic, topic.Partitions[0].Partition, kerr.TopicAuthorizationFailed), nil, true
 	})
 
-	pushErr := make(chan error, 1)
-	go func() {
-		_, err := d.Push(ctx, &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
-			makeTimeseries([]string{model.MetricNameLabel, failMetric}, makeSamples(now.UnixMilli(), 1), nil, nil),
-			makeTimeseries([]string{model.MetricNameLabel, slowMetric}, makeSamples(now.UnixMilli(), 2), nil, nil),
-		}})
-		pushErr <- err
-	}()
+	// The max series limit check of the slow compartment blocks until its context is done.
+	var slowCtx context.Context
+	usageTracker := &usageTrackerClientMock{}
+	usageTracker.On("CanTrackAsync", mock.Anything).Return(false)
+	usageTracker.On("TrackSeries", mock.Anything, compartments.TenantIDWithReadCompartment(userID, tenant.Metadata{}, failCompartment), mock.Anything).Return([]uint64(nil), nil)
+	usageTracker.On("TrackSeries", mock.Anything, compartments.TenantIDWithReadCompartment(userID, tenant.Metadata{}, slowCompartment), mock.Anything).Run(func(args mock.Arguments) {
+		slowCtx = args.Get(0).(context.Context)
+		<-slowCtx.Done()
+	}).Return([]uint64(nil), context.Canceled)
+	d.cfg.UsageTrackerEnabled = true
+	d.usageTrackerClient = usageTracker
 
-	// Push must return before we unblock the slow compartment: the hard error cancels its in-flight write.
-	// The remote timeout is set well above this window (see prepareCompartmentsTestDistributor), so a Push
-	// that returns quickly can only be the result of fail-fast cancellation, not the timeout firing.
-	select {
-	case err := <-pushErr:
-		requirePushErrorWithCause(t, err, codes.Internal, mimirpb.ERROR_CAUSE_UNKNOWN)
-	case <-time.After(5 * time.Second):
-		close(unblockSlow)
-		t.Fatal("Push did not fail fast: it blocked waiting on the slow compartment")
-	}
-	close(unblockSlow)
+	// The timeout only stops the test if the hard error doesn't cancel the slow compartment.
+	ctx, cancel := context.WithTimeout(user.InjectOrgID(context.Background(), userID), 10*time.Second)
+	defer cancel()
+
+	_, err := d.Push(ctx, &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
+		makeTimeseries([]string{model.MetricNameLabel, failMetric}, makeSamples(now.UnixMilli(), 1), nil, nil),
+		makeTimeseries([]string{model.MetricNameLabel, slowMetric}, makeSamples(now.UnixMilli(), 2), nil, nil),
+	}})
+	requirePushErrorWithCause(t, err, codes.Internal, mimirpb.ERROR_CAUSE_UNKNOWN)
+	require.ErrorContains(t, err, "TOPIC_AUTHORIZATION_FAILED")
+	require.ErrorContains(t, context.Cause(slowCtx), "the write of another read compartment failed")
 }
 
 func TestDistributor_Push_Compartments_ReceivedMetrics(t *testing.T) {
@@ -548,9 +536,6 @@ func prepareCompartmentsTestDistributorWithActivePartitions(t *testing.T, numCom
 			cfg.Compartments.Enabled = true
 			cfg.Compartments.Read.NumCompartments = numCompartments
 			cfg.IngestStorageConfig.KafkaConfig.Topic = compartmentsTestTopicFormat
-			// Keep the remote timeout well above the fail-fast assertion window so that a Push returning
-			// quickly reflects cancellation rather than the timeout firing.
-			cfg.RemoteTimeout = 30 * time.Second
 		},
 	})
 	require.Len(t, distributors, 1)
