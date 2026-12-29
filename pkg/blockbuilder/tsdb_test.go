@@ -1196,6 +1196,32 @@ func TestBuilderCreatedTimestamp(t *testing.T) {
 				{TS: lastEnd + 500, Val: 4},
 			},
 		},
+		"float samples with negative timestamps": {
+			input: []mimirpb.TimeSeries{
+				{
+					Samples: []mimirpb.Sample{
+						{TimestampMs: -1000, Value: 1, StartTimestamp: -2000},
+					},
+				},
+			},
+			expectSamples: []test.Sample{
+				{TS: -2000, Val: 0},
+				{TS: -1000, Val: 1},
+			},
+		},
+		"histogram samples with negative timestamps": {
+			input: []mimirpb.TimeSeries{
+				{
+					Histograms: []mimirpb.Histogram{
+						histogramWithStartTimestamp(simpleTestHistogram(-1000, 1), -2000),
+					},
+				},
+			},
+			expectSamples: []test.Sample{
+				expectedZeroHistogram(-2000),
+				expectedHistogram(-1000, 1),
+			},
+		},
 		"histogram samples with multiple per-sample start timestamps": {
 			input: []mimirpb.TimeSeries{
 				{
