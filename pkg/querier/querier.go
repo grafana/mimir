@@ -230,7 +230,7 @@ func New(
 
 	switch cfg.QueryEngine {
 	case PrometheusEngine:
-		eng = engine.NewPrometheusEngine(opts.PrometheusEngineOpts(), opts.Limits)
+		eng = engine.NewPrometheusEngine(opts)
 	case MimirEngine:
 		var err error
 		streamingEngine, err = streamingpromql.NewEngine(opts, queryMetrics, planner)
@@ -239,7 +239,7 @@ func New(
 		}
 
 		if cfg.EnableQueryEngineFallback {
-			prometheusEngine := engine.NewPrometheusEngine(opts.PrometheusEngineOpts(), opts.Limits)
+			prometheusEngine := engine.NewPrometheusEngine(opts)
 			eng = compat.NewEngineWithFallback(streamingEngine, prometheusEngine, reg, logger)
 		} else {
 			eng = streamingEngine

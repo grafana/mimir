@@ -40,7 +40,7 @@ message EncodedQueryPlan {
   // explain requests extra diagnostic information in the query response.
   repeated types.ExplainValue explain = 9;
 
-  // useStartTimestamps overrides the engine's start timestamp setting for this query. Unset means use the engine default.
+  // useStartTimestamps sets whether the query uses start timestamps. Unset means it doesn't: the engine sets it from the tenant default when planning.
   google.protobuf.BoolValue useStartTimestamps = 10 [(gogoproto.wktpointer) = true];
 }
 

@@ -9,28 +9,22 @@ import (
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
 
+	"github.com/grafana/mimir/pkg/streamingpromql"                //lint:ignore faillint streamingpromql is fine
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions" //lint:ignore faillint requestoptions is fine
 	"github.com/grafana/mimir/pkg/util/limiter"                   //lint:ignore faillint limiter is fine
 )
 
-// StartTimestampsLimits provides the per-tenant default for using start timestamps in PromQL functions.
-type StartTimestampsLimits interface {
-	GetUseStartTimestamps(ctx context.Context) (bool, error)
-}
-
 type prometheusEngine struct {
-	inner              promql.QueryEngine
-	useStartTimestamps bool
-	limits             StartTimestampsLimits
+	inner  promql.QueryEngine
+	limits streamingpromql.QueryLimitsProvider
 }
 
 // NewPrometheusEngine configures query execution with memory tracking and start-timestamp collection.
-// If limits is not nil, it provides the start timestamps default for queries that don't override it.
-func NewPrometheusEngine(opts promql.EngineOpts, limits StartTimestampsLimits) promql.QueryEngine {
+// The per-tenant limits in opts provide the start timestamps setting for queries that don't override it.
+func NewPrometheusEngine(opts streamingpromql.EngineOpts) promql.QueryEngine {
 	return &prometheusEngine{
-		inner:              limiter.NewUnlimitedMemoryTrackerPromQLEngine(promql.NewEngine(opts)),
-		useStartTimestamps: opts.UseStartTimestamps,
-		limits:             limits,
+		inner:  limiter.NewUnlimitedMemoryTrackerPromQLEngine(promql.NewEngine(opts.PrometheusEngineOpts())),
+		limits: opts.Limits,
 	}
 }
 
@@ -58,15 +52,12 @@ func (e *prometheusEngine) NewRangeQuery(ctx context.Context, q storage.Queryabl
 	return &startTimestampQuery{Query: query, collectStartTimestamps: collectStartTimestamps}, nil
 }
 
-// resolveStartTimestamps returns whether the query uses start timestamps. If the query doesn't override it
-// and the tenant default enables it, it also returns options that tell the inner engine to use them.
+// resolveStartTimestamps returns whether the query uses start timestamps: the query's override if it has one,
+// otherwise the tenant default. If the tenant default applies and enables them, it also returns options that
+// tell the inner engine to use them.
 func (e *prometheusEngine) resolveStartTimestamps(ctx context.Context, opts promql.QueryOpts) (promql.QueryOpts, bool, error) {
-	option := requestoptions.StartTimestampsUnset
-	if opts != nil {
-		option = requestoptions.StartTimestampOptionFromBool(opts.UseStartTimestamps())
-	}
-	if option != requestoptions.StartTimestampsUnset || e.useStartTimestamps || e.limits == nil {
-		return opts, option.Resolve(e.useStartTimestamps), nil
+	if opts != nil && opts.UseStartTimestamps() != nil {
+		return opts, *opts.UseStartTimestamps(), nil
 	}
 
 	tenantDefault, err := e.limits.GetUseStartTimestamps(ctx)

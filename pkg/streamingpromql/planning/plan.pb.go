@@ -143,7 +143,7 @@ type EncodedQueryPlan struct {
 	CacheDisabled bool `protobuf:"varint,8,opt,name=cacheDisabled,proto3" json:"cacheDisabled,omitempty"`
 	// explain requests extra diagnostic information in the query response.
 	Explain []types.ExplainValue `protobuf:"varint,9,rep,packed,name=explain,proto3,enum=types.ExplainValue" json:"explain,omitempty"`
-	// useStartTimestamps overrides the engine's start timestamp setting for this query. Unset means use the engine default.
+	// useStartTimestamps sets whether the query uses start timestamps. Unset means it doesn't: the engine sets it from the tenant default when planning.
 	UseStartTimestamps *bool `protobuf:"bytes,10,opt,name=useStartTimestamps,proto3,wktptr" json:"useStartTimestamps,omitempty"`
 }
 
