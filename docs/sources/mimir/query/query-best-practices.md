@@ -51,7 +51,7 @@ Filtering data in the query provides the following benefits:
 
 Use these strategies to implement early filtering:
 
-- Use label selectors: Leverage precise label selectors within your PromQL query to narrow down the dataset from the start. For more information, refer to [Use Label Selectors](#use-label-selectors).
+- Use label selectors: Leverage precise label selectors within your PromQL query to narrow down the dataset from the start. For more information, refer to [Use label matchers](#use-label-matchers).
 - Apply functions and aggregations: If you need to transform or aggregate data, do so within the query. For example, `sum by (job) (metric_name)` is more efficient than retrieving all `metric_name` series and then summing them in Grafana.
 
 ## Use recording rules
