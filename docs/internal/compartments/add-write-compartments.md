@@ -8,8 +8,7 @@ The examples go from `N` to `N+1` write compartments,
 so the new write compartment is `wc-N`.
 
 This page doesn't cover how to remove a write compartment.
-To enable compartments on a cell that runs without them,
-see [Convert a cell to compartments](./convert-classic-cell.md).
+A cell must be [converted to compartments](./convert-classic-cell.md) before increasing the number of write compartments.
 
 ## Overview
 
