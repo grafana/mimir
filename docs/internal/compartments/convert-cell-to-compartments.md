@@ -98,8 +98,6 @@ Make sure that:
    and write the results through the distributors.
    Compartments require it.
    See [Ruler](./ruler.md).
-3. Every component runs a version that supports `-compartments.compartment-0-without-suffix`
-   and the overrides of the topic and the bucket name.
 
 ## Enable compartments
 
