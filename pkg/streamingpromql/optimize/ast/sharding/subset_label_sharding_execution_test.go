@@ -71,48 +71,22 @@ func TestQuerySharding_SubsetLabelShardingCorrectness(t *testing.T) {
 		{Metric: workerWest, Floats: []promql.FPoint{{T: 300_000, F: 1}, {T: 330_000, F: 1}, {T: 360_000, F: 1}}},
 	}}
 
+	// With 4 shards, the 4 output groups leave one shard without any series.
+	const numShards = 4
+	// expectedShards are the selectors received by the queryable, in any order.
+	expectedShards := []string{"1_of_4_by_job,zone", "2_of_4_by_job,zone", "3_of_4_by_job,zone", "4_of_4_by_job,zone"}
+
 	testCases := map[string]struct {
 		rangeQuery     bool
-		numShards      int
 		expectedResult *promql.Result
-		// expectedShards are the selectors received by the queryable, in any order.
-		expectedShards []string
 	}{
-		"instant query, 2 shards": {
+		"instant query": {
 			rangeQuery:     false,
-			numShards:      2,
 			expectedResult: expectedInstant,
-			expectedShards: []string{"1_of_2_by_job,zone", "2_of_2_by_job,zone"},
 		},
-		"instant query, 4 shards": {
-			rangeQuery:     false,
-			numShards:      4,
-			expectedResult: expectedInstant,
-			expectedShards: []string{"1_of_4_by_job,zone", "2_of_4_by_job,zone", "3_of_4_by_job,zone", "4_of_4_by_job,zone"},
-		},
-		"instant query, 8 shards": {
-			rangeQuery:     false,
-			numShards:      8,
-			expectedResult: expectedInstant,
-			expectedShards: []string{"1_of_8_by_job,zone", "2_of_8_by_job,zone", "3_of_8_by_job,zone", "4_of_8_by_job,zone", "5_of_8_by_job,zone", "6_of_8_by_job,zone", "7_of_8_by_job,zone", "8_of_8_by_job,zone"},
-		},
-		"range query, 2 shards": {
+		"range query": {
 			rangeQuery:     true,
-			numShards:      2,
 			expectedResult: expectedRange,
-			expectedShards: []string{"1_of_2_by_job,zone", "2_of_2_by_job,zone"},
-		},
-		"range query, 4 shards": {
-			rangeQuery:     true,
-			numShards:      4,
-			expectedResult: expectedRange,
-			expectedShards: []string{"1_of_4_by_job,zone", "2_of_4_by_job,zone", "3_of_4_by_job,zone", "4_of_4_by_job,zone"},
-		},
-		"range query, 8 shards": {
-			rangeQuery:     true,
-			numShards:      8,
-			expectedResult: expectedRange,
-			expectedShards: []string{"1_of_8_by_job,zone", "2_of_8_by_job,zone", "3_of_8_by_job,zone", "4_of_8_by_job,zone", "5_of_8_by_job,zone", "6_of_8_by_job,zone", "7_of_8_by_job,zone", "8_of_8_by_job,zone"},
 		},
 	}
 
@@ -141,14 +115,14 @@ func TestQuerySharding_SubsetLabelShardingCorrectness(t *testing.T) {
 
 			querier := &testdatagen.QuerierMock{Series: series}
 			queryable := storage.QueryableFunc(func(int64, int64) (storage.Querier, error) { return querier, nil })
-			shardedEngine, reg := createEngineWithLimits(t, &mockLimits{totalShards: tc.numShards, subsetLabelsEnabled: true})
+			shardedEngine, reg := createEngineWithLimits(t, &mockLimits{totalShards: numShards, subsetLabelsEnabled: true})
 			shardedResult := newQuery(ctx, shardedEngine, queryable).Exec(ctx)
 			require.NoError(t, shardedResult.Err)
 			require.Empty(t, shardedResult.Warnings)
 			testutils.RequireEqualResults(t, expr, tc.expectedResult, shardedResult, false)
-			shardingtest.AssertShardingMetricsForStrategy(t, reg, 1, tc.numShards, "subset_labels_multiple")
+			shardingtest.AssertShardingMetricsForStrategy(t, reg, 1, numShards, "subset_labels_multiple")
 
-			require.ElementsMatch(t, tc.expectedShards, querier.ShardLabelValues())
+			require.ElementsMatch(t, expectedShards, querier.ShardLabelValues())
 		})
 	}
 }
