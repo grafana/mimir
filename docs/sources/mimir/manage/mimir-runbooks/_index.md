@@ -3076,7 +3076,8 @@ How to **fix** it:
 
 - Check the CPU utilization of the distributors. If it's high, scale out the distributors.
 - Check the `cortex_distributor_push_processing_wait_duration_seconds` and `cortex_distributor_push_processing_waiting_requests` metrics to see how long write requests wait, and whether all distributors are affected.
-- If the CPU utilization is low, write requests are waiting for something else while they're processed, for example for the usage-tracker. Consider increasing `-distributor.push-processing-limit.max-concurrency`.
+- Check `cortex_discarded_requests_total{reason="distributor_max_push_processing_wait"}` to see which tenants have their write requests rejected. Write requests are processed in order of arrival, so the affected tenants aren't necessarily the ones causing the load.
+- If the CPU utilization is low, write requests are waiting for something else while they're processed, for example for the usage-tracker. If clients send write requests to the distributors over plain HTTP, slow uploads count towards the limit too, because the request body is read while the request is processed. Consider increasing `-distributor.push-processing-limit.max-concurrency`.
 
 ### err-mimir-ingester-max-ingestion-rate
 

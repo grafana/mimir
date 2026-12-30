@@ -195,7 +195,12 @@ func TestDistributor_PushProcessingLimit(t *testing.T) {
 		cortex_distributor_instance_rejected_requests_total{reason="distributor_max_inflight_push_requests_bytes"} 0
 		cortex_distributor_instance_rejected_requests_total{reason="distributor_max_ingestion_rate"} 0
 		cortex_distributor_instance_rejected_requests_total{reason="distributor_max_push_processing_wait"} 1
-	`), "cortex_distributor_instance_rejected_requests_total"))
+		# HELP cortex_discarded_requests_total The total number of requests that were discarded due to rate limiting.
+		# TYPE cortex_discarded_requests_total counter
+		cortex_discarded_requests_total{reason="distributor_max_push_processing_wait",user="user"} 1
+	`), "cortex_distributor_instance_rejected_requests_total", "cortex_discarded_requests_total"))
+	d.cleanupInactiveUser("user")
+	require.Zero(t, testutil.CollectAndCount(d.discardedRequestsPushProcessingWait))
 
 	// Once the first request only waits for Kafka, the next one is processed.
 	close(allowProcessing)

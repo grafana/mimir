@@ -201,7 +201,8 @@ type Distributor struct {
 	discardedMetadataRateLimited       *prometheus.CounterVec
 
 	// Metrics for data rejected for hitting per-instance limits
-	rejectedRequests *prometheus.CounterVec
+	rejectedRequests                    *prometheus.CounterVec
+	discardedRequestsPushProcessingWait *prometheus.CounterVec
 
 	sampleValidationMetrics   *sampleValidationMetrics
 	exemplarValidationMetrics *exemplarValidationMetrics
@@ -709,6 +710,7 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 			Name: "cortex_distributor_instance_rejected_requests_total",
 			Help: "Requests discarded for hitting per-instance limits",
 		}, []string{"reason"}),
+		discardedRequestsPushProcessingWait: validation.DiscardedRequestsCounter(reg, reasonDistributorMaxPushProcessingWait),
 
 		sampleValidationMetrics:   newSampleValidationMetrics(reg),
 		exemplarValidationMetrics: newExemplarValidationMetrics(reg),
@@ -1050,6 +1052,7 @@ func (d *Distributor) cleanupInactiveUser(userID string) {
 	d.discardedSamplesPerUserSeriesLimit.DeletePartialMatch(filter)
 	d.discardedSamplesRateLimited.DeletePartialMatch(filter)
 	d.discardedRequestsRateLimited.DeleteLabelValues(userID)
+	d.discardedRequestsPushProcessingWait.DeleteLabelValues(userID)
 	d.discardedExemplarsRateLimited.DeleteLabelValues(userID)
 	d.discardedMetadataRateLimited.DeleteLabelValues(userID)
 
@@ -2506,6 +2509,7 @@ func (d *Distributor) limitsMiddleware(next PushFunc) PushFunc {
 			if err != nil {
 				if errors.Is(err, errPushProcessingMaxWaitReached) {
 					d.rejectedRequests.WithLabelValues(reasonDistributorMaxPushProcessingWait).Inc()
+					d.discardedRequestsPushProcessingWait.WithLabelValues(userID).Inc()
 				}
 				return err
 			}
