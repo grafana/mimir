@@ -438,6 +438,7 @@ func (m *FunctionOverRangeVectorSplit[T]) NextSeries(ctx context.Context) (types
 	}
 
 	pieces := m.pieces
+	defer clear(m.pieces[:cap(m.pieces)])
 	for _, splitSeries := range splitSeriesList {
 		var err error
 		pieces, err = m.splits[splitSeries.SplitIdx].AppendResultsAt(ctx, splitSeries.SplitLocalSeriesIdx, pieces)
