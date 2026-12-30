@@ -62,12 +62,22 @@ func rate(isRate bool) RangeVectorStepFunction {
 		// of the float and histogram branches does not matter.
 
 		// If the selector returned start timestamps for these points, use them to detect counter resets and to avoid
-		// extrapolating past the start of the series. This can produce a result from a single float,
+		// extrapolating past the start of the series. This can produce a result from a single float or histogram,
 		// as long as its start timestamp is inside the range.
 		if fCount > 0 && !smoothedOrAnchored && step.Floats.HasStartTimestamps() {
 			stHead, stTail := step.Floats.UnsafeStartTimestamps()
 			val, ok := floatRateWithStartTimestamps(isRate, fCount, fHead, fTail, stHead, stTail, step.RangeStart, step.RangeEnd, rangeSeconds, emitAnnotation)
 			return val, ok, nil, nil
+		}
+
+		if hCount > 0 && !smoothedOrAnchored && step.Histograms.HasStartTimestamps() {
+			stHead, stTail := step.Histograms.UnsafeStartTimestamps()
+			val, err := histogramRateWithStartTimestamps(isRate, hCount, hHead, hTail, stHead, stTail, step.RangeStart, step.RangeEnd, rangeSeconds, emitAnnotation)
+			if err != nil {
+				err = NativeHistogramErrorToAnnotation(err, emitAnnotation)
+				return 0, false, nil, err
+			}
+			return 0, false, val, nil
 		}
 
 		if fCount >= 2 {
@@ -107,39 +117,66 @@ func histogramRate(isRate bool, hCount int, hView *types.HPointRingBufferView, r
 	}
 
 	hHead, hTail := hView.UnsafePoints()
-	firstPoint, lastPoint, delta, fpHistCount, err := CalculateHistogramDelta(hHead, hTail, emitAnnotation)
+	firstPoint, lastPoint, delta, firstCountBeforeReset, err := CalculateHistogramDelta(hHead, hTail, nil, nil, emitAnnotation)
 	if err != nil {
 		return nil, err
 	}
 
-	val := CalculateHistogramRate(true, isRate, rangeStart, rangeEnd, rangeSeconds, firstPoint, lastPoint, delta, hCount, fpHistCount)
+	val := CalculateHistogramRate(true, isRate, rangeStart, rangeEnd, rangeSeconds, firstPoint, lastPoint, delta, hCount, firstCountBeforeReset)
 	return val, err
 }
 
-func CalculateHistogramDelta(hHead, hTail []promql.HPoint, emitAnnotation types.EmitAnnotationFunc) (firstPoint, lastPoint promql.HPoint, delta *histogram.FloatHistogram, fpHistCount float64, err error) {
+// CalculateHistogramDelta calculates the delta for histogram samples, handling counter resets.
+// hHead must not be empty, and hHead and hTail must contain at least two points between them, as returned by
+// HPointRingBufferView.UnsafePoints.
+//
+// If there is a counter reset between the first and second points, the returned firstPoint has its histogram replaced
+// with an empty one, so that the delta doesn't subtract the first point. firstCountBeforeReset is always the count of
+// the original first histogram, for use in CalculateHistogramRate. The histograms in hHead and hTail aren't modified.
+//
+// If stHead is not nil, it also uses the start timestamps in stHead and stTail to detect counter resets, and emits
+// a warning (at most once) if a point's start timestamp overlaps the previous point. stHead and stTail must
+// match hHead and hTail, as returned by HPointRingBufferView.UnsafeStartTimestamps. Pass nil for both to ignore
+// start timestamps.
+func CalculateHistogramDelta(hHead, hTail []promql.HPoint, stHead, stTail []int64, emitAnnotation types.EmitAnnotationFunc) (firstPoint, lastPoint promql.HPoint, delta *histogram.FloatHistogram, firstCountBeforeReset float64, err error) {
+	useStartTimestamps := stHead != nil
+
 	firstPoint = hHead[0]
 	hHead = hHead[1:]
+
+	var firstStartTimestamp int64
+	if useStartTimestamps {
+		firstStartTimestamp = stHead[0]
+		stHead = stHead[1:]
+	}
 
 	if firstPoint.H.CounterResetHint == histogram.GaugeType {
 		emitAnnotation(annotations.NewNativeHistogramNotCounterWarning)
 	}
 
 	var secondPoint promql.HPoint
+	var secondStartTimestamp int64
 	if len(hHead) > 0 {
 		secondPoint = hHead[0]
+		if useStartTimestamps {
+			secondStartTimestamp = stHead[0]
+		}
 	} else {
 		secondPoint = hTail[0]
+		if useStartTimestamps {
+			secondStartTimestamp = stTail[0]
+		}
 	}
 
 	// Store the original first point count before potential reset.
 	// It's needed to calculate the rate correctly later.
-	fpHistCount = firstPoint.H.Count
+	firstCountBeforeReset = firstPoint.H.Count
 
 	// Ignore the first point if there is a counter reset between the first and second point.
 	// This means we'll ignore any incompatibility between the layout of the first and second point,
 	// which doesn't matter because we're not going to use the first point any way.
 	// See https://github.com/prometheus/prometheus/pull/15902 for more explanation.
-	if secondPoint.H.DetectReset(firstPoint.H) {
+	if (useStartTimestamps && isStartTimestampReset(firstStartTimestamp, firstPoint.T, secondStartTimestamp, secondPoint.T)) || secondPoint.H.DetectReset(firstPoint.H) {
 		firstPoint.H = &histogram.FloatHistogram{
 			Schema:       secondPoint.H.Schema,
 			CustomValues: secondPoint.H.CustomValues,
@@ -178,10 +215,26 @@ func CalculateHistogramDelta(hHead, hTail []promql.HPoint, emitAnnotation types.
 		emitAnnotation(NewSubMismatchedCustomBucketsHistogramInfo)
 	}
 	previousValue := firstPoint.H
+	previousT := firstPoint.T
+	previousStartTimestamp := firstStartTimestamp
+	overlapDetected := false
 
-	accumulate := func(points []promql.HPoint) error {
-		for _, p := range points {
-			if p.H.DetectReset(previousValue) {
+	accumulate := func(points []promql.HPoint, startTimestamps []int64) error {
+		for i, p := range points {
+			startTimestampReset := false
+			if useStartTimestamps {
+				startTimestamp := startTimestamps[i]
+
+				if !overlapDetected && checkStartTimeOverlap(previousStartTimestamp, previousT, startTimestamp) {
+					emitAnnotation(annotations.NewStartTimeOverlapWarning)
+					overlapDetected = true
+				}
+
+				startTimestampReset = isStartTimestampReset(previousStartTimestamp, previousT, startTimestamp, p.T)
+				previousStartTimestamp = startTimestamp
+			}
+
+			if startTimestampReset || p.H.DetectReset(previousValue) {
 				// Counter reset.
 				_, _, nhcbBoundsReconciled, err := delta.Add(previousValue)
 				if err != nil {
@@ -205,16 +258,17 @@ func CalculateHistogramDelta(hHead, hTail []promql.HPoint, emitAnnotation types.
 			}
 
 			previousValue = p.H
+			previousT = p.T
 		}
 		return nil
 	}
 
-	err = accumulate(hHead)
+	err = accumulate(hHead, stHead)
 	if err != nil {
 		return promql.HPoint{}, promql.HPoint{}, nil, 0, err
 
 	}
-	err = accumulate(hTail)
+	err = accumulate(hTail, stTail)
 	if err != nil {
 		return promql.HPoint{}, promql.HPoint{}, nil, 0, err
 
@@ -226,7 +280,7 @@ func CalculateHistogramDelta(hHead, hTail []promql.HPoint, emitAnnotation types.
 			return promql.HPoint{}, promql.HPoint{}, nil, 0, err
 		}
 	}
-	return firstPoint, lastPoint, delta, fpHistCount, nil
+	return firstPoint, lastPoint, delta, firstCountBeforeReset, nil
 }
 
 // calculateFloatDelta calculates the delta for float samples, handling counter resets.
@@ -270,7 +324,7 @@ func floatRate(isRate bool, fCount int, fHead []promql.FPoint, fTail []promql.FP
 
 // This is based on extrapolatedRate from promql/functions.go.
 // https://github.com/prometheus/prometheus/pull/13725 has a good explanation of the intended behaviour here.
-func CalculateHistogramRate(isCounter, isRate bool, rangeStart, rangeEnd int64, rangeSeconds float64, firstPoint, lastPoint promql.HPoint, delta *histogram.FloatHistogram, count int, fpHistCountBeforeReset float64) *histogram.FloatHistogram {
+func CalculateHistogramRate(isCounter, isRate bool, rangeStart, rangeEnd int64, rangeSeconds float64, firstPoint, lastPoint promql.HPoint, delta *histogram.FloatHistogram, count int, firstCountBeforeReset float64) *histogram.FloatHistogram {
 	durationToStart := float64(firstPoint.T-rangeStart) / 1000
 	durationToEnd := float64(rangeEnd-lastPoint.T) / 1000
 
@@ -283,7 +337,7 @@ func CalculateHistogramRate(isCounter, isRate bool, rangeStart, rangeEnd int64, 
 		durationToStart = averageDurationBetweenSamples / 2
 	}
 
-	if isCounter && delta.Count > 0 && fpHistCountBeforeReset >= 0 {
+	if isCounter && delta.Count > 0 && firstCountBeforeReset >= 0 {
 		// Counters cannot be negative. If we have any slope at all
 		// (i.e. delta went up), we can extrapolate the zero point
 		// of the counter. If the duration to the zero point is shorter
@@ -291,7 +345,7 @@ func CalculateHistogramRate(isCounter, isRate bool, rangeStart, rangeEnd int64, 
 		// of the series, thereby avoiding extrapolation to negative
 		// counter values.
 		// Use the original count before any reset handling.
-		durationToZero := sampledInterval * (fpHistCountBeforeReset / delta.Count)
+		durationToZero := sampledInterval * (firstCountBeforeReset / delta.Count)
 		if durationToZero < durationToStart {
 			durationToStart = durationToZero
 		}

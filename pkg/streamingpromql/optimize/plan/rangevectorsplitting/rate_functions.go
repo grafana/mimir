@@ -105,12 +105,15 @@ func rateGenerateHistogram(hHead, hTail []promql.HPoint, hCount int, emitAnnotat
 
 	originalFirstHistProto := mimirpb.FromFloatHistogramToHistogramProto(0, firstPoint.H.Copy())
 
-	// firstPoint and fpHistCount returned from CalculateHistogramDelta() are ignored and instead use the original
+	// firstPoint and firstCountBeforeReset returned from CalculateHistogramDelta() are ignored and instead use the original
 	// first point. CalculateHistogramDelta() will return a first point that could be empty if the second point is a
 	// counter reset. This makes sense in the non-split case, but in the split case, in combine, we need to take the
 	// delta between the original first sample of a split range and the last sample of the previous range. Using the
 	// empty updated firstPoint would result in an incorrect delta calculation.
-	_, lastPoint, delta, _, err := functions.CalculateHistogramDelta(hHead, hTail, emitAnnotation)
+	//
+	// There are no start timestamps to pass: the range vector splitting optimization pass doesn't split rate or
+	// increase when start timestamps are enabled, as RateIntermediate doesn't carry them.
+	_, lastPoint, delta, _, err := functions.CalculateHistogramDelta(hHead, hTail, nil, nil, emitAnnotation)
 	if err != nil {
 		err = functions.NativeHistogramErrorToAnnotation(err, emitAnnotation)
 		if err == nil {

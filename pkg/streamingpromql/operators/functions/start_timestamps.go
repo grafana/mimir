@@ -6,6 +6,7 @@
 package functions
 
 import (
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/util/annotations"
 
@@ -64,8 +65,8 @@ func checkStartTimeOverlap(prevStartTimestamp, prevTimestamp, currStartTimestamp
 // taking the corresponding start timestamps in stHead and stTail into account.
 //
 // count is the number of points in fHead and fTail. fHead must not be empty, and the points must not be from an
-// anchored or smoothed selector. stHead and stTail must
-// match fHead and fTail, as returned by FPointRingBufferView.UnsafeStartTimestamps.
+// anchored or smoothed selector. stHead and stTail must match fHead and fTail, as returned by
+// FPointRingBufferView.UnsafeStartTimestamps.
 //
 // It returns false if there is no result for this step.
 //
@@ -89,7 +90,9 @@ func floatRateWithStartTimestamps(
 
 	// Note that rangeStart is exclusive, so a start timestamp equal to rangeStart is outside the range.
 	if firstStartTimestamp := stHead[0]; firstStartTimestamp != 0 && firstStartTimestamp > rangeStart && firstStartTimestamp < firstPoint.T {
-		return floatRateFromStartTimestamp(isRate, firstPoint, lastPoint, firstStartTimestamp, delta, count, rangeEnd, rangeSeconds), true
+		// The increase from the zero-valued sample at the start timestamp to the first point is the first point's value.
+		factor := startTimestampExtrapolationFactor(isRate, firstPoint.T, lastPoint.T, firstStartTimestamp, count, rangeEnd, rangeSeconds)
+		return (delta + firstPoint.F) * factor, true
 	}
 
 	if count < 2 {
@@ -142,32 +145,95 @@ func calculateFloatDeltaWithStartTimestamps(fHead, fTail []promql.FPoint, stHead
 	return firstPoint, lastPoint, delta
 }
 
-// floatRateFromStartTimestamp calculates rate() or increase() for points whose first point has a start timestamp
-// inside the range, assuming there is a zero-valued sample at that start timestamp.
+// startTimestampExtrapolationFactor returns the factor to multiply the increase by when the first point has a start
+// timestamp inside the range, and so there is assumed to be a zero-valued sample at that start timestamp. The increase
+// must already include the increase from that zero-valued sample to the first point.
 //
 // It doesn't extrapolate towards the start of the range, as the series starts at the start timestamp. It extrapolates
-// towards the end of the range in the same way as CalculateFloatRate, using the average duration between the points
-// themselves. With a single point there's no average duration, so there's no extrapolation towards the end either.
+// towards the end of the range in the same way as CalculateFloatRate and CalculateHistogramRate, using the average
+// duration between the points themselves. With a single point there's no average duration, so there's no
+// extrapolation towards the end either.
 //
 // This is the start timestamp case of extrapolatedRate in Prometheus' promql/functions.go.
-func floatRateFromStartTimestamp(isRate bool, firstPoint, lastPoint promql.FPoint, firstStartTimestamp int64, delta float64, count int, rangeEnd int64, rangeSeconds float64) float64 {
+func startTimestampExtrapolationFactor(isRate bool, firstT, lastT, firstStartTimestamp int64, count int, rangeEnd int64, rangeSeconds float64) float64 {
 	var averageDurationBetweenSamples float64
 	if count > 1 {
-		averageDurationBetweenSamples = float64(lastPoint.T-firstPoint.T) / 1000 / float64(count-1)
+		averageDurationBetweenSamples = float64(lastT-firstT) / 1000 / float64(count-1)
 	}
 
-	durationToEnd := float64(rangeEnd-lastPoint.T) / 1000
+	durationToEnd := float64(rangeEnd-lastT) / 1000
 	if durationToEnd >= averageDurationBetweenSamples*1.1 {
 		durationToEnd = averageDurationBetweenSamples / 2
 	}
 
-	// firstStartTimestamp is before firstPoint, so sampledInterval is never zero.
-	sampledInterval := float64(lastPoint.T-firstStartTimestamp) / 1000
+	// firstStartTimestamp is before the first point, so sampledInterval is never zero.
+	sampledInterval := float64(lastT-firstStartTimestamp) / 1000
 	factor := (sampledInterval + durationToEnd) / sampledInterval
 	if isRate {
 		factor /= rangeSeconds
 	}
 
-	// The increase from the zero-valued sample to the first point is the first point's value.
-	return (delta + firstPoint.F) * factor
+	return factor
+}
+
+// histogramRateWithStartTimestamps calculates rate() or increase() for the histogram points in hHead and hTail,
+// taking the corresponding start timestamps in stHead and stTail into account. It's the histogram equivalent of
+// floatRateWithStartTimestamps.
+//
+// count is the number of points in hHead and hTail. hHead must not be empty, and the points must not be from an
+// anchored or smoothed selector. stHead and stTail must match hHead and hTail, as returned by
+// HPointRingBufferView.UnsafeStartTimestamps.
+//
+// It returns nil if there is no result for this step.
+//
+// This is based on the histogram handling in extrapolatedRate and histogramRate from Prometheus' promql/functions.go.
+func histogramRateWithStartTimestamps(
+	isRate bool,
+	count int,
+	hHead, hTail []promql.HPoint,
+	stHead, stTail []int64,
+	rangeStart, rangeEnd int64,
+	rangeSeconds float64,
+	emitAnnotation types.EmitAnnotationFunc,
+) (*histogram.FloatHistogram, error) {
+	// CalculateHistogramDelta replaces the first histogram with an empty one if there's a counter reset after it,
+	// so keep the original: the start timestamp case below needs it.
+	originalFirstPoint := hHead[0]
+	firstStartTimestamp := stHead[0]
+
+	// Note that rangeStart is exclusive, so a start timestamp equal to rangeStart is outside the range.
+	firstStartTimestampInRange := firstStartTimestamp != 0 && firstStartTimestamp > rangeStart && firstStartTimestamp < originalFirstPoint.T
+
+	if count < 2 {
+		if !firstStartTimestampInRange {
+			// There's a single point, and it doesn't have a start timestamp we can use to calculate the increase.
+			return nil, nil
+		}
+
+		// The increase from the zero-valued sample at the start timestamp to the point is the point itself.
+		// This keeps the point's counter reset hint and doesn't compact it.
+		delta := originalFirstPoint.H.Copy()
+		factor := startTimestampExtrapolationFactor(isRate, originalFirstPoint.T, originalFirstPoint.T, firstStartTimestamp, count, rangeEnd, rangeSeconds)
+		return delta.Mul(factor), nil
+	}
+
+	firstPoint, lastPoint, delta, firstCountBeforeReset, err := CalculateHistogramDelta(hHead, hTail, stHead, stTail, emitAnnotation)
+	if err != nil {
+		return nil, err
+	}
+
+	if !firstStartTimestampInRange {
+		return CalculateHistogramRate(true, isRate, rangeStart, rangeEnd, rangeSeconds, firstPoint, lastPoint, delta, count, firstCountBeforeReset), nil
+	}
+
+	delta.CounterResetHint = histogram.GaugeType
+	delta.Compact(0)
+
+	// The increase from the zero-valued sample at the start timestamp to the first point is the first point itself.
+	if ok, err := addHistogramWithAnnotations(delta, originalFirstPoint.H, emitAnnotation); !ok {
+		return nil, err
+	}
+
+	factor := startTimestampExtrapolationFactor(isRate, firstPoint.T, lastPoint.T, firstStartTimestamp, count, rangeEnd, rangeSeconds)
+	return delta.Mul(factor), nil
 }
