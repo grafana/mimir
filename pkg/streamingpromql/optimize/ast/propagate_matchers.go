@@ -124,6 +124,14 @@ func (s labelSet) intersect(o labelSet) labelSet {
 	}
 }
 
+func groupedFillActive(vectorMatching *parser.VectorMatching) bool {
+	if vectorMatching == nil || (vectorMatching.Card != parser.CardOneToMany && vectorMatching.Card != parser.CardManyToOne) {
+		return false
+	}
+
+	return vectorMatching.FillValues.LHS != nil || vectorMatching.FillValues.RHS != nil
+}
+
 // filter returns the matchers on labels in s. Matchers on internal labels such as __name__ are
 // never propagated, because different selectors usually select different metric names.
 func (s labelSet) filter(matchers []*labels.Matcher) []*labels.Matcher {
@@ -177,6 +185,11 @@ func merge(a, b expressionInfo) expressionInfo {
 func (mapper *propagateMatchers) propagateMatchersInBinaryExpr(e *parser.BinaryExpr) expressionInfo {
 	l := mapper.propagateMatchersAndExtractVectorSelectors(e.LHS)
 	r := mapper.propagateMatchersAndExtractVectorSelectors(e.RHS)
+	if groupedFillActive(e.VectorMatching) {
+		// Grouped fill can change which side supplies the output labels for unmatched series.
+		// Process each side independently, but do not propagate across or out of this expression.
+		return expressionInfo{}
+	}
 	if e.Op == parser.LOR {
 		// `or` returns the series without a match from both sides, so matchers cannot propagate
 		// across it or out of it. The calls above still process the binary expressions inside each side.
