@@ -5,7 +5,7 @@
 
 FROM registry.k8s.io/kustomize/kustomize:v5.4.3 AS kustomize
 FROM alpine/helm:3.17.2 AS helm
-FROM golang:1.26.12-trixie@sha256:b2c8c53becd3d01a624909c470eb30447fd04bbdd6785b24dfc6ec9842f73045
+FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50
 ARG goproxyValue
 ENV GOPROXY=${goproxyValue}
 ENV SKOPEO_DEPS="libgpgme-dev libassuan-dev libbtrfs-dev libdevmapper-dev pkg-config"
@@ -40,7 +40,7 @@ RUN GOARCH=$(go env GOARCH) && \
     chmod a+x /usr/bin/tk
 
 # renovate: depName=github.com/golangci/golangci-lint
-ENV GOLANGCI_LINT_VERSION=2.12.2
+ENV GOLANGCI_LINT_VERSION=2.14.0
 RUN curl -sfL https://raw.githubusercontent.com/golangci/golangci-lint/v"${GOLANGCI_LINT_VERSION}"/install.sh| sh -s -- -b /usr/bin v"${GOLANGCI_LINT_VERSION}"
 
 ENV SKOPEO_VERSION=v1.15.1
@@ -53,7 +53,6 @@ RUN GO111MODULE=on \
 	go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.6 && \
 	go install github.com/gogo/protobuf/protoc-gen-gogoslick@v1.3.2 && \
 	go install github.com/weaveworks/tools/cover@bdd647e92546027e12cdde3ae0714bb495e43013 && \
-	go install github.com/fatih/faillint@v1.15.0 && \
 	go install github.com/campoy/embedmd@v1.0.0 && \
 	go install github.com/jsonnet-bundler/jsonnet-bundler/cmd/jb@v0.4.0 && \
 	go install github.com/monitoring-mixins/mixtool/cmd/mixtool@b97ae11 && \
@@ -65,6 +64,13 @@ RUN GO111MODULE=on \
 	go install github.com/uber-go/gopatch@v0.4.0 && \
 	go install github.com/bufbuild/buf/cmd/buf@v1.55.1 && \
 	rm -rf /go/pkg /go/src /root/.cache
+
+# faillint v1.15.0 pins golang.org/x/tools v0.30.0, which can't load Go 1.27 packages.
+RUN mkdir /tmp/faillint && cd /tmp/faillint && \
+	go mod init faillint && \
+	go get github.com/fatih/faillint@v1.15.0 golang.org/x/tools@v0.52.0 && \
+	go install github.com/fatih/faillint && \
+	cd / && rm -rf /tmp/faillint /go/pkg /go/src /root/.cache
 
 COPY --from=helm /usr/bin/helm /usr/bin/helm
 COPY --from=kustomize /app/kustomize /usr/bin/kustomize
