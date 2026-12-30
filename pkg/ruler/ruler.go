@@ -1527,8 +1527,7 @@ func (r *Ruler) getLocalRules(ctx context.Context, userID string, req RulesReque
 
 // getRuleGroupNextToken returns the pagination token pointing at the given rule group, encoded as
 // base64("<namespace>/<group>"). The namespace has '%' and '/' escaped (as "%25" and "%2F") so that the first '/'
-// always separates the namespace from the group name, which can itself contain '/'. The token format is unchanged
-// for namespaces containing neither character.
+// always separates the namespace from the group name, which can itself contain '/'.
 func getRuleGroupNextToken(namespace, group string) string {
 	escapedNamespace := strings.NewReplacer("%", "%25", "/", "%2F").Replace(namespace)
 	return base64.URLEncoding.EncodeToString([]byte(escapedNamespace + "/" + group))
