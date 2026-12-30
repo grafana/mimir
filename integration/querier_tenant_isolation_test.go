@@ -43,8 +43,8 @@ func testQuerierTenantIsolation(t *testing.T, fromBlocks bool) {
 	const step = time.Minute
 	end := time.Now().Truncate(time.Second)
 	if fromBlocks {
-		// Keep the entire query range outside the ingester lookback window.
-		end = end.Add(-time.Minute)
+		// Keep both samples in the same TSDB block range so each tenant flushes one block.
+		end = end.Truncate(time.Hour).Add(-step)
 	}
 	start := end.Add(-step)
 	sample := func(name string, value model.SampleValue) *model.Sample {
