@@ -7168,6 +7168,14 @@ The `compactor` block configures the compactor component.
 # CLI flag: -compactor.cleanup-concurrency
 [cleanup_concurrency: <int> | default = 20]
 
+# (experimental) When enabled, the compactor checks the ring for changes and
+# runs blocks cleanup and maintenance, including the bucket index update, for
+# the tenants it starts owning without waiting for the next cleanup interval. A
+# tenant is skipped if its bucket index was updated within the last half of the
+# cleanup interval.
+# CLI flag: -compactor.cleanup-on-ring-change
+[cleanup_on_ring_change: <boolean> | default = false]
+
 # (advanced) Time before a block marked for deletion is deleted from bucket. If
 # not 0, blocks will be marked for deletion and the compactor component will
 # permanently delete blocks marked for deletion from the bucket. If 0, blocks

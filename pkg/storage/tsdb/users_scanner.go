@@ -95,6 +95,26 @@ func (s *UsersScanner) ScanUsers(ctx context.Context) (users, markedForDeletion 
 	return users, markedForDeletion, nil
 }
 
+// LastListedOwnedUsers returns the users owned by this instance among the ones found by the last successful
+// listing, without listing the bucket again. Users marked for deletion are not filtered out.
+func (s *UsersScanner) LastListedOwnedUsers() []string {
+	listed := s.listedUsers.Load()
+	if listed == nil {
+		return nil
+	}
+
+	var owned []string
+	for _, userID := range *listed {
+		ok, err := s.isOwned(userID)
+		if err != nil {
+			level.Warn(s.logger).Log("msg", "unable to check if user is owned by this shard", "user", userID, "err", err)
+		} else if ok {
+			owned = append(owned, userID)
+		}
+	}
+	return owned
+}
+
 func (s *UsersScanner) Stop() {
 	s.stopListings(errors.New("users scanner stopped"))
 	// listings.Do waits until the running listing, if any, returns, ensuring we've stopped.

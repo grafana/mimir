@@ -57,6 +57,30 @@ func TestUsersScanner_ScanUsers_ShouldReturnUsersForWhichOwnerCheckOrTenantDelet
 	assert.Empty(t, deleted)
 }
 
+func TestUsersScanner_LastListedOwnedUsers(t *testing.T) {
+	bucketClient := &bucket.ClientMock{}
+	bucketClient.MockIter("", []string{"user-1", "user-2", "user-3"}, nil)
+	bucketClient.MockExists(path.Join("user-1", TenantDeletionMarkPath), false, nil)
+	bucketClient.MockExists(path.Join("user-2", TenantDeletionMarkPath), true, nil)
+	bucketClient.MockExists(path.Join("user-3", TenantDeletionMarkPath), false, nil)
+
+	isOwned := func(userID string) (bool, error) {
+		if userID == "user-3" {
+			return false, errors.New("failed to check if user is owned")
+		}
+		return true, nil
+	}
+
+	s := NewUsersScanner(bucketClient, isOwned, time.Minute, log.NewNopLogger(), nil)
+	defer s.Stop()
+	assert.Nil(t, s.LastListedOwnedUsers())
+
+	_, _, err := s.ScanUsers(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"user-1", "user-2"}, s.LastListedOwnedUsers())
+	bucketClient.AssertNumberOfCalls(t, "Iter", 1)
+}
+
 func TestUsersScanner_ScanUsers_ShouldNotReturnPrefixedUsedByMimirInternals(t *testing.T) {
 	bucketClient := &bucket.ClientMock{}
 	bucketClient.MockIter("", []string{"user-1", "user-2", bucket.MimirInternalsPrefix}, nil)

@@ -14479,6 +14479,17 @@
         },
         {
           "kind": "field",
+          "name": "cleanup_on_ring_change",
+          "required": false,
+          "desc": "When enabled, the compactor checks the ring for changes and runs blocks cleanup and maintenance, including the bucket index update, for the tenants it starts owning without waiting for the next cleanup interval. A tenant is skipped if its bucket index was updated within the last half of the cleanup interval.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "compactor.cleanup-on-ring-change",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "deletion_delay",
           "required": false,
           "desc": "Time before a block marked for deletion is deleted from bucket. If not 0, blocks will be marked for deletion and the compactor component will permanently delete blocks marked for deletion from the bucket. If 0, blocks will be deleted straight away. Note that deleting blocks immediately can cause query failures.",
