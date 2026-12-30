@@ -16,16 +16,17 @@ import (
 
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	"github.com/grafana/mimir/pkg/ingester/client"
+	"github.com/grafana/mimir/pkg/storage/sharding"
 )
 
-func (e *prometheusEngine) queryStream(hints *storage.SelectHints, matchers []*labels.Matcher, unordered bool, batchSize uint64, stream client.Ingester_QueryStreamServer) (streamStats, error) {
+func (e *prometheusEngine) queryStream(hints *storage.SelectHints, matchers []*labels.Matcher, shard *sharding.ShardSelector, unordered bool, batchSize uint64, stream client.Ingester_QueryStreamServer) (streamStats, error) {
 	q, err := e.ChunkQuerier(hints.Start, hints.End, unordered)
 	if err != nil {
 		return streamStats{}, err
 	}
 	// The querier must remain open until we've finished streaming chunks.
 	defer q.Close()
-	allSeries, count, err := sendStreamingQuerySeries(stream.Context(), q, hints, matchers, stream)
+	allSeries, count, err := sendStreamingQuerySeries(stream.Context(), q, hints, matchers, shard, stream)
 	if err != nil {
 		return streamStats{}, err
 	}
