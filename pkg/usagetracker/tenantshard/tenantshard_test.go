@@ -167,8 +167,8 @@ func TestMapPutUpdate(t *testing.T) {
 		limit := atomic.NewUint64(1)
 
 		created, rejected := m.Put(100, 20, series, limit, true)
-		require.True(t, created)
-		require.False(t, rejected)
+		require.True(t, created, "first insert should report series as created")
+		require.False(t, rejected, "first insert below limit should not be rejected")
 		require.Equal(t, uint64(1), series.Load())
 
 		// Updating an existing series at the limit is never rejected and doesn't change the series count.
@@ -187,8 +187,8 @@ func TestMapPutUpdate(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				created, rejected := m.Put(100, tc.value, series, limit, tc.track)
-				require.False(t, created)
-				require.False(t, rejected)
+				require.False(t, created, "updating an existing series should not report it as created")
+				require.False(t, rejected, "updating an existing series at the limit should not be rejected")
 				require.Equal(t, uint64(1), series.Load())
 				require.Equal(t, map[uint64]clock.Minutes{100: tc.want}, itemsMap(t, m))
 			})
