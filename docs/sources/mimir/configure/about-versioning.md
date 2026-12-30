@@ -370,6 +370,7 @@ The following features are currently experimental:
   - `-memberlist.rejoin-seed-nodes`
 - Runtime configuration
   - Method used to decode runtime configuration files (`-runtime-config.loader`)
+  - Filtering HTTP(S) runtime configuration URLs to the limit fields required by the process (`-runtime-config.limits-filter-enabled`)
 - Memberlist backoff between CAS retries
   - `-memberlist.cas-retry-min-backoff`
   - `-memberlist.cas-retry-max-backoff`

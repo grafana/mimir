@@ -23,6 +23,7 @@ import (
 	"github.com/grafana/dskit/middleware"
 	"github.com/grafana/dskit/modules"
 	"github.com/grafana/dskit/ring"
+	"github.com/grafana/dskit/runtimeconfig"
 	"github.com/grafana/dskit/server"
 	"github.com/grafana/dskit/services"
 	"github.com/pkg/errors"
@@ -461,18 +462,25 @@ func (t *Mimir) initRuntimeConfig() (services.Service, error) {
 		return nil, nil
 	}
 
-	serv, err := NewRuntimeManager(&t.Cfg, "mimir-runtime-config", prometheus.WrapRegistererWithPrefix("cortex_", t.Registerer), util_log.Logger)
-	if err != nil {
+	if err := validateRuntimeConfigLoader(t.Cfg.RuntimeConfig.Loader); err != nil {
 		return nil, err
 	}
-	// TenantLimits just delegates to RuntimeConfig and doesn't have any state or need to do
+
+	serv := newRuntimeConfigService(
+		&t.Cfg,
+		"mimir-runtime-config",
+		prometheus.WrapRegistererWithPrefix("cortex_", t.Registerer),
+		util_log.Logger,
+		func(mgr *runtimeconfig.Manager) { t.RuntimeConfig = mgr },
+	)
+	// TenantLimits just delegates to runtimeConfig and doesn't have any state or need to do
 	// anything in the start/stopping phase. Thus we can create it as part of runtime config
 	// setup without any service instance of its own.
 	t.TenantLimits = newTenantLimits(serv)
 
-	t.RuntimeConfig = serv
-	t.Cfg.Compartments.EpochRoutersFn = compartmentEpochRouters(t.RuntimeConfig)
-	t.API.RegisterRuntimeConfig(runtimeConfigHandler(t.RuntimeConfig, t.Cfg.LimitsConfig), validation.UserLimitsHandler(t.Cfg.LimitsConfig, t.TenantLimits))
+	t.runtimeConfig = serv
+	t.Cfg.Compartments.EpochRoutersFn = compartmentEpochRouters(t.runtimeConfig)
+	t.API.RegisterRuntimeConfig(runtimeConfigHandler(t.runtimeConfig, t.Cfg.LimitsConfig), validation.UserLimitsHandler(t.Cfg.LimitsConfig, t.TenantLimits))
 
 	// Update config fields using runtime config. Only if multiKV is used for given ring these returned functions will be
 	// called and register the listener.
@@ -480,21 +488,24 @@ func (t *Mimir) initRuntimeConfig() (services.Service, error) {
 	// By doing the initialization here instead of per-module init function, we avoid the problem
 	// of projects based on Mimir forgetting the wiring if they override module's init method (they also don't have access to private symbols).
 	// lint:sorted
-	t.Cfg.Alertmanager.ShardingRing.Common.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.RuntimeConfig)
-	t.Cfg.Compactor.ShardingRing.Common.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.RuntimeConfig)
-	t.Cfg.Distributor.DistributorRing.Common.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.RuntimeConfig)
-	t.Cfg.Ingester.IngesterPartitionRing.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.RuntimeConfig)
-	t.Cfg.Ingester.IngesterRing.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.RuntimeConfig)
-	t.Cfg.OverridesExporter.Ring.Common.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.RuntimeConfig)
-	t.Cfg.Querier.Ring.Common.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.RuntimeConfig)
-	t.Cfg.QueryScheduler.ServiceDiscovery.SchedulerRing.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.RuntimeConfig)
-	t.Cfg.Ruler.Ring.Common.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.RuntimeConfig)
-	t.Cfg.StoreGateway.ShardingRing.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.RuntimeConfig)
+	t.Cfg.Alertmanager.ShardingRing.Common.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.runtimeConfig)
+	t.Cfg.Compactor.ShardingRing.Common.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.runtimeConfig)
+	t.Cfg.Distributor.DistributorRing.Common.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.runtimeConfig)
+	t.Cfg.Ingester.IngesterPartitionRing.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.runtimeConfig)
+	t.Cfg.Ingester.IngesterRing.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.runtimeConfig)
+	t.Cfg.OverridesExporter.Ring.Common.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.runtimeConfig)
+	t.Cfg.Querier.Ring.Common.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.runtimeConfig)
+	t.Cfg.QueryScheduler.ServiceDiscovery.SchedulerRing.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.runtimeConfig)
+	t.Cfg.Ruler.Ring.Common.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.runtimeConfig)
+	t.Cfg.StoreGateway.ShardingRing.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.runtimeConfig)
 
 	return serv, nil
 }
 
 func (t *Mimir) initOverrides() (serv services.Service, err error) {
+	if t.runtimeConfig != nil {
+		t.runtimeConfig.requireLimits(validation.LimitFieldNames[validation.Limits]())
+	}
 	t.Overrides = validation.NewLimitsOverrides(t.Cfg.LimitsConfig, t.TenantLimits)
 	t.QueryLimitsProvider = querier.NewTenantQueryLimitsProvider(t.Overrides)
 	// overrides don't have operational state, nor do they need to do anything more in starting/stopping phase,
@@ -526,7 +537,9 @@ func (t *Mimir) initOverridesExporter() (services.Service, error) {
 
 func (t *Mimir) initDistributorService() (serv services.Service, err error) {
 	t.Cfg.Distributor.DistributorRing.Common.ListenPort = t.Cfg.Server.GRPCListenPort
-	t.Cfg.Distributor.InstanceLimitsFn = distributorInstanceLimits(t.RuntimeConfig)
+	if t.runtimeConfig != nil {
+		t.Cfg.Distributor.InstanceLimitsFn = distributorInstanceLimits(t.runtimeConfig)
+	}
 
 	t.Cfg.Distributor.ShuffleShardingEnabled = t.Cfg.Querier.ShuffleShardingIngestersEnabled
 	t.Cfg.Distributor.IngestersLookbackPeriod = t.Cfg.BlocksStorage.TSDB.Retention
@@ -823,7 +836,9 @@ func (t *Mimir) tsdbIngesterConfig() {
 func (t *Mimir) initIngesterService() (serv services.Service, err error) {
 	t.Cfg.Ingester.IngesterRing.ListenPort = t.Cfg.Server.GRPCListenPort
 	t.Cfg.Ingester.IngesterRing.HideTokensInStatusPage = t.Cfg.IngestStorage.Enabled
-	t.Cfg.Ingester.InstanceLimitsFn = ingesterInstanceLimits(t.RuntimeConfig)
+	if t.runtimeConfig != nil {
+		t.Cfg.Ingester.InstanceLimitsFn = ingesterInstanceLimits(t.runtimeConfig)
+	}
 	t.Cfg.Ingester.IngestStorageConfig = t.Cfg.IngestStorage
 	t.Cfg.Ingester.Compartments = t.Cfg.Compartments
 	t.tsdbIngesterConfig()

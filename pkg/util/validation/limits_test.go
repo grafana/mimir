@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -3398,4 +3400,40 @@ func TestOverrides_OTelTranslationStrategyImpliesSchemeAndSuffixes(t *testing.T)
 			assert.Equal(t, tc.expectedSuffixes, overrides.ForLimitsKey("tenant1").OTelMetricSuffixesEnabled())
 		})
 	}
+}
+
+func TestLimitFieldNames(t *testing.T) {
+	type embedded struct {
+		FromEmbedded string `json:"from_embedded,omitempty"`
+		Duplicate    int    `json:"dup"`
+		Omitted      string `json:"-"`
+	}
+	type sample struct {
+		embedded
+		TopLevel   int    `json:"top_level"`
+		Duplicate  int    `json:"dup,omitempty"`
+		Ignored    string `json:"-"`
+		Untagged   string
+		unexported string
+	}
+
+	assert.Equal(t, []string{"dup", "from_embedded", "top_level"}, LimitFieldNames[sample]())
+
+	limitsNames := LimitFieldNames[Limits]()
+	assert.Contains(t, limitsNames, "ingestion_rate")
+	assert.Contains(t, limitsNames, "max_active_series_per_user")
+	assert.Equal(t, limitsNames, AllLimitFieldNames())
+
+	t.Run("includes registered extensions", func(t *testing.T) {
+		origExtensions := maps.Clone(registeredExtensions)
+		origFields := slices.Clone(limitsExtensionsFields)
+		t.Cleanup(func() {
+			registeredExtensions = origExtensions
+			limitsExtensionsFields = origFields
+		})
+
+		MustRegisterExtension[stringExtension]("custom_ext")
+		assert.Contains(t, LimitFieldNames[Limits](), "custom_ext")
+		assert.Contains(t, AllLimitFieldNames(), "custom_ext")
+	})
 }

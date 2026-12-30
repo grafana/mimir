@@ -1781,3 +1781,57 @@ func limitsToStructWithExtensionFields(limits *Limits) interface{} {
 
 	return cfg.Interface()
 }
+
+var limitsType = reflect.TypeFor[Limits]()
+
+// LimitFieldNames returns the sorted, deduplicated JSON field names of T.
+// Anonymous embedded structs are traversed recursively. Fields without a json
+// tag or tagged with "-" are skipped. If T is (or embeds) Limits, names
+// registered via MustRegisterExtension are included too.
+func LimitFieldNames[T any]() []string {
+	seen := make(map[string]struct{})
+	collectLimitFieldNames(reflect.TypeFor[T](), seen)
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func collectLimitFieldNames(t reflect.Type, seen map[string]struct{}) {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return
+	}
+	if t == limitsType {
+		for name := range registeredExtensions {
+			seen[name] = struct{}{}
+		}
+	}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.IsExported() && !f.Anonymous {
+			continue
+		}
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "-" {
+			continue
+		}
+		if f.IsExported() && name != "" {
+			seen[name] = struct{}{}
+			continue
+		}
+		if f.Anonymous {
+			collectLimitFieldNames(f.Type, seen)
+		}
+	}
+}
+
+// AllLimitFieldNames returns the sorted JSON field names of the full runtime
+// limits configuration.
+func AllLimitFieldNames() []string {
+	return LimitFieldNames[Limits]()
+}

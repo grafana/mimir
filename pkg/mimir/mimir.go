@@ -973,6 +973,7 @@ type Mimir struct {
 	Distributor                         *distributor.Distributor
 	Ingester                            *ingester.Ingester
 	RuntimeConfig                       *runtimeconfig.Manager
+	runtimeConfig                       *runtimeConfigService
 	QuerierQueryable                    prom_storage.SampleAndChunkQueryable
 	ExemplarQueryable                   prom_storage.ExemplarQueryable
 	StoreQueryable                      prom_storage.Queryable
