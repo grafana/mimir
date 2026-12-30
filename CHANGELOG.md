@@ -44,6 +44,7 @@
 * [BUGFIX] Ingester: Fix `cortex_ingester_oldest_unshipped_block_timestamp_seconds` reading 0 when some tenants have shipped all of their blocks while other tenants still have unshipped blocks. #17360
 * [BUGFIX] Ingester: If a crash interrupts deletion of an idle TSDB, the ingester retries cleanup at startup and skips the TSDB if cleanup fails. #17843
 * [BUGFIX] Usage-tracker: Fix the client's asynchronous batched tracking sometimes not sending a batch when it reaches the maximum batch size. If the flush worker wasn't waiting at that moment, the flush signal was dropped, and the batch was only sent at the next batch delay tick. #17049
+* [BUGFIX] Ruler: Set `cortex_ruler_config_last_reload_successful` to `0` when listing or loading rule groups fails (for example, on invalid YAML in the local rule store), and restore it to `1` once a later sync succeeds even if the mapped rule files are unchanged. For per-tenant list errors and bucket-store load errors, only the failing tenants' metrics are updated, and multiple tenants failing simultaneously with invalid local rule files or invalid bucket-store rule group data are all marked `0` on the same sync. #8760
 
 ### Mixin
 

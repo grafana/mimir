@@ -7,6 +7,7 @@ package local
 
 import (
 	"context"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -76,12 +77,16 @@ func (l *Client) ListAllUsers(_ context.Context, _ ...rulestore.Option) ([]strin
 // ListRuleGroupsForUserAndNamespace implements rules.RuleStore. This method also loads the rules.
 func (l *Client) ListRuleGroupsForUserAndNamespace(ctx context.Context, userID string, namespace string, _ ...rulestore.Option) (rulespb.RuleGroupList, error) {
 	if namespace == "" {
-		return l.loadAllRulesGroupsForUser(ctx, userID)
+		list, err := l.loadAllRulesGroupsForUser(ctx, userID)
+		if err != nil {
+			return nil, wrapLocalUserErr(ctx, userID, err)
+		}
+		return list, nil
 	}
 
 	rulegroups, err := l.loadRawRulesGroupsForUserAndNamespace(ctx, userID, namespace)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to load rule group for user %s and namespace %s", userID, namespace)
+		return nil, wrapLocalUserErr(ctx, userID, errors.Wrapf(err, "failed to load rule group for user %s and namespace %s", userID, namespace))
 	}
 
 	var list rulespb.RuleGroupList
@@ -90,6 +95,19 @@ func (l *Client) ListRuleGroupsForUserAndNamespace(ctx context.Context, userID s
 		list = append(list, desc)
 	}
 	return list, nil
+}
+
+func wrapLocalUserErr(ctx context.Context, userID string, err error) error {
+	if userID == "" || ctx.Err() != nil {
+		return err
+	}
+	// Preserve fail-fast cancellation on filesystem I/O failures other than
+	// per-tenant missing or unreadable paths.
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	return &rulestore.UserError{UserID: userID, Err: err}
 }
 
 func (l *Client) LoadRuleGroups(_ context.Context, _ map[string]rulespb.RuleGroupList) (rulespb.RuleGroupList, error) {

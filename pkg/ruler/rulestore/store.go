@@ -21,6 +21,22 @@ var (
 	ErrUserNotFound = errors.New("no rule groups found for user")
 )
 
+// UserError associates a RuleStore error with the tenant it belongs to.
+// When returned from ListRuleGroupsForUserAndNamespace or LoadRuleGroups,
+// callers may record the failure for UserID without canceling sibling tenants.
+type UserError struct {
+	UserID string
+	Err    error
+}
+
+func (e *UserError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *UserError) Unwrap() error {
+	return e.Err
+}
+
 // Options are per-call options that can be used to modify the behavior of RuleStore methods.
 type Options struct {
 	DisableCache bool

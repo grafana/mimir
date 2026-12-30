@@ -35,6 +35,13 @@ import (
 	"github.com/grafana/mimir/pkg/util/promqlext"
 )
 
+type reloadFailureKind uint8
+
+const (
+	reloadFailureSync reloadFailureKind = iota + 1
+	reloadFailureUpdate
+)
+
 type DefaultMultiTenantManager struct {
 	cfg            Config
 	managerFactory ManagerFactory
@@ -48,6 +55,10 @@ type DefaultMultiTenantManager struct {
 	userManagerMtx sync.RWMutex
 	userManagerWg  sync.WaitGroup
 	userManagers   map[string]RulesManager
+	// reloadFailures tracks whether a tenant's current failure came from list/load
+	// (recoverable when unchanged rules sync again) or MapRules/manager setup/Update
+	// (must stay failed until a manager Update succeeds).
+	reloadFailures map[string]reloadFailureKind
 
 	// Prometheus rules managers metrics.
 	userManagerMetrics *ManagerMetrics
@@ -83,6 +94,7 @@ func NewDefaultMultiTenantManager(cfg Config, managerFactory ManagerFactory, reg
 		notifiers:          map[string]*rulerNotifier{},
 		mapper:             newMapper(cfg.RulePath, rulesFS, logger),
 		userManagers:       map[string]RulesManager{},
+		reloadFailures:     map[string]reloadFailureKind{},
 		userManagerMetrics: userManagerMetrics,
 		managersTotal: promauto.With(reg).NewGauge(prometheus.GaugeOpts{
 			Name: "cortex_ruler_managers_total",
@@ -146,6 +158,48 @@ func (r *DefaultMultiTenantManager) SyncPartialRuleGroups(ctx context.Context, r
 	})
 }
 
+// SyncRuleGroupsFailed implements MultiTenantManager.
+func (r *DefaultMultiTenantManager) SyncRuleGroupsFailed(userIDs []string) {
+	if len(userIDs) == 0 {
+		return
+	}
+
+	r.userManagerMtx.Lock()
+	defer r.userManagerMtx.Unlock()
+
+	for _, userID := range userIDs {
+		if r.reloadFailures[userID] != reloadFailureUpdate {
+			r.reloadFailures[userID] = reloadFailureSync
+		}
+		r.lastReloadSuccessful.WithLabelValues(userID).Set(0)
+	}
+}
+
+func (r *DefaultMultiTenantManager) markSyncUpdateFailed(user string) {
+	r.userManagerMtx.Lock()
+	r.reloadFailures[user] = reloadFailureUpdate
+	r.lastReloadSuccessful.WithLabelValues(user).Set(0)
+	r.userManagerMtx.Unlock()
+}
+
+func (r *DefaultMultiTenantManager) markSyncSucceeded(user string) {
+	r.userManagerMtx.Lock()
+	delete(r.reloadFailures, user)
+	r.lastReloadSuccessful.WithLabelValues(user).Set(1)
+	r.lastReloadSuccessfulTimestamp.WithLabelValues(user).SetToCurrentTime()
+	r.userManagerMtx.Unlock()
+}
+
+func (r *DefaultMultiTenantManager) recoverSyncFailed(user string) {
+	r.userManagerMtx.Lock()
+	if r.reloadFailures[user] == reloadFailureSync {
+		delete(r.reloadFailures, user)
+		r.lastReloadSuccessful.WithLabelValues(user).Set(1)
+		r.lastReloadSuccessfulTimestamp.WithLabelValues(user).SetToCurrentTime()
+	}
+	r.userManagerMtx.Unlock()
+}
+
 func (r *DefaultMultiTenantManager) Start() {
 	r.userManagerMtx.Lock()
 	defer r.userManagerMtx.Unlock()
@@ -195,20 +249,21 @@ func (r *DefaultMultiTenantManager) syncRulesToManager(user string, groups rules
 	// have been updated
 	update, files, err := r.mapper.MapRules(user, groups.Formatted())
 	if err != nil {
-		r.lastReloadSuccessful.WithLabelValues(user).Set(0)
+		r.markSyncUpdateFailed(user)
 		level.Error(r.logger).Log("msg", "unable to map rule files", "user", user, "err", err)
 		return
 	}
 
 	manager, created, err := r.getOrCreateManager(user)
 	if err != nil {
-		r.lastReloadSuccessful.WithLabelValues(user).Set(0)
+		r.markSyncUpdateFailed(user)
 		level.Error(r.logger).Log("msg", "unable to create rule manager", "user", user, "err", err)
 		return
 	}
 
 	// We need to update the manager only if it was just created or rules on disk have changed.
 	if !created && !update {
+		r.recoverSyncFailed(user)
 		level.Debug(r.logger).Log("msg", "rules have not changed, skipping rule manager update", "user", user)
 		return
 	}
@@ -218,13 +273,12 @@ func (r *DefaultMultiTenantManager) syncRulesToManager(user string, groups rules
 
 	err = manager.Update(r.cfg.EvaluationInterval, files, labels.EmptyLabels(), r.cfg.ExternalURL.String(), nil)
 	if err != nil {
-		r.lastReloadSuccessful.WithLabelValues(user).Set(0)
+		r.markSyncUpdateFailed(user)
 		level.Error(r.logger).Log("msg", "unable to update rule manager", "user", user, "err", err)
 		return
 	}
 
-	r.lastReloadSuccessful.WithLabelValues(user).Set(1)
-	r.lastReloadSuccessfulTimestamp.WithLabelValues(user).SetToCurrentTime()
+	r.markSyncSucceeded(user)
 }
 
 // getOrCreateManager retrieves the user manager. If it doesn't exist, it will create and start it first.
@@ -356,11 +410,23 @@ func (r *DefaultMultiTenantManager) removeUsersIf(shouldRemove func(userID strin
 		delete(r.userManagers, userID)
 
 		r.mapper.cleanupUser(userID)
+		delete(r.reloadFailures, userID)
 		r.lastReloadSuccessful.DeleteLabelValues(userID)
 		r.lastReloadSuccessfulTimestamp.DeleteLabelValues(userID)
 		r.configUpdatesTotal.DeleteLabelValues(userID)
 		r.userManagerMetrics.RemoveUserRegistry(userID)
 		level.Info(r.logger).Log("msg", "deleted rule manager and local rule files", "user", userID)
+	}
+
+	// Clean up reload failure metrics for tenants that failed before a manager was created.
+	for userID := range r.reloadFailures {
+		if !shouldRemove(userID) {
+			continue
+		}
+		delete(r.reloadFailures, userID)
+		r.lastReloadSuccessful.DeleteLabelValues(userID)
+		r.lastReloadSuccessfulTimestamp.DeleteLabelValues(userID)
+		r.configUpdatesTotal.DeleteLabelValues(userID)
 	}
 
 	r.managersTotal.Set(float64(len(r.userManagers)))

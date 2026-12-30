@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"strings"
@@ -61,6 +62,15 @@ func NewBucketRuleStore(bkt objstore.Bucket, cfgProvider bucket.TenantConfigProv
 	}
 }
 
+// ruleGroupDataError marks errors caused by invalid stored rule group data
+// rather than object-storage transport or context failures.
+type ruleGroupDataError struct {
+	err error
+}
+
+func (e *ruleGroupDataError) Error() string { return e.err.Error() }
+func (e *ruleGroupDataError) Unwrap() error { return e.err }
+
 // getRuleGroup loads and return a rules group. If existing rule group is supplied, it is Reset and reused. If nil, new RuleGroupDesc is allocated.
 func (b *BucketRuleStore) getRuleGroup(ctx context.Context, userID, namespace, groupName string, rg *rulespb.RuleGroupDesc, spanlog *spanlogger.SpanLogger) (*rulespb.RuleGroupDesc, error) {
 	userBucket := bucket.NewUserBucketClient(userID, b.bucket, b.cfgProvider)
@@ -90,7 +100,7 @@ func (b *BucketRuleStore) getRuleGroup(ctx context.Context, userID, namespace, g
 
 	err = proto.Unmarshal(buf, rg)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to unmarshal rule group %s", objectKey)
+		return nil, &ruleGroupDataError{err: errors.Wrapf(err, "failed to unmarshal rule group %s", objectKey)}
 	}
 
 	return rg, nil
@@ -169,18 +179,36 @@ func (b *BucketRuleStore) LoadRuleGroups(ctx context.Context, groupsToLoad map[s
 	var (
 		ch        = make(chan *rulespb.RuleGroupDesc)
 		missingMx sync.Mutex
+		errMx     sync.Mutex
+		userErrs  []error
 	)
 
 	// Given we store one file per rule group. With this, we create a pool of workers that will
 	// download all rule groups in parallel. We limit the number of workers to avoid a
 	// particular user having too many rule groups rate limiting us with the object storage.
 	g, gCtx := errgroup.WithContext(ctx)
+	wrapUserErr := func(user string, err error) error {
+		if user != "" && gCtx.Err() == nil {
+			return &rulestore.UserError{UserID: user, Err: err}
+		}
+		return err
+	}
+	addUserErr := func(user string, err error) {
+		errMx.Lock()
+		userErrs = append(userErrs, &rulestore.UserError{UserID: user, Err: err})
+		errMx.Unlock()
+	}
 	for i := 0; i < loadConcurrency; i++ {
 		g.Go(func() error {
 			for inputGroup := range ch {
 				user, namespace, groupName := inputGroup.GetUser(), inputGroup.GetNamespace(), inputGroup.GetName()
 				if user == "" || namespace == "" || groupName == "" {
-					return fmt.Errorf("invalid rule group: user=%q, namespace=%q, group=%q", user, namespace, groupName)
+					err := fmt.Errorf("invalid rule group: user=%q, namespace=%q, group=%q", user, namespace, groupName)
+					if user != "" && gCtx.Err() == nil {
+						addUserErr(user, err)
+						continue
+					}
+					return err
 				}
 
 				// Reuse group pointer from the map.
@@ -193,10 +221,21 @@ func (b *BucketRuleStore) LoadRuleGroups(ctx context.Context, groupsToLoad map[s
 					missingMx.Unlock()
 
 				case err != nil:
-					return errors.Wrapf(err, "get rule group user=%q, namespace=%q, name=%q", user, namespace, groupName)
+					wrapped := errors.Wrapf(err, "get rule group user=%q, namespace=%q, name=%q", user, namespace, groupName)
+					var dataErr *ruleGroupDataError
+					if errors.As(err, &dataErr) && user != "" && gCtx.Err() == nil {
+						addUserErr(user, wrapped)
+						continue
+					}
+					return wrapUserErr(user, wrapped)
 
 				case user != loadedGroup.User || namespace != loadedGroup.Namespace || groupName != loadedGroup.Name:
-					return fmt.Errorf("mismatch between requested rule group and loaded rule group, requested: user=%q, namespace=%q, group=%q, loaded: user=%q, namespace=%q, group=%q", user, namespace, groupName, loadedGroup.User, loadedGroup.Namespace, loadedGroup.Name)
+					err := fmt.Errorf("mismatch between requested rule group and loaded rule group, requested: user=%q, namespace=%q, group=%q, loaded: user=%q, namespace=%q, group=%q", user, namespace, groupName, loadedGroup.User, loadedGroup.Namespace, loadedGroup.Name)
+					if user != "" && gCtx.Err() == nil {
+						addUserErr(user, err)
+						continue
+					}
+					return err
 				}
 			}
 
@@ -220,7 +259,16 @@ outer:
 	}
 	close(ch)
 
-	return missing, g.Wait()
+	if gErr := g.Wait(); gErr != nil {
+		if len(userErrs) > 0 {
+			return missing, stderrors.Join(append(userErrs, gErr)...)
+		}
+		return missing, gErr
+	}
+	if len(userErrs) == 1 {
+		return missing, userErrs[0]
+	}
+	return missing, stderrors.Join(userErrs...)
 }
 
 // GetRuleGroup implements rules.RuleStore.
