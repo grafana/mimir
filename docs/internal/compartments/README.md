@@ -138,6 +138,8 @@ components (both write and read compartments) across availability zones.
 - [Sharding](./sharding.md) — how series are sharded to compartments and partitions, and why the
   metric name is used as the segmentation label.
 - [Write compartments](./write-compartments.md) — the write-compartment design.
+- [Convert a cell to compartments](./convert-classic-cell.md) — the procedure to convert a cell
+  without compartments into a cell with compartments while the cell serves traffic.
 - [Add write compartments](./add-write-compartments.md) — the procedure to increase the number of
   write compartments while the cell serves traffic.
 - [Read compartments](./read-compartments.md) — the read-compartment design.
