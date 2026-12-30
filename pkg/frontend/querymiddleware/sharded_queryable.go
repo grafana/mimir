@@ -11,6 +11,7 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/grafana/dskit/concurrency"
 	"github.com/pkg/errors"
@@ -41,6 +42,7 @@ type shardedQueryable struct {
 	handler               MetricsQueryHandler
 	responseHeaders       *responseHeadersTracker
 	handleEmbeddedQuery   HandleEmbeddedQueryFunc
+	incompleteSelects     atomic.Int64
 }
 
 // NewShardedQueryable makes a new shardedQueryable. We expect a new queryable is created for each
@@ -61,7 +63,7 @@ func NewShardedQueryable(req MetricsQueryRequest, annotationAccumulator *Annotat
 
 // Querier implements storage.Queryable.
 func (q *shardedQueryable) Querier(_, _ int64) (storage.Querier, error) {
-	return &shardedQuerier{req: q.req, annotationAccumulator: q.annotationAccumulator, handler: q.handler, responseHeaders: q.responseHeaders, handleEmbeddedQuery: q.handleEmbeddedQuery}, nil
+	return &shardedQuerier{q}, nil
 }
 
 // getResponseHeaders returns the merged response headers received by the downstream
@@ -74,14 +76,7 @@ func (q *shardedQueryable) getResponseHeaders() []*PrometheusHeader {
 // from the astmapper.EmbeddedQueriesMetricName metric label value and concurrently run embedded queries
 // through the downstream handler.
 type shardedQuerier struct {
-	req                   MetricsQueryRequest
-	annotationAccumulator *AnnotationAccumulator
-	handler               MetricsQueryHandler
-
-	// Keep track of response headers received when running embedded queries.
-	responseHeaders *responseHeadersTracker
-
-	handleEmbeddedQuery HandleEmbeddedQueryFunc
+	*shardedQueryable
 }
 
 // Select implements storage.Querier.
@@ -141,6 +136,9 @@ func defaultHandleEmbeddedQueryFunc(ctx context.Context, queryExpr astmapper.Emb
 // handleEmbeddedQueries concurrently executes the provided queries through the downstream handler.
 // The returned storage.SeriesSet contains sorted series.
 func (q *shardedQuerier) handleEmbeddedQueries(ctx context.Context, queries []astmapper.EmbeddedQuery, hints *storage.SelectHints) storage.SeriesSet {
+	// Track actual reads. The engine can share one Select between identical
+	// subexpressions or fail a join while other reads are still in flight.
+	q.incompleteSelects.Add(1)
 	streams := make([][]SampleStream, len(queries))
 	respClosers := make([]func(), len(queries))
 
@@ -170,6 +168,8 @@ func (q *shardedQuerier) handleEmbeddedQueries(ctx context.Context, queries []as
 		return storage.ErrSeriesSet(err)
 	}
 
+	// Leave failed reads counted so a warning from a sibling can't mask them.
+	q.incompleteSelects.Add(-1)
 	return newSeriesSetFromEmbeddedQueriesResults(streams, hints)
 }
 

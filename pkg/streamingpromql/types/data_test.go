@@ -26,6 +26,7 @@ func TestInstantVectorSeriesData_Clone(t *testing.T) {
 		Histograms: []promql.HPoint{
 			{T: 2, H: &histogram.FloatHistogram{Count: 2}},
 			{T: 3, H: &histogram.FloatHistogram{Count: 3}},
+			{T: 4}, // A partial sum with incompatible histogram schemas.
 		},
 	}
 

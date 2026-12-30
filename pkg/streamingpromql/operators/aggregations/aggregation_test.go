@@ -16,6 +16,7 @@ import (
 	"github.com/prometheus/prometheus/promql/parser/posrange"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/querier/querierpb"
 	"github.com/grafana/mimir/pkg/streamingpromql/operators"
 	"github.com/grafana/mimir/pkg/streamingpromql/operators/scalars"
 	"github.com/grafana/mimir/pkg/streamingpromql/testutils"
@@ -620,4 +621,70 @@ func createDummyData(t *testing.T, histograms bool, timeRange types.QueryTimeRan
 	}
 
 	return d
+}
+
+func TestPartialSumWithIncompatibleHistograms(t *testing.T) {
+	tr := types.NewRangeQueryTimeRangeFromMilliseconds(0, 2000, 1000)
+	for _, tc := range []struct {
+		name                    string
+		localFloat, remoteFloat bool
+	}{
+		{"histograms only", false, false},
+		{"float on the same shard", true, false},
+		{"float on another shard", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := limiter.NewUnlimitedMemoryConsumptionTracker(t.Context())
+			partial := &SumAggregationGroup{partial: true}
+			defer partial.Close(tracker)
+			warnings := 0
+			emit := func(types.AnnotationGenerator) { warnings++ }
+
+			// Only the first step has incompatible schemas. Keep the valid
+			// histogram and float at the next two steps.
+			first := types.InstantVectorSeriesData{
+				Histograms: []promql.HPoint{{H: &histogram.FloatHistogram{}}, {T: 1000, H: &histogram.FloatHistogram{Sum: 7}}},
+				Floats:     []promql.FPoint{{T: 2000, F: 9}},
+			}
+			second := types.InstantVectorSeriesData{
+				Histograms: []promql.HPoint{{H: &histogram.FloatHistogram{Schema: histogram.CustomBucketsSchema}}},
+			}
+			require.NoError(t, partial.AccumulateSeries(first, tr, tracker, emit, 0, false))
+			require.NoError(t, partial.AccumulateSeries(second, tr, tracker, emit, 0, false))
+			f := types.InstantVectorSeriesData{Floats: []promql.FPoint{{F: 1}}}
+			if tc.localFloat {
+				require.NoError(t, partial.AccumulateSeries(f, tr, tracker, emit, 0, false))
+			}
+			data, mixed, err := partial.ComputeOutputSeries(types.ScalarData{}, tr, tracker)
+			require.NoError(t, err)
+			defer types.PutInstantVectorSeriesData(data, tracker)
+			require.False(t, mixed)
+			require.Equal(t, 1, warnings)
+
+			// A remote querier must preserve even a marker at the zero timestamp.
+			encoded := querierpb.EncodeInstantVectorSeriesData(data)
+			wire, err := encoded.Marshal()
+			require.NoError(t, err)
+			var received querierpb.InstantVectorSeriesData
+			require.NoError(t, received.Unmarshal(wire))
+			decoded := querierpb.DecodeInstantVectorSeriesData(received)
+			require.Equal(t, data, decoded)
+
+			final := &SumAggregationGroup{}
+			defer final.Close(tracker)
+			other := types.InstantVectorSeriesData{Histograms: []promql.HPoint{{H: &histogram.FloatHistogram{Sum: 1}}}}
+			if tc.remoteFloat {
+				other = f
+			}
+			require.NoError(t, final.AccumulateSeries(other, tr, tracker, emit, 0, false))
+			require.NoError(t, final.AccumulateSeries(decoded, tr, tracker, emit, 0, false))
+			result, mixed, err := final.ComputeOutputSeries(types.ScalarData{}, tr, tracker)
+			require.NoError(t, err)
+			defer types.PutInstantVectorSeriesData(result, tracker)
+			require.Equal(t, tc.localFloat || tc.remoteFloat, mixed)
+			require.Equal(t, 1, warnings)
+			require.Equal(t, []promql.FPoint{{T: 2000, F: 9}}, result.Floats)
+			require.Equal(t, []promql.HPoint{{T: 1000, H: &histogram.FloatHistogram{Sum: 7}}}, result.Histograms)
+		})
+	}
 }

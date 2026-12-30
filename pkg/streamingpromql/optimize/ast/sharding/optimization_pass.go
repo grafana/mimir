@@ -51,6 +51,15 @@ func (o *OptimizationPass) Apply(ctx context.Context, expr parser.Expr, params *
 		return expr, nil
 	}
 
+	// A querier from before V22 drops mixed groups within a shard. During a
+	// rolling upgrade, keep sums (including the numerator of avg) intact.
+	if params.DisablePartialSums && astmapper.AnyNode(expr, func(node parser.Node) bool {
+		agg, ok := node.(*parser.AggregateExpr)
+		return ok && (agg.Op == parser.SUM || agg.Op == parser.AVG)
+	}) {
+		return expr, nil
+	}
+
 	tenantIDs, err := tenant.TenantIDs(ctx)
 	if err != nil {
 		return nil, apierror.New(apierror.TypeBadData, err.Error())

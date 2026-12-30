@@ -133,18 +133,20 @@ func TestOptimizationPass(t *testing.T) {
 									- parameter: NumberLiteral: 0.5
 			`,
 		},
+		// Use count for sharding tests across plan versions. Sharded sum and
+		// avg require V22, while these cases exercise V2 and V3 placement.
 		"shardable instant vector expression": {
-			expr: `sum(my_metric)`,
+			expr: `count(my_metric)`,
 			expectedPlan: `
 				- AggregateExpression: sum
 					- FunctionCall: __sharded_concat__(...)
 						- param 0: RemoteExecutionConsumer: node 0
 							- RemoteExecutionGroup: eager load
-								- node 0: AggregateExpression: sum
+								- node 0: AggregateExpression: count
 									- VectorSelector: {__query_shard__="1_of_2", __name__="my_metric"}
 						- param 1: RemoteExecutionConsumer: node 0
 							- RemoteExecutionGroup: eager load
-								- node 0: AggregateExpression: sum
+								- node 0: AggregateExpression: count
 									- VectorSelector: {__query_shard__="2_of_2", __name__="my_metric"}
 			`,
 
@@ -154,7 +156,7 @@ func TestOptimizationPass(t *testing.T) {
 			// sharding Queryable used in the query-frontend, which will then make the requests to queriers itself.
 			expectedPlanWithMiddlewareSharding: `
 				- AggregateExpression: sum
-					- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"sum(my_metric{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"sum(my_metric{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
+					- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"count(my_metric{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"count(my_metric{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
 			`,
 
 			expectedPlanWithSplittingAndCachingInsideMQE: `
@@ -164,27 +166,27 @@ func TestOptimizationPass(t *testing.T) {
 							- FunctionCall: __sharded_concat__(...)
 								- param 0: RemoteExecutionConsumer: node 0
 									- RemoteExecutionGroup: eager load
-										- node 0: AggregateExpression: sum
+										- node 0: AggregateExpression: count
 											- VectorSelector: {__query_shard__="1_of_2", __name__="my_metric"}
 								- param 1: RemoteExecutionConsumer: node 0
 									- RemoteExecutionGroup: eager load
-										- node 0: AggregateExpression: sum
+										- node 0: AggregateExpression: count
 											- VectorSelector: {__query_shard__="2_of_2", __name__="my_metric"}
 					`,
 		},
 		"multiple shardable expressions": {
-			expr: `sum(my_metric) + count(my_other_metric)`,
+			expr: `count(my_metric) + count(my_other_metric)`,
 			expectedPlan: `
 				- BinaryExpression: LHS + RHS
 					- LHS: AggregateExpression: sum
 						- FunctionCall: __sharded_concat__(...)
 							- param 0: RemoteExecutionConsumer: node 0
 								- RemoteExecutionGroup: eager load
-									- node 0: AggregateExpression: sum
+									- node 0: AggregateExpression: count
 										- VectorSelector: {__query_shard__="1_of_2", __name__="my_metric"}
 							- param 1: RemoteExecutionConsumer: node 0
 								- RemoteExecutionGroup: eager load
-									- node 0: AggregateExpression: sum
+									- node 0: AggregateExpression: count
 										- VectorSelector: {__query_shard__="2_of_2", __name__="my_metric"}
 					- RHS: AggregateExpression: sum
 						- FunctionCall: __sharded_concat__(...)
@@ -201,7 +203,7 @@ func TestOptimizationPass(t *testing.T) {
 			expectedPlanWithMiddlewareSharding: `
 				- BinaryExpression: LHS + RHS
 					- LHS: AggregateExpression: sum
-						- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"sum(my_metric{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"sum(my_metric{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
+						- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"count(my_metric{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"count(my_metric{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
 					- RHS: AggregateExpression: sum
 						- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"count(my_other_metric{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"count(my_other_metric{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
 			`,
@@ -214,11 +216,11 @@ func TestOptimizationPass(t *testing.T) {
 								- FunctionCall: __sharded_concat__(...)
 									- param 0: RemoteExecutionConsumer: node 0
 										- RemoteExecutionGroup: eager load
-											- node 0: AggregateExpression: sum
+											- node 0: AggregateExpression: count
 												- VectorSelector: {__query_shard__="1_of_2", __name__="my_metric"}
 									- param 1: RemoteExecutionConsumer: node 0
 										- RemoteExecutionGroup: eager load
-											- node 0: AggregateExpression: sum
+											- node 0: AggregateExpression: count
 												- VectorSelector: {__query_shard__="2_of_2", __name__="my_metric"}
 							- RHS: AggregateExpression: sum
 								- FunctionCall: __sharded_concat__(...)
@@ -251,7 +253,7 @@ func TestOptimizationPass(t *testing.T) {
 			`,
 		},
 		"expression with common sharded subexpression": {
-			expr: `sum(foo) + sum(foo)`,
+			expr: `count(foo) + count(foo)`,
 			expectedPlan: `
 				- BinaryExpression: LHS + RHS
 					- LHS: ref#1 Duplicate
@@ -259,11 +261,11 @@ func TestOptimizationPass(t *testing.T) {
 							- FunctionCall: __sharded_concat__(...)
 								- param 0: RemoteExecutionConsumer: node 0
 									- RemoteExecutionGroup: eager load
-										- node 0: AggregateExpression: sum
+										- node 0: AggregateExpression: count
 											- VectorSelector: {__query_shard__="1_of_2", __name__="foo"}
 								- param 1: RemoteExecutionConsumer: node 0
 									- RemoteExecutionGroup: eager load
-										- node 0: AggregateExpression: sum
+										- node 0: AggregateExpression: count
 											- VectorSelector: {__query_shard__="2_of_2", __name__="foo"}
 					- RHS: ref#1 Duplicate ...
 			`,
@@ -271,7 +273,7 @@ func TestOptimizationPass(t *testing.T) {
 				- BinaryExpression: LHS + RHS
 					- LHS: ref#1 Duplicate
 						- AggregateExpression: sum
-							- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"sum(foo{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"sum(foo{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
+							- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"count(foo{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"count(foo{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
 					- RHS: ref#1 Duplicate ...
 			`,
 
@@ -284,11 +286,11 @@ func TestOptimizationPass(t *testing.T) {
 									- FunctionCall: __sharded_concat__(...)
 										- param 0: RemoteExecutionConsumer: node 0
 											- RemoteExecutionGroup: eager load
-												- node 0: AggregateExpression: sum
+												- node 0: AggregateExpression: count
 													- VectorSelector: {__query_shard__="1_of_2", __name__="foo"}
 										- param 1: RemoteExecutionConsumer: node 0
 											- RemoteExecutionGroup: eager load
-												- node 0: AggregateExpression: sum
+												- node 0: AggregateExpression: count
 													- VectorSelector: {__query_shard__="2_of_2", __name__="foo"}
 							- RHS: ref#1 Duplicate ...
 			`,
@@ -316,19 +318,19 @@ func TestOptimizationPass(t *testing.T) {
 			`,
 		},
 		"expression with common instant vector selector but aggregation is different": {
-			expr: `sum(foo) + max(foo)`,
+			expr: `count(foo) + max(foo)`,
 			expectedPlan: `
 				- BinaryExpression: LHS + RHS
 					- LHS: AggregateExpression: sum
 						- FunctionCall: __sharded_concat__(...)
 							- param 0: RemoteExecutionConsumer: node 0
 								- RemoteExecutionGroup: eager load
-									- node 0: AggregateExpression: sum
+									- node 0: AggregateExpression: count
 										- ref#1 Duplicate
 											- VectorSelector: {__query_shard__="1_of_2", __name__="foo"}
 							- param 1: RemoteExecutionConsumer: node 0
 								- RemoteExecutionGroup: eager load
-									- node 0: AggregateExpression: sum
+									- node 0: AggregateExpression: count
 										- ref#2 Duplicate
 											- VectorSelector: {__query_shard__="2_of_2", __name__="foo"}
 					- RHS: AggregateExpression: max
@@ -348,14 +350,14 @@ func TestOptimizationPass(t *testing.T) {
 						- FunctionCall: __sharded_concat__(...)
 							- param 0: RemoteExecutionConsumer: node 0
 								- ref#3 RemoteExecutionGroup: eager load
-									- node 0: AggregateExpression: sum
+									- node 0: AggregateExpression: count
 										- ref#1 Duplicate
 											- VectorSelector: {__query_shard__="1_of_2", __name__="foo"}
 									- node 1: AggregateExpression: max
 										- ref#1 Duplicate ...
 							- param 1: RemoteExecutionConsumer: node 0
 								- ref#4 RemoteExecutionGroup: eager load
-									- node 0: AggregateExpression: sum
+									- node 0: AggregateExpression: count
 										- ref#2 Duplicate
 											- VectorSelector: {__query_shard__="2_of_2", __name__="foo"}
 									- node 1: AggregateExpression: max
@@ -370,7 +372,7 @@ func TestOptimizationPass(t *testing.T) {
 			expectedPlanWithMiddlewareSharding: `
 				- BinaryExpression: LHS + RHS
 					- LHS: AggregateExpression: sum
-						- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"sum(foo{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"sum(foo{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
+						- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"count(foo{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"count(foo{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
 					- RHS: AggregateExpression: max
 						- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"max(foo{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"max(foo{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
 			`,
@@ -382,14 +384,14 @@ func TestOptimizationPass(t *testing.T) {
 								- FunctionCall: __sharded_concat__(...)
 									- param 0: RemoteExecutionConsumer: node 0
 										- ref#3 RemoteExecutionGroup: eager load
-											- node 0: AggregateExpression: sum
+											- node 0: AggregateExpression: count
 												- ref#1 Duplicate
 													- VectorSelector: {__query_shard__="1_of_2", __name__="foo"}
 											- node 1: AggregateExpression: max
 												- ref#1 Duplicate ...
 									- param 1: RemoteExecutionConsumer: node 0
 										- ref#4 RemoteExecutionGroup: eager load
-											- node 0: AggregateExpression: sum
+											- node 0: AggregateExpression: count
 												- ref#2 Duplicate
 													- VectorSelector: {__query_shard__="2_of_2", __name__="foo"}
 											- node 1: AggregateExpression: max
@@ -403,7 +405,7 @@ func TestOptimizationPass(t *testing.T) {
 			`,
 		},
 		"expression with common instant vector selectors and some common aggregations": {
-			expr: `sum(foo) + max(foo) + sum(foo)`,
+			expr: `count(foo) + max(foo) + count(foo)`,
 			expectedPlan: `
 				- BinaryExpression: LHS + RHS
 					- LHS: BinaryExpression: LHS + RHS
@@ -412,12 +414,12 @@ func TestOptimizationPass(t *testing.T) {
 								- FunctionCall: __sharded_concat__(...)
 									- param 0: RemoteExecutionConsumer: node 0
 										- RemoteExecutionGroup: eager load
-											- node 0: AggregateExpression: sum
+											- node 0: AggregateExpression: count
 												- ref#1 Duplicate
 													- VectorSelector: {__query_shard__="1_of_2", __name__="foo"}
 									- param 1: RemoteExecutionConsumer: node 0
 										- RemoteExecutionGroup: eager load
-											- node 0: AggregateExpression: sum
+											- node 0: AggregateExpression: count
 												- ref#2 Duplicate
 													- VectorSelector: {__query_shard__="2_of_2", __name__="foo"}
 						- RHS: AggregateExpression: max
@@ -440,14 +442,14 @@ func TestOptimizationPass(t *testing.T) {
 								- FunctionCall: __sharded_concat__(...)
 									- param 0: RemoteExecutionConsumer: node 0
 										- ref#3 RemoteExecutionGroup: eager load
-											- node 0: AggregateExpression: sum
+											- node 0: AggregateExpression: count
 												- ref#1 Duplicate
 													- VectorSelector: {__query_shard__="1_of_2", __name__="foo"}
 											- node 1: AggregateExpression: max
 												- ref#1 Duplicate ...
 									- param 1: RemoteExecutionConsumer: node 0
 										- ref#4 RemoteExecutionGroup: eager load
-											- node 0: AggregateExpression: sum
+											- node 0: AggregateExpression: count
 												- ref#2 Duplicate
 													- VectorSelector: {__query_shard__="2_of_2", __name__="foo"}
 											- node 1: AggregateExpression: max
@@ -465,7 +467,7 @@ func TestOptimizationPass(t *testing.T) {
 					- LHS: BinaryExpression: LHS + RHS
 						- LHS: ref#1 Duplicate
 							- AggregateExpression: sum
-								- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"sum(foo{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"sum(foo{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
+								- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"count(foo{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"count(foo{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
 						- RHS: AggregateExpression: max
 							- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"max(foo{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"max(foo{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
 					- RHS: ref#1 Duplicate ...
@@ -480,14 +482,14 @@ func TestOptimizationPass(t *testing.T) {
 										- FunctionCall: __sharded_concat__(...)
 											- param 0: RemoteExecutionConsumer: node 0
 												- ref#3 RemoteExecutionGroup: eager load
-													- node 0: AggregateExpression: sum
+													- node 0: AggregateExpression: count
 														- ref#1 Duplicate
 															- VectorSelector: {__query_shard__="1_of_2", __name__="foo"}
 													- node 1: AggregateExpression: max
 														- ref#1 Duplicate ...
 											- param 1: RemoteExecutionConsumer: node 0
 												- ref#4 RemoteExecutionGroup: eager load
-													- node 0: AggregateExpression: sum
+													- node 0: AggregateExpression: count
 														- ref#2 Duplicate
 															- VectorSelector: {__query_shard__="2_of_2", __name__="foo"}
 													- node 1: AggregateExpression: max
@@ -502,7 +504,7 @@ func TestOptimizationPass(t *testing.T) {
 				`,
 		},
 		"expression with multiple common instant vector selectors": {
-			expr: `(sum(foo) + max(foo)) * (sum(bar) - min(bar))`,
+			expr: `(count(foo) + max(foo)) * (count(bar) - min(bar))`,
 			expectedPlan: `
 				- BinaryExpression: LHS * RHS
 					- LHS: BinaryExpression: LHS + RHS
@@ -510,12 +512,12 @@ func TestOptimizationPass(t *testing.T) {
 							- FunctionCall: __sharded_concat__(...)
 								- param 0: RemoteExecutionConsumer: node 0
 									- RemoteExecutionGroup: eager load
-										- node 0: AggregateExpression: sum
+										- node 0: AggregateExpression: count
 											- ref#1 Duplicate
 												- VectorSelector: {__query_shard__="1_of_2", __name__="foo"}
 								- param 1: RemoteExecutionConsumer: node 0
 									- RemoteExecutionGroup: eager load
-										- node 0: AggregateExpression: sum
+										- node 0: AggregateExpression: count
 											- ref#2 Duplicate
 												- VectorSelector: {__query_shard__="2_of_2", __name__="foo"}
 						- RHS: AggregateExpression: max
@@ -533,12 +535,12 @@ func TestOptimizationPass(t *testing.T) {
 							- FunctionCall: __sharded_concat__(...)
 								- param 0: RemoteExecutionConsumer: node 0
 									- RemoteExecutionGroup: eager load
-										- node 0: AggregateExpression: sum
+										- node 0: AggregateExpression: count
 											- ref#3 Duplicate
 												- VectorSelector: {__query_shard__="1_of_2", __name__="bar"}
 								- param 1: RemoteExecutionConsumer: node 0
 									- RemoteExecutionGroup: eager load
-										- node 0: AggregateExpression: sum
+										- node 0: AggregateExpression: count
 											- ref#4 Duplicate
 												- VectorSelector: {__query_shard__="2_of_2", __name__="bar"}
 						- RHS: AggregateExpression: min
@@ -559,14 +561,14 @@ func TestOptimizationPass(t *testing.T) {
 							- FunctionCall: __sharded_concat__(...)
 								- param 0: RemoteExecutionConsumer: node 0
 									- ref#3 RemoteExecutionGroup: eager load
-										- node 0: AggregateExpression: sum
+										- node 0: AggregateExpression: count
 											- ref#1 Duplicate
 												- VectorSelector: {__query_shard__="1_of_2", __name__="foo"}
 										- node 1: AggregateExpression: max
 											- ref#1 Duplicate ...
 								- param 1: RemoteExecutionConsumer: node 0
 									- ref#4 RemoteExecutionGroup: eager load
-										- node 0: AggregateExpression: sum
+										- node 0: AggregateExpression: count
 											- ref#2 Duplicate
 												- VectorSelector: {__query_shard__="2_of_2", __name__="foo"}
 										- node 1: AggregateExpression: max
@@ -582,14 +584,14 @@ func TestOptimizationPass(t *testing.T) {
 							- FunctionCall: __sharded_concat__(...)
 								- param 0: RemoteExecutionConsumer: node 0
 									- ref#7 RemoteExecutionGroup: eager load
-										- node 0: AggregateExpression: sum
+										- node 0: AggregateExpression: count
 											- ref#5 Duplicate
 												- VectorSelector: {__query_shard__="1_of_2", __name__="bar"}
 										- node 1: AggregateExpression: min
 											- ref#5 Duplicate ...
 								- param 1: RemoteExecutionConsumer: node 0
 									- ref#8 RemoteExecutionGroup: eager load
-										- node 0: AggregateExpression: sum
+										- node 0: AggregateExpression: count
 											- ref#6 Duplicate
 												- VectorSelector: {__query_shard__="2_of_2", __name__="bar"}
 										- node 1: AggregateExpression: min
@@ -605,12 +607,12 @@ func TestOptimizationPass(t *testing.T) {
 				- BinaryExpression: LHS * RHS
 					- LHS: BinaryExpression: LHS + RHS
 						- LHS: AggregateExpression: sum
-							- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"sum(foo{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"sum(foo{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
+							- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"count(foo{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"count(foo{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
 						- RHS: AggregateExpression: max
 							- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"max(foo{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"max(foo{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
 					- RHS: BinaryExpression: LHS - RHS
 						- LHS: AggregateExpression: sum
-							- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"sum(bar{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"sum(bar{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
+							- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"count(bar{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"count(bar{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
 						- RHS: AggregateExpression: min
 							- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"min(bar{__query_shard__=\\\"1_of_2\\\"})\"},{\"Expr\":\"min(bar{__query_shard__=\\\"2_of_2\\\"})\"}]}", __name__="__embedded_queries__"}
 			`,
@@ -623,14 +625,14 @@ func TestOptimizationPass(t *testing.T) {
 									- FunctionCall: __sharded_concat__(...)
 										- param 0: RemoteExecutionConsumer: node 0
 											- ref#3 RemoteExecutionGroup: eager load
-												- node 0: AggregateExpression: sum
+												- node 0: AggregateExpression: count
 													- ref#1 Duplicate
 														- VectorSelector: {__query_shard__="1_of_2", __name__="foo"}
 												- node 1: AggregateExpression: max
 													- ref#1 Duplicate ...
 										- param 1: RemoteExecutionConsumer: node 0
 											- ref#4 RemoteExecutionGroup: eager load
-												- node 0: AggregateExpression: sum
+												- node 0: AggregateExpression: count
 													- ref#2 Duplicate
 														- VectorSelector: {__query_shard__="2_of_2", __name__="foo"}
 												- node 1: AggregateExpression: max
@@ -646,14 +648,14 @@ func TestOptimizationPass(t *testing.T) {
 									- FunctionCall: __sharded_concat__(...)
 										- param 0: RemoteExecutionConsumer: node 0
 											- ref#7 RemoteExecutionGroup: eager load
-												- node 0: AggregateExpression: sum
+												- node 0: AggregateExpression: count
 													- ref#5 Duplicate
 														- VectorSelector: {__query_shard__="1_of_2", __name__="bar"}
 												- node 1: AggregateExpression: min
 													- ref#5 Duplicate ...
 										- param 1: RemoteExecutionConsumer: node 0
 											- ref#8 RemoteExecutionGroup: eager load
-												- node 0: AggregateExpression: sum
+												- node 0: AggregateExpression: count
 													- ref#6 Duplicate
 														- VectorSelector: {__query_shard__="2_of_2", __name__="bar"}
 												- node 1: AggregateExpression: min
@@ -667,21 +669,21 @@ func TestOptimizationPass(t *testing.T) {
 			`,
 		},
 		"expression with common range vector selector but aggregation is different": {
-			expr: `sum(rate(foo[5m])) + max(rate(foo[5m]))`,
+			expr: `count(rate(foo[5m])) + max(rate(foo[5m]))`,
 			expectedPlan: `
 				- BinaryExpression: LHS + RHS
 					- LHS: AggregateExpression: sum
 						- FunctionCall: __sharded_concat__(...)
 							- param 0: RemoteExecutionConsumer: node 0
 								- RemoteExecutionGroup: eager load
-									- node 0: AggregateExpression: sum
+									- node 0: AggregateExpression: count
 										- ref#1 Duplicate
 											- DeduplicateAndMerge
 												- FunctionCall: rate(...)
 													- MatrixSelector: {__query_shard__="1_of_2", __name__="foo"}[5m0s]
 							- param 1: RemoteExecutionConsumer: node 0
 								- RemoteExecutionGroup: eager load
-									- node 0: AggregateExpression: sum
+									- node 0: AggregateExpression: count
 										- ref#2 Duplicate
 											- DeduplicateAndMerge
 												- FunctionCall: rate(...)
@@ -703,7 +705,7 @@ func TestOptimizationPass(t *testing.T) {
 						- FunctionCall: __sharded_concat__(...)
 							- param 0: RemoteExecutionConsumer: node 0
 								- ref#3 RemoteExecutionGroup: eager load
-									- node 0: AggregateExpression: sum
+									- node 0: AggregateExpression: count
 										- ref#1 Duplicate
 											- DeduplicateAndMerge
 												- FunctionCall: rate(...)
@@ -712,7 +714,7 @@ func TestOptimizationPass(t *testing.T) {
 										- ref#1 Duplicate ...
 							- param 1: RemoteExecutionConsumer: node 0
 								- ref#4 RemoteExecutionGroup: eager load
-									- node 0: AggregateExpression: sum
+									- node 0: AggregateExpression: count
 										- ref#2 Duplicate
 											- DeduplicateAndMerge
 												- FunctionCall: rate(...)
@@ -729,7 +731,7 @@ func TestOptimizationPass(t *testing.T) {
 			expectedPlanWithMiddlewareSharding: `
 				- BinaryExpression: LHS + RHS
 					- LHS: AggregateExpression: sum
-						- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"sum(rate(foo{__query_shard__=\\\"1_of_2\\\"}[5m]))\"},{\"Expr\":\"sum(rate(foo{__query_shard__=\\\"2_of_2\\\"}[5m]))\"}]}", __name__="__embedded_queries__"}
+						- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"count(rate(foo{__query_shard__=\\\"1_of_2\\\"}[5m]))\"},{\"Expr\":\"count(rate(foo{__query_shard__=\\\"2_of_2\\\"}[5m]))\"}]}", __name__="__embedded_queries__"}
 					- RHS: AggregateExpression: max
 						- VectorSelector: {__queries__="{\"Concat\":[{\"Expr\":\"max(rate(foo{__query_shard__=\\\"1_of_2\\\"}[5m]))\"},{\"Expr\":\"max(rate(foo{__query_shard__=\\\"2_of_2\\\"}[5m]))\"}]}", __name__="__embedded_queries__"}
 			`,
@@ -741,7 +743,7 @@ func TestOptimizationPass(t *testing.T) {
 								- FunctionCall: __sharded_concat__(...)
 									- param 0: RemoteExecutionConsumer: node 0
 										- ref#3 RemoteExecutionGroup: eager load
-											- node 0: AggregateExpression: sum
+											- node 0: AggregateExpression: count
 												- ref#1 Duplicate
 													- DeduplicateAndMerge
 														- FunctionCall: rate(...)
@@ -750,7 +752,7 @@ func TestOptimizationPass(t *testing.T) {
 												- ref#1 Duplicate ...
 									- param 1: RemoteExecutionConsumer: node 0
 										- ref#4 RemoteExecutionGroup: eager load
-											- node 0: AggregateExpression: sum
+											- node 0: AggregateExpression: count
 												- ref#2 Duplicate
 													- DeduplicateAndMerge
 														- FunctionCall: rate(...)
@@ -918,7 +920,7 @@ func TestOptimizationPass_EagerLoadsCompatibleDescendantsInUnsupportedShardedLeg
 
 	plan, err := planner.NewQueryPlan(
 		ctx,
-		"sum(source_metric)",
+		"count(source_metric)",
 		types.NewInstantQueryTimeRange(time.Now()),
 		streamingpromql.DefaultLookbackDelta,
 		false,

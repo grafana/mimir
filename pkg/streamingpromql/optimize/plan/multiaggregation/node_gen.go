@@ -125,6 +125,7 @@ func (m *MultiAggregationInstance) EquivalentToIgnoringHintsAndChildren(other pl
 func genEqualsAggregateExpressionDetails(a, b core.AggregateExpressionDetails) bool {
 	return slices.Equal(a.Grouping, b.Grouping) &&
 		a.Op == b.Op &&
+		a.PartialSum == b.PartialSum &&
 		a.Without == b.Without
 }
 

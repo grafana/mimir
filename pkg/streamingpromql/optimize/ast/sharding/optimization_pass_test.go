@@ -51,6 +51,43 @@ func TestPlannerCanonicalExpressionIsIndependentOfSharding(t *testing.T) {
 	}
 }
 
+func TestShardedSumPlanVersion(t *testing.T) {
+	ctx := user.InjectOrgID(t.Context(), "test-user")
+	for _, version := range []planning.QueryPlanVersion{planning.QueryPlanV21, planning.QueryPlanV22} {
+		for _, expr := range []string{"sum(foo)", "avg(foo)", "count(foo)"} {
+			t.Run(version.String()+"/"+expr, func(t *testing.T) {
+				opts := streamingpromql.NewTestEngineOpts()
+				planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewStaticQueryPlanVersionProvider(version))
+				require.NoError(t, err)
+				planner.RegisterASTOptimizationPass(NewOptimizationPass(&mockLimits{totalShards: 2}, 0, nil, opts.CommonOpts.Reg, opts.Logger))
+				timeRange := types.NewInstantQueryTimeRange(time.Unix(0, 0))
+				plan, err := planner.NewQueryPlan(ctx, expr, timeRange, streamingpromql.DefaultLookbackDelta, false, nil, streamingpromql.NoopPlanningObserver{})
+				require.NoError(t, err)
+
+				// The sum in avg may be part of a multi-aggregation. Both forms
+				// must retain the partial sum flag when sent to a querier.
+				encoded, indices, err := plan.ToEncodedPlan(planning.DefaultQueryPlanEncodingOptions())
+				require.NoError(t, err)
+				nodes, err := encoded.DecodeNodes(indices...)
+				require.NoError(t, err)
+				required, err := planning.MinimumRequiredPlanVersion(nodes[0], timeRange)
+				require.NoError(t, err)
+				require.Equal(t, plan.Version, required)
+				if version < planning.QueryPlanV22 && expr != "count(foo)" {
+					require.NotContains(t, plan.String(), "__query_shard__")
+				} else {
+					require.Contains(t, plan.String(), "__query_shard__")
+				}
+				if version >= planning.QueryPlanV22 && expr != "count(foo)" {
+					require.Equal(t, planning.QueryPlanV22, required)
+				} else {
+					require.Less(t, required, planning.QueryPlanV22)
+				}
+			})
+		}
+	}
+}
+
 func TestOptimizationPass(t *testing.T) {
 	// Most of the sharding logic is already tested in the query-frontend package, so we don't need to repeat this here.
 	const seriesPerShard = 1000

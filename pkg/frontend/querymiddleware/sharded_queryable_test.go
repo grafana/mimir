@@ -304,7 +304,7 @@ func TestShardedQueryable_GetResponseHeaders(t *testing.T) {
 }
 
 func mkShardedQuerier(handler MetricsQueryHandler) *shardedQuerier {
-	return &shardedQuerier{req: &PrometheusRangeQueryRequest{}, handler: handler, responseHeaders: newResponseHeadersTracker(), handleEmbeddedQuery: defaultHandleEmbeddedQueryFunc}
+	return &shardedQuerier{NewShardedQueryable(&PrometheusRangeQueryRequest{}, nil, handler, nil)}
 }
 
 func TestNewSeriesSetFromEmbeddedQueriesResults(t *testing.T) {

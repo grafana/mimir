@@ -17,6 +17,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
@@ -748,6 +749,130 @@ func RunCorrectnessTests(t *testing.T, runTestCase func(t *testing.T, testCase C
 			runTestCase(t, testData, queryable)
 		})
 	}
+
+	runMixedSampleTests(t, runTestCase)
+}
+
+func runMixedSampleTests(t *testing.T, runTestCase func(*testing.T, CorrectnessTestCase, storage.Queryable)) {
+	var series []storage.Series
+	// A mixed group on shard 0 must invalidate the sum of 2 + 3 on shard 1.
+	// Switch the affected team halfway through the range. Team C has only
+	// histograms, which must still be combined across shards.
+	// Choose IDs that keep these placements for 2, 4, 8 and 16 shards.
+	mixedLabels := func(team, id string, shard uint64) labels.Labels {
+		for i := range 1000 {
+			l := labels.FromStrings("__name__", "mixed_metric", "team", team, "id", id+strconv.Itoa(i))
+			if labels.StableHash(l)%16 == shard {
+				return l
+			}
+		}
+		t.Fatalf("could not find series on shard %d", shard)
+		return labels.EmptyLabels()
+	}
+	middle := Start.Add(15 * time.Minute).Truncate(time.Second)
+	for _, team := range []string{"a", "b"} {
+		from, to := Start.Add(-lookbackDelta), middle.Add(-time.Millisecond)
+		if team == "b" {
+			from, to = middle, End
+		}
+		series = append(series,
+			testdatagen.NewSeries(mixedLabels(team, "first", 0), Start, End, Step, func(int64) float64 { return 1 }),
+			testdatagen.NewNativeHistogramSeries(mixedLabels(team, "hist", 0), Start, End, Step, testdatagen.Stale(from, to, testdatagen.Factor(1))),
+			testdatagen.NewSeries(mixedLabels(team, "second", 1), Start, End, Step, func(int64) float64 { return 2 }),
+			testdatagen.NewSeries(mixedLabels(team, "third", 1), Start, End, Step, func(int64) float64 { return 3 }),
+		)
+	}
+	for _, shard := range []uint64{0, 1} {
+		series = append(series, testdatagen.NewNativeHistogramSeries(mixedLabels("c", "hist", shard), Start, End, Step, testdatagen.Factor(1)))
+	}
+
+	// D has a mixed shard and a histogram-only shard. E mixes only at
+	// the final sum and does not require a retry.
+	series = append(series,
+		testdatagen.NewSeries(mixedLabels("d", "float", 0), Start, End, Step, testdatagen.Factor(1)),
+		testdatagen.NewNativeHistogramSeries(mixedLabels("d", "hist", 0), Start, End, Step, testdatagen.Factor(1)),
+		testdatagen.NewNativeHistogramSeries(mixedLabels("d", "hist", 1), Start, End, Step, testdatagen.Factor(1)),
+		testdatagen.NewSeries(mixedLabels("e", "float", 0), Start, End, Step, testdatagen.Factor(1)),
+		testdatagen.NewNativeHistogramSeries(mixedLabels("e", "hist", 1), Start, End, Step, testdatagen.Factor(1)),
+	)
+
+	queryable := testdatagen.StorageSeriesQueryable(series)
+	for name, tc := range map[string]CorrectnessTestCase{
+		"sum() mixed floats and histograms across homogeneous shards": {
+			Query:                  `sum by (team) (mixed_metric{team=~"c|e"})`,
+			ExpectedShardedQueries: 1,
+		},
+		"sum() mixed floats and histograms on one shard": {
+			ExpectUnshardedRetry:   true,
+			Query:                  `sum by (team) (mixed_metric)`,
+			ExpectedShardedQueries: 1,
+		},
+		"avg() mixed floats and histograms on one shard": {
+			ExpectUnshardedRetry:   true,
+			Query:                  `avg without (id) (mixed_metric)`,
+			ExpectedShardedQueries: 2,
+		},
+		"filter after sum() mixed floats and histograms on one shard": {
+			ExpectUnshardedRetry:   true,
+			Query:                  `sum by (team) (mixed_metric{team=~"a|b"}) > 4`,
+			ExpectedShardedQueries: 1,
+		},
+		"join after sum() mixed floats and histograms on one shard": {
+			ExpectUnshardedRetry:   true,
+			Query:                  `count(mixed_metric{team="c"}) + on() group_left sum by (team) (mixed_metric{team=~"a|b"})`,
+			ExpectedShardedQueries: 2,
+			NoRangeQuery:           true,
+		},
+		"join after sum() mixed floats with a repeated selector": {
+			ExpectUnshardedRetry:   true,
+			Query:                  `(count(mixed_metric{team="c"}) + count(mixed_metric{team="c"})) + on() group_left sum by (team) (mixed_metric{team=~"a|b"})`,
+			ExpectedShardedQueries: 3,
+			NoRangeQuery:           true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			runTestCase(t, tc, queryable)
+		})
+	}
+}
+
+// MixedSampleQueryable puts a float and a histogram (mixed), or two incompatible
+// histograms (schemas), on shard 0. Shard 1 alone would give a sum of 5 for either team.
+func MixedSampleQueryable(t *testing.T) storage.Queryable {
+	metric := func(team, id string, shard uint64) labels.Labels {
+		l := labels.FromStrings("__name__", "m", "zone", "east", "team", team, "id", id)
+		require.Equal(t, shard, labels.StableHash(l)%16) // Also checks placement for two shards.
+		return l
+	}
+	floats := func(team, id string, shard uint64, f float64) storage.Series {
+		return testdatagen.NewSeries(metric(team, id, shard), time.Unix(0, 0), time.Unix(60, 0), 30*time.Second, func(int64) float64 { return f })
+	}
+	histograms := func(team, id string, schema int32) storage.Series {
+		h := &histogram.FloatHistogram{
+			Schema:          schema,
+			Count:           1,
+			Sum:             1,
+			PositiveSpans:   []histogram.Span{{Length: 1}},
+			PositiveBuckets: []float64{1},
+		}
+		if h.UsesCustomBuckets() {
+			h.CustomValues = []float64{1, 2}
+		}
+		require.NoError(t, h.Validate())
+		return testdatagen.NewThreadSafeStorageSeries(promql.Series{
+			Metric:     metric(team, id, 0),
+			Histograms: []promql.HPoint{{T: 0, H: h}, {T: 30000, H: h.Copy()}, {T: 60000, H: h.Copy()}},
+		})
+	}
+
+	return testdatagen.StorageSeriesQueryable([]storage.Series{
+		floats("mixed", "a_6", 0, 1), histograms("mixed", "hist_3", 0),
+		floats("mixed", "b_7", 1, 2), floats("mixed", "c_7", 1, 3),
+		histograms("schemas", "hist_2", 0), histograms("schemas", "custom_7", histogram.CustomBucketsSchema),
+		floats("schemas", "b_20", 1, 2), floats("schemas", "c_21", 1, 3),
+		floats("clean", "a_5", 1, 9),
+	})
 }
 
 func AssertShardingMetrics(t *testing.T, reg *prometheus.Registry, expectedShardedQueries int, numShards int) {
@@ -779,6 +904,9 @@ type CorrectnessTestCase struct {
 	// Expected number of sharded queries per shard (the final expected
 	// number will be multiplied for the number of shards).
 	ExpectedShardedQueries int
+
+	// Middleware retries the original expression if a shard removed a mixed group.
+	ExpectUnshardedRetry bool
 
 	// ExpectSpecificOrder disables result sorting and checks that both results are returned in same order.
 	ExpectSpecificOrder bool

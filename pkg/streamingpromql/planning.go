@@ -329,6 +329,7 @@ func (p *QueryPlanner) NewQueryPlan(ctx context.Context, qs string, timeRange ty
 		EnableDelayedNameRemoval: enableDelayedNameRemoval,
 		LookbackDelta:            lookbackDelta,
 		CacheDisabled:            requestoptions.OptionsFromContext(ctx).CacheDisabled,
+		DisablePartialSums:       maximumSupportedQueryPlanVersion < planning.QueryPlanV22,
 		Explain:                  explain,
 	}
 
@@ -590,6 +591,22 @@ func (p *QueryPlanner) nodeFromExpr(expr parser.Expr, timeRange types.QueryTimeR
 		op, err := core.AggregationOperationFrom(expr.Op)
 		if err != nil {
 			return nil, err
+		}
+
+		// Sharding rewrites both sum and the numerator of avg as sum(concat(sum(...), ...)).
+		// Only the final sum can decide whether a group is valid at a given step.
+		if concat, ok := inner.(*core.FunctionCall); ok && concat.Function == functions.FUNCTION_SHARDING_CONCAT && op == core.AGGREGATION_SUM {
+			for _, arg := range concat.Args {
+				if sum, ok := arg.(*core.AggregateExpression); ok && sum.Op == core.AGGREGATION_SUM {
+					sum.PartialSum = true
+					// The final sum reports warnings at its input's position.
+					pos, err := sum.Inner.ExpressionPosition()
+					if err != nil {
+						return nil, err
+					}
+					sum.AggregateExpressionDetails.ExpressionPosition = core.PositionRangeFrom(pos)
+				}
+			}
 		}
 
 		return &core.AggregateExpression{

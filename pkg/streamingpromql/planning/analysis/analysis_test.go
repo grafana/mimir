@@ -485,7 +485,7 @@ func TestHandler_Sharding(t *testing.T) {
 					],
 					"originalExpression": "sum(up)",
 					"rootNode": 9,
-					"version": 0
+					"version": 22
 				  }
 				},
 				{
@@ -508,7 +508,7 @@ func TestHandler_Sharding(t *testing.T) {
 					],
 					"originalExpression": "sum(up)",
 					"rootNode": 9,
-					"version": 0
+					"version": 22
 				  }
 				}
 			  ],
@@ -550,7 +550,7 @@ func TestHandler_Sharding(t *testing.T) {
 					],
 					"originalExpression": "sum(up)",
 					"rootNode": 5,
-					"version": 0
+					"version": 22
 				  }
 				},
 				{
@@ -569,7 +569,7 @@ func TestHandler_Sharding(t *testing.T) {
 					],
 					"originalExpression": "sum(up)",
 					"rootNode": 5,
-					"version": 0
+					"version": 22
 				  }
 				}
 			  ],

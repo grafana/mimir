@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,7 +22,9 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/promql/parser/posrange"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/util/annotations"
 
 	apierror "github.com/grafana/mimir/pkg/api/error"
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/astmapper"
@@ -36,6 +39,8 @@ import (
 )
 
 const shardingTimeout = 10 * time.Second
+
+var mixedAggregationWarning = annotations.NewMixedFloatsHistogramsAggWarning(posrange.PositionRange{}).Error()
 
 type querySharding struct {
 	sharder *QuerySharder
@@ -143,15 +148,44 @@ func (s *querySharding) Do(ctx context.Context, r MetricsQueryRequest) (Response
 		return s.next.Do(ctx, r)
 	}
 
-	r, err = r.WithExpr(shardedQuery)
+	shardedRequest, err := r.WithExpr(shardedQuery)
 	if err != nil {
 		return nil, apierror.New(apierror.TypeBadData, err.Error())
 	}
 
 	annotationAccumulator := NewAnnotationAccumulator()
-	shardedQueryable := NewShardedQueryable(r, annotationAccumulator, s.next, nil)
+	shardedQueryable := NewShardedQueryable(shardedRequest, annotationAccumulator, s.next, nil)
+	response, err := ExecuteQueryOnQueryable(ctx, shardedRequest, s.engine, shardedQueryable, annotationAccumulator)
 
-	return ExecuteQueryOnQueryable(ctx, r, s.engine, shardedQueryable, annotationAccumulator)
+	// Downstream PromQL results can't distinguish a dropped group from an
+	// empty shard. Re-evaluate the original expression to recover that information.
+	if !annotationAccumulator.mayHaveDroppedGroup() {
+		return response, err
+	}
+	// A spurious group can break a local join. Never retry a failed shard,
+	// even if the error looks exactly like a local series conflict.
+	if err != nil && (shardedQueryable.incompleteSelects.Load() != 0 || !isSeriesConflict(err)) {
+		return nil, err
+	}
+	if response != nil {
+		response.Close()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, mapEngineError(err)
+	}
+	return s.next.Do(ctx, r)
+}
+
+func isSeriesConflict(err error) bool {
+	// Neither engine exposes a typed error for conflicting series.
+	var apiErr *apierror.APIError
+	if !errors.As(err, &apiErr) || apiErr.Type != apierror.TypeExec {
+		return false
+	}
+	return strings.HasPrefix(apiErr.Message, "found duplicate series for the match group ") ||
+		strings.HasPrefix(apiErr.Message, "found both float and histogram samples for the match group ") ||
+		strings.HasPrefix(apiErr.Message, "multiple matches for labels: ") ||
+		apiErr.Message == "vector cannot contain metrics with the same labelset"
 }
 
 func ExecuteQueryOnQueryable(ctx context.Context, r MetricsQueryRequest, engine promql.QueryEngine, queryable storage.Queryable, annotationAccumulator *AnnotationAccumulator) (Response, error) {
@@ -591,6 +625,20 @@ func NewAnnotationAccumulator() *AnnotationAccumulator {
 		warnings: &sync.Map{},
 		infos:    &sync.Map{},
 	}
+}
+
+func (a *AnnotationAccumulator) mayHaveDroppedGroup() bool {
+	for key := range a.warnings.Range {
+		warning := key.(string)
+		// Prometheus caps the number of warnings in HTTP responses. A
+		// truncated list could also be missing the mixed sample warning.
+		if removeAnnotationPositionInformation(warning) == mixedAggregationWarning ||
+			strings.HasPrefix(warning, annotations.MixedExponentialCustomHistogramsWarning.Error()) ||
+			strings.HasSuffix(warning, " more warning annotations omitted") {
+			return true
+		}
+	}
+	return false
 }
 
 // addWarning collects the warning annotation w.

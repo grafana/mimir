@@ -139,11 +139,14 @@ func MaterializeAggregateExpression(ctx context.Context, a *AggregateExpression,
 			return nil, fmt.Errorf("unknown aggregation operation %s", a.Op.String())
 		}
 
-		var err error
-		o, err = aggregations.NewAggregation(inner, timeRange, a.Grouping, a.Without, itemType, params.MemoryConsumptionTracker, a.GetExpressionPosition().ToPrometheusType())
+		agg, err := aggregations.NewAggregation(inner, timeRange, a.Grouping, a.Without, itemType, params.MemoryConsumptionTracker, a.GetExpressionPosition().ToPrometheusType())
 		if err != nil {
 			return nil, err
 		}
+		if a.PartialSum {
+			agg.SetPartialSum()
+		}
+		o = agg
 	}
 
 	return planning.NewSingleUseOperatorFactory(o), nil
@@ -175,6 +178,10 @@ func (a *AggregateExpression) ExpressionPosition() (posrange.PositionRange, erro
 }
 
 func (a *AggregateExpression) MinimumRequiredPlanVersion(types.QueryTimeRange) (planning.QueryPlanVersion, error) {
+	if a.PartialSum {
+		return planning.QueryPlanV22, nil
+	}
+
 	switch a.Op {
 	case AGGREGATION_LIMITK, AGGREGATION_LIMIT_RATIO:
 		return planning.QueryPlanV2, nil

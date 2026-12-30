@@ -108,7 +108,12 @@ const QueryPlanV20 = QueryPlanVersion(20)
 // to range vector selectors.
 const QueryPlanV21 = QueryPlanVersion(21)
 
-var MaximumSupportedQueryPlanVersion = QueryPlanV21
+// QueryPlanV22 allows shard-local sums to return both sample types at the same step
+// and to mark incompatible histogram schemas with a timestamp and a nil histogram.
+// The final sum discards the affected group at that step.
+const QueryPlanV22 = QueryPlanVersion(22)
+
+var MaximumSupportedQueryPlanVersion = QueryPlanV22
 
 type QueryPlan struct {
 	Root       Node
@@ -135,6 +140,10 @@ type QueryParameters struct {
 	// CacheDisabled reflects the request's Cache-Control: no-store option, carried in the plan so the
 	// querier's splitting/caching passes can honour it.
 	CacheDisabled bool
+
+	// DisablePartialSums prevents sharding sums when a querier can't preserve
+	// mixed samples. It is only used during planning and is not encoded.
+	DisablePartialSums bool
 }
 
 // Node represents a node in the query plan graph.
