@@ -32,9 +32,9 @@ require (
 	github.com/google/gopacket v1.1.19
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/mux v1.8.1
-	github.com/grafana/dskit v0.0.0-20261218160156-6ffefcbd70ea
+	github.com/grafana/dskit v0.0.0-20261230221012-89b1f36eeaa7
 	github.com/grafana/e2e v0.1.2-0.20261026011823-81b51f5a0481
-	github.com/grafana/gomemcache v0.0.0-20261209153048-c4870ffb8c19
+	github.com/grafana/gomemcache v0.0.0-20261230180159-ed56778fc18e
 	github.com/grafana/regexp v0.0.0-20261125153703-2a302228d4e4
 	github.com/grafana/warpstream-go v1.2.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7
