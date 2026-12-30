@@ -41,7 +41,7 @@ const (
 // SliceSize returns the size in bytes of the backing array of s, including unused capacity.
 // It does not include any data that the elements of s reference.
 func SliceSize[S ~[]E, E any](s S) uint64 {
-	return uint64(cap(s)) * uint64(unsafe.Sizeof(*new(E)))
+	return uint64(cap(s)) * uint64(unsafe.Sizeof(*new(E))) // #nosec G103 -- nosemgrep: use-of-unsafe-block
 }
 
 var (

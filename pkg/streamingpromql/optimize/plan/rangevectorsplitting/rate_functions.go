@@ -400,10 +400,10 @@ type rateCodec struct{}
 func (c rateCodec) EstimateReferencedMemory(result *RateIntermediate) uint64 {
 	size := uint64(0)
 	if result.FirstSample != nil {
-		size += uint64(unsafe.Sizeof(*result.FirstSample))
+		size += uint64(unsafe.Sizeof(*result.FirstSample)) // #nosec G103 -- nosemgrep: use-of-unsafe-block
 	}
 	if result.LastSample != nil {
-		size += uint64(unsafe.Sizeof(*result.LastSample))
+		size += uint64(unsafe.Sizeof(*result.LastSample)) // #nosec G103 -- nosemgrep: use-of-unsafe-block
 	}
 
 	size += estimateHistogramSize(result.FirstHistogram) + estimateHistogramSize(result.DeltaHistogram)

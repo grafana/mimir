@@ -676,7 +676,7 @@ func (m *FunctionOverRangeVectorSplit[T]) Close() {
 }
 
 // seriesMapEntrySize ignores the map's own overhead and unused capacity.
-const seriesMapEntrySize = uint64(unsafe.Sizeof("") + unsafe.Sizeof(int(0)))
+const seriesMapEntrySize = uint64(unsafe.Sizeof("") + unsafe.Sizeof(int(0))) // #nosec G103 -- nosemgrep: use-of-unsafe-block
 
 type Split[T any] interface {
 	Prepare(ctx context.Context, params *types.PrepareParams) error
@@ -893,9 +893,9 @@ func (p *UncachedSplit[T]) SeriesMetadata(ctx context.Context, _ types.Matchers)
 
 	// p.seriesMetadata keeps the label names and values in memory after the returned metadata is released, so include
 	// their size.
-	size := uint64(len(seriesMetadata)) * (uint64(unsafe.Sizeof(querierpb.SeriesMetadata{})) + types.IntSize)
+	size := uint64(len(seriesMetadata)) * (uint64(unsafe.Sizeof(querierpb.SeriesMetadata{})) + types.IntSize) // #nosec G103 -- nosemgrep: use-of-unsafe-block
 	for _, s := range seriesMetadata {
-		size += s.Labels.ByteSize() + uint64(s.Labels.Len())*uint64(unsafe.Sizeof(mimirpb.LabelAdapter{}))
+		size += s.Labels.ByteSize() + uint64(s.Labels.Len())*uint64(unsafe.Sizeof(mimirpb.LabelAdapter{})) // #nosec G103 -- nosemgrep: use-of-unsafe-block
 	}
 	if err := p.parent.MemoryConsumptionTracker.IncreaseMemoryConsumption(size, limiter.RangeVectorSplittingSeriesMetadata); err != nil {
 		return nil, err
@@ -928,7 +928,7 @@ func (p *UncachedSplit[T]) releaseResults(bytes uint64) {
 
 // resultsBytesPerSeries returns the size of the slice returned by NextSeries and its entry in the result buffer.
 func (p *UncachedSplit[T]) resultsBytesPerSeries() uint64 {
-	return uint64(len(p.ranges))*uint64(unsafe.Sizeof(*new(T))) + uint64(unsafe.Sizeof([]T{})) + types.IntSize
+	return uint64(len(p.ranges))*uint64(unsafe.Sizeof(*new(T))) + uint64(unsafe.Sizeof([]T{})) + types.IntSize // #nosec G103 -- nosemgrep: use-of-unsafe-block
 }
 
 func (p *UncachedSplit[T]) NextSeries(ctx context.Context) ([]T, error) {

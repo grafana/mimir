@@ -565,7 +565,7 @@ func estimateHistogramSize(h *mimirpb.Histogram) uint64 {
 		return 0
 	}
 
-	size := uint64(unsafe.Sizeof(*h) + unsafe.Sizeof(mimirpb.Histogram_CountFloat{}) + unsafe.Sizeof(mimirpb.Histogram_ZeroCountFloat{}))
+	size := uint64(unsafe.Sizeof(*h) + unsafe.Sizeof(mimirpb.Histogram_CountFloat{}) + unsafe.Sizeof(mimirpb.Histogram_ZeroCountFloat{})) // #nosec G103 -- nosemgrep: use-of-unsafe-block
 	size += types.SliceSize(h.NegativeSpans) + types.SliceSize(h.PositiveSpans)
 	size += types.SliceSize(h.NegativeCounts) + types.SliceSize(h.PositiveCounts) + types.SliceSize(h.CustomValues)
 	return size
