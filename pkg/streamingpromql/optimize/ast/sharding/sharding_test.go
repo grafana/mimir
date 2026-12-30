@@ -30,14 +30,17 @@ import (
 )
 
 func createEngine(t *testing.T, shardCount int) (promql.QueryEngine, *prometheus.Registry) {
+	return createEngineWithLimits(t, &mockLimits{totalShards: shardCount})
+}
+
+func createEngineWithLimits(t *testing.T, limits *mockLimits) (promql.QueryEngine, *prometheus.Registry) {
 	reg := prometheus.NewPedanticRegistry()
 	opts := streamingpromql.NewTestEngineOpts()
 	opts.CommonOpts.Reg = reg
 	planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
 	require.NoError(t, err)
 
-	if shardCount > 0 {
-		limits := &mockLimits{totalShards: shardCount}
+	if limits.totalShards > 0 {
 		planner.RegisterASTOptimizationPass(NewOptimizationPass(limits, 0, nil, reg, log.NewNopLogger()))
 	}
 
