@@ -7,6 +7,8 @@
 package splitandcache
 
 import (
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -78,6 +80,9 @@ type ResultsCacheMetrics struct {
 	UsedExtents          prometheus.Counter
 	EvaluatedExtents     prometheus.Counter
 	UnconsumedSeriesRead prometheus.Histogram
+
+	mqeLookups   *prometheus.CounterVec
+	mqeWriteSize *prometheus.HistogramVec
 }
 
 func NewResultsCacheMetrics(requestType string, reg prometheus.Registerer) *ResultsCacheMetrics {
@@ -108,5 +113,18 @@ func NewResultsCacheMetrics(requestType string, reg prometheus.Registerer) *Resu
 			ConstLabels:                 map[string]string{"request_type": requestType},
 			NativeHistogramBucketFactor: 1.1,
 		}),
+		mqeLookups: promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
+			Name:        "cortex_frontend_query_result_cache_mqe_lookups_total",
+			Help:        "Number of completed MQE results cache key lookups, by key kind and backend hit or miss.",
+			ConstLabels: prometheus.Labels{"request_type": requestType},
+		}, []string{"key_kind", "result"}),
+		mqeWriteSize: promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
+			Name:                            "cortex_frontend_query_result_cache_mqe_write_size_bytes",
+			Help:                            "Serialized size of MQE results cache entries submitted for writing, by key kind.",
+			ConstLabels:                     prometheus.Labels{"request_type": requestType},
+			NativeHistogramBucketFactor:     1.1,
+			NativeHistogramMaxBucketNumber:  100,
+			NativeHistogramMinResetDuration: time.Hour,
+		}, []string{"key_kind"}),
 	}
 }

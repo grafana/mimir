@@ -225,6 +225,8 @@ func TestEndToEnd(t *testing.T) {
 	for name, testCase := range testCases {
 		t.Run(name, func(t *testing.T) {
 			opts := streamingpromql.NewTestEngineOpts()
+			reg := prometheus.NewPedanticRegistry()
+			opts.CommonOpts.Reg = reg
 			opts.RangeQuerySplittingAndCaching.SplitEnabled = true
 			opts.RangeQuerySplittingAndCaching.SplitInterval = 24 * time.Hour
 			opts.RangeQuerySplittingAndCaching.CacheEnabled = true
@@ -268,6 +270,22 @@ func TestEndToEnd(t *testing.T) {
 			runQuery("from cache", nil)
 			require.Equal(t, 2, cache.CountFetchCalls(), "expected one more cache lookup")
 			require.Equal(t, stores, cache.CountStoreCalls(), "expected no writes on a cache hit")
+
+			size := 0
+			for _, item := range cache.GetItems() {
+				size += len(item.Data)
+			}
+			require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(fmt.Sprintf(`
+				# HELP cortex_frontend_query_result_cache_mqe_lookups_total Number of completed MQE results cache key lookups, by key kind and backend hit or miss.
+				# TYPE cortex_frontend_query_result_cache_mqe_lookups_total counter
+				cortex_frontend_query_result_cache_mqe_lookups_total{key_kind="plan",request_type="query_range",result="hit"} %[1]d
+				cortex_frontend_query_result_cache_mqe_lookups_total{key_kind="plan",request_type="query_range",result="miss"} %[1]d
+				# HELP cortex_frontend_query_result_cache_mqe_write_size_bytes Serialized size of MQE results cache entries submitted for writing, by key kind.
+				# TYPE cortex_frontend_query_result_cache_mqe_write_size_bytes histogram
+				cortex_frontend_query_result_cache_mqe_write_size_bytes_bucket{key_kind="plan",request_type="query_range",le="+Inf"} %[1]d
+				cortex_frontend_query_result_cache_mqe_write_size_bytes_sum{key_kind="plan",request_type="query_range"} %[2]d
+				cortex_frontend_query_result_cache_mqe_write_size_bytes_count{key_kind="plan",request_type="query_range"} %[1]d
+			`, testCase.expectedCacheEntries, size)), "cortex_frontend_query_result_cache_mqe_lookups_total", "cortex_frontend_query_result_cache_mqe_write_size_bytes"))
 		})
 	}
 }
