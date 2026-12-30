@@ -274,7 +274,6 @@ How to **investigate**:
     - Typically, ingester p99 latency is in the range 5-50ms. If the ingester latency is higher than this, you should investigate the root cause before scaling up ingesters.
     - Check out the following alerts and fix them if firing:
       - `MimirIngesterReachingSeriesLimit`
-      - `MimirProvisioningTooManyWrites`
 
 #### Read Latency
 
@@ -1294,18 +1293,6 @@ This alert fires if the Mimir cache client is experiencing a high error rate for
 How to **investigate**:
 
 - _See [`MimirCacheRequestErrors`](#MimirCacheRequestErrors)_
-
-### MimirProvisioningTooManyWrites
-
-This alert fires if the average number of samples ingested / sec in ingesters is above our target.
-
-How to **fix** it:
-
-- Scale up ingesters
-  - To compute the desired number of ingesters to satisfy the average samples rate you can run the following query, replacing `<namespace>` with the namespace to analyse and `<target>` with the target number of samples/sec per ingester (check out the alert threshold to see the current target):
-    ```
-    sum(rate(cortex_ingester_ingested_samples_total{namespace="<namespace>"}[$__rate_interval])) / (<target> * 0.9)
-    ```
 
 ### MimirAllocatingTooMuchMemory
 
