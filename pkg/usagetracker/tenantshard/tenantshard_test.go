@@ -160,6 +160,42 @@ func TestMapValues(t *testing.T) {
 	})
 }
 
+func TestMapPutUpdate(t *testing.T) {
+	forEachImplementation(t, func(t *testing.T, newMap Factory) {
+		m := newMap.New(8)
+		series := atomic.NewUint64(0)
+		limit := atomic.NewUint64(1)
+
+		created, rejected := m.Put(100, 20, series, limit, true)
+		require.True(t, created)
+		require.False(t, rejected)
+		require.Equal(t, uint64(1), series.Load())
+
+		// Updating an existing series at the limit is never rejected and doesn't change the series count.
+		for _, tc := range []struct {
+			name  string
+			value clock.Minutes
+			track bool
+			want  clock.Minutes
+		}{
+			{name: "track same minute", value: 20, track: true, want: 20},
+			{name: "track newer minute", value: 25, track: true, want: 25},
+			{name: "track older minute still overwrites", value: 22, track: true, want: 22},
+			{name: "load same minute", value: 22, track: false, want: 22},
+			{name: "load older minute is ignored", value: 15, track: false, want: 22},
+			{name: "load newer minute advances", value: 30, track: false, want: 30},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				created, rejected := m.Put(100, tc.value, series, limit, tc.track)
+				require.False(t, created)
+				require.False(t, rejected)
+				require.Equal(t, uint64(1), series.Load())
+				require.Equal(t, map[uint64]clock.Minutes{100: tc.want}, itemsMap(t, m))
+			})
+		}
+	})
+}
+
 func TestMapCleanup(t *testing.T) {
 	forEachImplementation(t, func(t *testing.T, newMap Factory) {
 		t.Run("empty map", func(t *testing.T) {
