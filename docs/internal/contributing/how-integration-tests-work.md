@@ -40,6 +40,20 @@ go test -v -timeout=20m ./integration/...
   The absolute path to a directory where the integration test will create an additional temporary directory to store files generated during the test.
 - **`E2E_NETWORK_NAME`**<br />
   Name of the docker network to create and use for integration tests. If no variable is set, defaults to `e2e-mimir-test`.
+- **`MIMIR_PREVIOUS_IMAGES`**<br />
+  Images to upgrade from instead of `DefaultPreviousVersionImages`. Supply a comma-separated list or a JSON object with per-image flag mappings (see `TestParsePreviousImageVersionOverrides`).
+- **`MIMIR_DOWNGRADE_IMAGES`**<br />
+  Images to downgrade to, in the same formats as `MIMIR_PREVIOUS_IMAGES`. By default the tests run against the single stable release pinned in `integration/backward_compatibility.go`. If you set `MIMIR_PREVIOUS_IMAGES` to test a different release line, set `MIMIR_DOWNGRADE_IMAGES` too or the downgrade tests won't run.
+
+### Testing downgrades
+
+The regular integration suite checks that an older Mimir can read state written by the build under test. To run only the downgrade scenarios:
+
+```sh
+go test -v -tags=stringlabels -run '^TestDowngradeCompatibility' ./integration
+```
+
+If an older image doesn't recognize a test flag, update its flag mapper. Document intentional incompatibilities in the changelog.
 
 ## Isolation
 
