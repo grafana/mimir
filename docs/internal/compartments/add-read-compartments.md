@@ -197,9 +197,13 @@ If you set limits for each read compartment, set them for the new ones before th
 Metric metadata only moves when `migrated_percent` is at 100%.
 
 **Rollback.**
+**Samples that have already been written to the new read compartments can't be moved back.**
+A rollback only changes where new samples go.
 Decrease `migrated_percent`, down to 0 if necessary.
-New samples then go to the existing read compartments again.
-Never remove the migration compartment epoch or the new read compartments, because they hold samples that exist nowhere else and there is no procedure to move them into the old read compartments.
+New samples then go to the existing read compartments again,
+and queries still find the samples in the new read compartments.
+Never remove the migration compartment epoch or the new read compartments,
+because the samples in the new read compartments exist nowhere else.
 
 ## Step 5: End the migration
 
@@ -227,7 +231,9 @@ The writes don't change when the new static compartment epoch starts.
 A query that only covers its time range reads only one read compartment for each metric name again.
 
 **Rollback.**
-Remove the static compartment epoch.
+**Samples that have already been written to the new read compartments can't be moved back.**
+Never remove the migration compartment epoch or the new read compartments.
+You can only remove the static compartment epoch.
 The migration compartment epoch at 100% then applies again,
 so the writes don't change, and queries read both possible read compartments of each metric name again.
 If you also want to decrease the percentage, first wait until every component has loaded this change.
