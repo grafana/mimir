@@ -54,11 +54,12 @@ var (
 	// CompareAndSwap) failed because the condition was not satisfied.
 	ErrNotStored = errors.New("memcache: item not stored")
 
+	// ErrClientError means that the client provided incorrect values to the
+	// server such as a non-numeric value where a numeric one was expected.
+	ErrClientError = errors.New("memcache: client error")
+
 	// ErrServerError means that a server error occurred.
 	ErrServerError = errors.New("memcache: server error")
-
-	// ErrNoStats means that no statistics were available.
-	ErrNoStats = errors.New("memcache: no statistics available")
 
 	// ErrMalformedKey is returned when an invalid key is used.
 	// Keys must be at maximum 250 bytes long and not
@@ -67,6 +68,10 @@ var (
 
 	// ErrNoServers is returned when no servers are configured or available.
 	ErrNoServers = errors.New("memcache: no servers configured or available")
+
+	// ErrMaxConnections is returned when the server has rejected and
+	// closed our connection because there are too many other open connections.
+	ErrMaxConnections = errors.New("memcache: too many open connections")
 )
 
 const (
@@ -122,16 +127,6 @@ func resumableError(err error) bool {
 	return false
 }
 
-// serverErrorFromLine returns an error wrapping ErrServerError if line is a
-// SERVER_ERROR response, or nil otherwise.
-func serverErrorFromLine(line []byte) error {
-	if !bytes.HasPrefix(line, resultServerErrorPrefix) {
-		return nil
-	}
-	msg := bytes.TrimSuffix(line[len(resultServerErrorPrefix):], crlf)
-	return fmt.Errorf("%w: %s", ErrServerError, msg)
-}
-
 func nextPowerTwo(n int) int {
 	if n <= 1 {
 		return 1
@@ -141,19 +136,19 @@ func nextPowerTwo(n int) int {
 }
 
 var (
-	crlf                = []byte("\r\n")
-	metaNop             = []byte("mn\r\n")
-	resultOK            = []byte("OK\r\n")
-	resultMetaNop       = []byte("MN\r\n")
-	resultMetaNotStored = []byte("NS\r\n")
-	resultStored        = []byte("STORED\r\n")
-	resultNotStored     = []byte("NOT_STORED\r\n")
-	resultExists        = []byte("EXISTS\r\n")
-	resultNotFound      = []byte("NOT_FOUND\r\n")
-	resultDeleted       = []byte("DELETED\r\n")
-	resultEnd           = []byte("END\r\n")
-	resultOk            = []byte("OK\r\n")
-	resultTouched       = []byte("TOUCHED\r\n")
+	crlf                 = []byte("\r\n")
+	metaNop              = []byte("mn\r\n")
+	resultMetaNop        = []byte("MN\r\n")
+	resultMetaNotStored  = []byte("NS\r\n")
+	resultStored         = []byte("STORED\r\n")
+	resultNotStored      = []byte("NOT_STORED\r\n")
+	resultExists         = []byte("EXISTS\r\n")
+	resultNotFound       = []byte("NOT_FOUND\r\n")
+	resultDeleted        = []byte("DELETED\r\n")
+	resultEnd            = []byte("END\r\n")
+	resultOk             = []byte("OK\r\n")
+	resultMaxConnections = []byte("ERROR Too many open connections\r\n")
+	resultTouched        = []byte("TOUCHED\r\n")
 
 	resultClientErrorPrefix = []byte("CLIENT_ERROR ")
 	resultServerErrorPrefix = []byte("SERVER_ERROR ")
@@ -626,7 +621,7 @@ func (c *Client) Get(key string, opts ...Option) (item *Item, err error) {
 // The key must be at most 250 bytes in length.
 func (c *Client) Touch(key string, seconds int32, opts ...Option) (err error) {
 	return c.withKeyAddr(key, shardKeyOf(opts), func(addr net.Addr) error {
-		return c.touchFromAddr(addr, []string{key}, seconds)
+		return c.touchFromAddr(addr, key, seconds)
 	})
 }
 
@@ -696,79 +691,64 @@ func (c *Client) getFromAddr(ctx context.Context, addr net.Addr, keys []string, 
 // flushAllFromAddr send the flush_all command to the given addr
 func (c *Client) flushAllFromAddr(addr net.Addr) error {
 	return c.withAddrRw(addr, func(conn *conn) error {
-		rw := conn.rw
-		if _, err := fmt.Fprintf(rw, "flush_all\r\n"); err != nil {
-			return err
-		}
-		if err := rw.Flush(); err != nil {
-			return err
-		}
-		line, err := rw.ReadSlice('\n')
+		line, err := writeReadLine(conn.rw, "flush_all\r\n")
 		if err != nil {
 			return err
 		}
+
 		switch {
 		case bytes.Equal(line, resultOk):
-			break
+			return nil
 		default:
+			if err = parseCommonErrors(line); err != nil {
+				return err
+			}
+
 			return fmt.Errorf("memcache: unexpected response line from flush_all: %q", string(line))
 		}
-		return nil
 	})
 }
 
 // ping sends the version command to the given addr
 func (c *Client) ping(addr net.Addr) error {
 	return c.withAddrRw(addr, func(conn *conn) error {
-		rw := conn.rw
-		if _, err := fmt.Fprintf(rw, "version\r\n"); err != nil {
-			return err
-		}
-		if err := rw.Flush(); err != nil {
-			return err
-		}
-		line, err := rw.ReadSlice('\n')
+		line, err := writeReadLine(conn.rw, "version\r\n")
 		if err != nil {
 			return err
 		}
 
 		switch {
 		case bytes.HasPrefix(line, versionPrefix):
-			break
+			return nil
 		default:
+			if err = parseCommonErrors(line); err != nil {
+				return err
+			}
+
 			return fmt.Errorf("memcache: unexpected response line from ping: %q", string(line))
 		}
-		return nil
 	})
 }
 
-func (c *Client) touchFromAddr(addr net.Addr, keys []string, expiration int32) error {
+func (c *Client) touchFromAddr(addr net.Addr, key string, expiration int32) error {
 	return c.withAddrRw(addr, func(conn *conn) error {
-		rw := conn.rw
-		for _, key := range keys {
-			if _, err := fmt.Fprintf(rw, "touch %s %d\r\n", key, expiration); err != nil {
-				return err
-			}
-			if err := rw.Flush(); err != nil {
-				return err
-			}
-			line, err := rw.ReadSlice('\n')
-			if err != nil {
-				return err
-			}
-			switch {
-			case bytes.Equal(line, resultTouched):
-				// success response, OK to continue.
-			case bytes.Equal(line, resultNotFound):
-				return ErrCacheMiss
-			default:
-				if err := serverErrorFromLine(line); err != nil {
-					return err
-				}
-				return fmt.Errorf("memcache: unexpected response line from touch: %q", string(line))
-			}
+		line, err := writeReadLine(conn.rw, "touch %s %d\r\n", key, expiration)
+		if err != nil {
+			return err
 		}
-		return nil
+
+		switch {
+		case bytes.Equal(line, resultTouched):
+			return nil
+		case bytes.Equal(line, resultNotFound):
+			return ErrCacheMiss
+		default:
+			if err = parseCommonErrors(line); err != nil {
+				return err
+			}
+
+			return fmt.Errorf("memcache: unexpected response line from touch: %q", string(line))
+		}
 	})
 }
 
@@ -907,6 +887,10 @@ func (c *Client) parseGetResponse(ctx context.Context, r *bufio.Reader, conn *co
 // It does not read the bytes of the item.
 func scanGetResponseLine(line []byte, it *Item) (size int, err error) {
 	errf := func(line []byte) (int, error) {
+		if lineErr := parseCommonErrors(line); lineErr != nil {
+			return -1, lineErr
+		}
+
 		return -1, fmt.Errorf("memcache: unexpected line in get response: %q", line)
 	}
 	if !bytes.HasPrefix(line, valuePrefix) || !bytes.HasSuffix(line, []byte("\r\n")) {
@@ -1112,7 +1096,7 @@ func (c *Client) populateSetBatch(cn *conn, items []*Item) (StorageMultiResult, 
 	// we're indicating that they are "failed".
 	for _, item := range items {
 		// Extend the deadline before we write each item otherwise we use the same
-		// timeout for all items and we don't know how large they each are.
+		// timeout for all items, regardless of how large they each are.
 		cn.extendDeadline()
 
 		_, err := fmt.Fprintf(cn.rw, "ms %s %d q T%d F%d\r\n", item.Key, len(item.Value), item.Expiration, item.Flags)
@@ -1170,12 +1154,16 @@ func (c *Client) populateSetBatch(cn *conn, items []*Item) (StorageMultiResult, 
 		case bytes.Equal(line, resultMetaNotStored):
 			result.NotStored++
 		default:
-			if err = serverErrorFromLine(line); err != nil {
+			err = parseCommonErrors(line)
+			switch {
+			case errors.Is(err, ErrServerError):
 				result.ServerErrors++
 				if result.FirstServerError == nil {
 					result.FirstServerError = err
 				}
-			} else {
+			case err != nil:
+				return StorageMultiResult{}, err
+			default:
 				return StorageMultiResult{}, fmt.Errorf("memcache: unexpected response line from ms: %q", string(line))
 			}
 		}
@@ -1185,6 +1173,25 @@ func (c *Client) populateSetBatch(cn *conn, items []*Item) (StorageMultiResult, 
 	// get an error response for means it was stored.
 	result.Stored = len(items) - result.NotStored - result.ServerErrors
 	return result, nil
+}
+
+// parseCommonErrors parses errors that Memcached may return for any operation
+// (server errors, client errors, max connections) and nil if the line does not
+// match a common error. Callers should still check the line for expected responses
+// since this is non-exhaustive.
+func parseCommonErrors(line []byte) error {
+	switch {
+	case bytes.Equal(line, resultMaxConnections):
+		return ErrMaxConnections
+	case bytes.HasPrefix(line, resultClientErrorPrefix):
+		msg := bytes.TrimSuffix(line[len(resultClientErrorPrefix):], crlf)
+		return fmt.Errorf("%w: %s", ErrClientError, msg)
+	case bytes.HasPrefix(line, resultServerErrorPrefix):
+		msg := bytes.TrimSuffix(line[len(resultServerErrorPrefix):], crlf)
+		return fmt.Errorf("%w: %s", ErrServerError, msg)
+	}
+
+	return nil
 }
 
 // Set writes the given item, unconditionally.
@@ -1263,6 +1270,7 @@ func (c *Client) populateOne(rw *bufio.ReadWriter, verb string, item *Item) erro
 	if err != nil {
 		return err
 	}
+
 	switch {
 	case bytes.Equal(line, resultStored):
 		return nil
@@ -1273,12 +1281,12 @@ func (c *Client) populateOne(rw *bufio.ReadWriter, verb string, item *Item) erro
 	case bytes.Equal(line, resultNotFound):
 		return ErrCacheMiss
 	default:
-		if err := serverErrorFromLine(line); err != nil {
+		if err = parseCommonErrors(line); err != nil {
 			return err
 		}
-	}
 
-	return fmt.Errorf("memcache: unexpected response line from %q: %q", verb, string(line))
+		return fmt.Errorf("memcache: unexpected response line from %q: %q", verb, string(line))
+	}
 }
 
 func writeReadLine(rw *bufio.ReadWriter, format string, args ...interface{}) ([]byte, error) {
@@ -1293,43 +1301,27 @@ func writeReadLine(rw *bufio.ReadWriter, format string, args ...interface{}) ([]
 	return line, err
 }
 
-func writeExpectf(rw *bufio.ReadWriter, expect []byte, format string, args ...interface{}) error {
-	line, err := writeReadLine(rw, format, args...)
-	if err != nil {
-		return err
-	}
-	switch {
-	case bytes.Equal(line, resultOK):
-		return nil
-	case bytes.Equal(line, expect):
-		return nil
-	case bytes.Equal(line, resultNotStored):
-		return ErrNotStored
-	case bytes.Equal(line, resultExists):
-		return ErrCASConflict
-	case bytes.Equal(line, resultNotFound):
-		return ErrCacheMiss
-	default:
-		if err := serverErrorFromLine(line); err != nil {
-			return err
-		}
-
-	}
-	return fmt.Errorf("memcache: unexpected response line: %q", string(line))
-}
-
 // Delete deletes the item with the provided key. The error ErrCacheMiss is
 // returned if the item didn't already exist in the cache.
 func (c *Client) Delete(key string, opts ...Option) error {
 	return c.withKeyRw(key, shardKeyOf(opts), func(conn *conn) error {
-		return writeExpectf(conn.rw, resultDeleted, "delete %s\r\n", key)
-	})
-}
+		line, err := writeReadLine(conn.rw, "delete %s\r\n", key)
+		if err != nil {
+			return err
+		}
 
-// DeleteAll deletes all items in the cache.
-func (c *Client) DeleteAll() error {
-	return c.withKeyRw("", "", func(conn *conn) error {
-		return writeExpectf(conn.rw, resultDeleted, "flush_all\r\n")
+		switch {
+		case bytes.Equal(line, resultDeleted):
+			return nil
+		case bytes.Equal(line, resultNotFound):
+			return ErrCacheMiss
+		default:
+			if err = parseCommonErrors(line); err != nil {
+				return err
+			}
+
+			return fmt.Errorf("memcache: unexpected response line: %q", string(line))
+		}
 	})
 }
 
@@ -1366,15 +1358,17 @@ func (c *Client) incrDecr(verb, key, shardKey string, delta uint64) (uint64, err
 		if err != nil {
 			return err
 		}
+
 		switch {
 		case bytes.Equal(line, resultNotFound):
 			return ErrCacheMiss
-		case bytes.HasPrefix(line, resultClientErrorPrefix):
-			errMsg := line[len(resultClientErrorPrefix) : len(line)-2]
-			return errors.New("memcache: client error: " + string(errMsg))
-		case bytes.HasPrefix(line, resultServerErrorPrefix):
-			return serverErrorFromLine(line)
+		default:
+			err = parseCommonErrors(line)
+			if err != nil {
+				return err
+			}
 		}
+
 		val, err = strconv.ParseUint(string(line[:len(line)-2]), 10, 64)
 		if err != nil {
 			return err

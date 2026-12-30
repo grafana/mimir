@@ -23,6 +23,7 @@ const (
 	opFlush          = "flushall"
 	opCompareAndSwap = "compareswap"
 
+	reasonMaxConnections  = "max-connections"
 	reasonMaxItemSize     = "max-item-size"
 	reasonAsyncBufferFull = "async-buffer-full"
 	reasonMalformedKey    = "malformed-key"
@@ -101,6 +102,7 @@ func newClientMetrics(reg prometheus.Registerer) *clientMetrics {
 		Help: "Total number of operations against cache that failed.",
 	}, []string{"operation", "reason"})
 	for _, op := range []string{opGetMulti, opAdd, opSet, opSetMulti, opDelete, opIncrement, opDecrement, opFlush, opTouch, opCompareAndSwap} {
+		cm.failures.WithLabelValues(op, reasonMaxConnections)
 		cm.failures.WithLabelValues(op, reasonConnectTimeout)
 		cm.failures.WithLabelValues(op, reasonTimeout)
 		cm.failures.WithLabelValues(op, reasonMalformedKey)
@@ -217,6 +219,8 @@ func errorReason(err error) string {
 		return reasonMalformedKey
 	case errors.Is(err, memcache.ErrServerError):
 		return reasonServerError
+	case errors.Is(err, memcache.ErrMaxConnections):
+		return reasonMaxConnections
 	case errors.Is(err, context.Canceled):
 		return reasonCanceled
 	default:
