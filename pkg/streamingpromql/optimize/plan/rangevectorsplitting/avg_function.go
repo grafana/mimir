@@ -301,7 +301,7 @@ func shouldUpdateIncrementalAvg(runningAvg, nextPoint float64) bool {
 type avgOverTimeCodec struct{}
 
 func (c avgOverTimeCodec) EstimateReferencedMemory(result *AvgOverTimeIntermediate) uint64 {
-	return estimateHistogramSize(result.AvgH) + estimateHistogramSize(result.CompH)
+	return estimateHistogramsSize(result.AvgH, result.CompH)
 }
 
 func (c avgOverTimeCodec) Marshal(results []AvgOverTimeIntermediate) ([]byte, error) {

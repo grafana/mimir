@@ -35,6 +35,12 @@ func TestEstimateReferencedMemory(t *testing.T) {
 	require.Equal(t, uint64(3*histogramSize), RateCodec.EstimateReferencedMemory(&RateIntermediate{FirstHistogram: newHistogram(), LastHistogram: newHistogram(), DeltaHistogram: newHistogram()}))
 	require.Equal(t, uint64(histogramSize), RateCodec.EstimateReferencedMemory(&RateIntermediate{FirstHistogram: shared, LastHistogram: shared}), "a shared histogram should be counted once")
 
+	sharedBounds := newHistogram()
+	sharedBounds.CustomValues = shared.CustomValues
+	require.Equal(t, uint64(2*histogramSize-8), RateCodec.EstimateReferencedMemory(&RateIntermediate{LastHistogram: shared, DeltaHistogram: sharedBounds}), "shared custom bucket bounds should be counted once")
+	require.Equal(t, uint64(2*histogramSize-8), SumOverTimeCodec.EstimateReferencedMemory(&SumOverTimeIntermediate{SumH: shared, CompH: sharedBounds}), "shared custom bucket bounds should be counted once")
+	require.Equal(t, uint64(2*histogramSize-8), AvgOverTimeCodec.EstimateReferencedMemory(&AvgOverTimeIntermediate{AvgH: shared, CompH: sharedBounds}), "shared custom bucket bounds should be counted once")
+
 	require.Zero(t, SumOverTimeCodec.EstimateReferencedMemory(&SumOverTimeIntermediate{HasFloat: true}))
 	require.Equal(t, uint64(2*histogramSize), SumOverTimeCodec.EstimateReferencedMemory(&SumOverTimeIntermediate{SumH: newHistogram(), CompH: newHistogram()}))
 	require.Equal(t, uint64(2*histogramSize), AvgOverTimeCodec.EstimateReferencedMemory(&AvgOverTimeIntermediate{AvgH: newHistogram(), CompH: newHistogram()}))

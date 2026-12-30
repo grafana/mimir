@@ -406,12 +406,7 @@ func (c rateCodec) EstimateReferencedMemory(result *RateIntermediate) uint64 {
 		size += uint64(unsafe.Sizeof(*result.LastSample)) // #nosec G103 -- nosemgrep: use-of-unsafe-block
 	}
 
-	size += estimateHistogramSize(result.FirstHistogram) + estimateHistogramSize(result.DeltaHistogram)
-	// rateGenerateHistogram uses the same histogram for both when there is only one sample.
-	if result.LastHistogram != result.FirstHistogram {
-		size += estimateHistogramSize(result.LastHistogram)
-	}
-	return size
+	return size + estimateHistogramsSize(result.FirstHistogram, result.LastHistogram, result.DeltaHistogram)
 }
 
 func (c rateCodec) Marshal(results []RateIntermediate) ([]byte, error) {

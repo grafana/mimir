@@ -8,7 +8,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/querier/querierpb"
+	"github.com/grafana/mimir/pkg/streamingpromql/optimize/plan/rangevectorsplitting/cache"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
+	"github.com/grafana/mimir/pkg/util/limiter"
 )
 
 func TestResultGetter_OutOfOrderAccess(t *testing.T) {
@@ -67,4 +70,31 @@ func TestResultGetter_SequentialAccess(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"C"}, result2)
 	require.Equal(t, 3, callCount)
+}
+
+func TestCachedSplit_AnnotationsMemoryConsumption(t *testing.T) {
+	ctx := t.Context()
+	tracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+	parent := &FunctionOverRangeVectorSplit[int]{MemoryConsumptionTracker: tracker}
+	steps := []int64{0}
+
+	split, err := NewCachedSplit(ctx, cache.GetResult[int]{
+		Annotations: querierpb.Annotations{Warnings: []string{"warning"}, Infos: []string{"info 1", "info 2"}},
+		Stats: types.EncodedOperatorEvaluationStats{
+			TimeRange: types.EncodedQueryTimeRange{IntervalMilliseconds: 1},
+			AllSeries: types.EncodedSubsetStats{SamplesProcessedPerStep: steps, SamplesReadIfSubsequentStep: steps, SamplesReadIfFirstStep: steps},
+		},
+	}, parent)
+	require.NoError(t, err)
+
+	// 16 bytes for each of the 3 strings, and 19 bytes for their contents.
+	const annotationsSize = 3*16 + 19
+	require.Equal(t, uint64(annotationsSize), tracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.RangeVectorSplittingIntermediateResults))
+
+	// Finalize reads the annotations after FinishedReading.
+	require.NoError(t, split.FinishedReading(ctx))
+	require.Equal(t, uint64(annotationsSize), tracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.RangeVectorSplittingIntermediateResults))
+
+	split.Close()
+	require.Zero(t, tracker.CurrentEstimatedMemoryConsumptionBytes())
 }

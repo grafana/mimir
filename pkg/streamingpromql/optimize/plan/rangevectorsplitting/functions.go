@@ -4,6 +4,7 @@ package rangevectorsplitting
 
 import (
 	"math"
+	"slices"
 	"unsafe"
 
 	"github.com/pkg/errors"
@@ -178,7 +179,7 @@ func sumOverTimeCombine(
 type sumOverTimeCodec struct{}
 
 func (c sumOverTimeCodec) EstimateReferencedMemory(result *SumOverTimeIntermediate) uint64 {
-	return estimateHistogramSize(result.SumH) + estimateHistogramSize(result.CompH)
+	return estimateHistogramsSize(result.SumH, result.CompH)
 }
 
 func (c sumOverTimeCodec) Marshal(results []SumOverTimeIntermediate) ([]byte, error) {
@@ -473,7 +474,7 @@ func lastOverTimeCombine(pieces []FirstLastOverTimeIntermediate, _ int64, _ int6
 type firstLastOverTimeCodec struct{}
 
 func (c firstLastOverTimeCodec) EstimateReferencedMemory(result *FirstLastOverTimeIntermediate) uint64 {
-	return estimateHistogramSize(result.H)
+	return estimateHistogramsSize(result.H)
 }
 
 func (c firstLastOverTimeCodec) Marshal(results []FirstLastOverTimeIntermediate) ([]byte, error) {
@@ -559,14 +560,28 @@ var PresentOverTimeCodec = presentOverTimeCodec{}
 
 func emitAnnotationNoop(_ types.AnnotationGenerator) {}
 
-// estimateHistogramSize returns the estimated size in bytes of h and the slices it references, or 0 if h is nil.
-func estimateHistogramSize(h *mimirpb.Histogram) uint64 {
-	if h == nil {
-		return 0
-	}
+// estimateHistogramsSize returns the estimated size in bytes of the histograms of one result and the slices they reference.
+// Any histogram can be nil.
+//
+// It counts a repeated histogram once, because rate uses the same first and last histogram when there is only one sample.
+// It also counts shared custom bucket bounds once, because histograms from the same chunk share them.
+func estimateHistogramsSize(histograms ...*mimirpb.Histogram) uint64 {
+	size := uint64(0)
+	for i, h := range histograms {
+		if h == nil || slices.Contains(histograms[:i], h) {
+			continue
+		}
 
-	size := uint64(unsafe.Sizeof(*h) + unsafe.Sizeof(mimirpb.Histogram_CountFloat{}) + unsafe.Sizeof(mimirpb.Histogram_ZeroCountFloat{})) // #nosec G103 -- nosemgrep: use-of-unsafe-block
-	size += types.SliceSize(h.NegativeSpans) + types.SliceSize(h.PositiveSpans)
-	size += types.SliceSize(h.NegativeCounts) + types.SliceSize(h.PositiveCounts) + types.SliceSize(h.CustomValues)
+		size += uint64(unsafe.Sizeof(*h) + unsafe.Sizeof(mimirpb.Histogram_CountFloat{}) + unsafe.Sizeof(mimirpb.Histogram_ZeroCountFloat{})) // #nosec G103 -- nosemgrep: use-of-unsafe-block
+		size += types.SliceSize(h.NegativeSpans) + types.SliceSize(h.PositiveSpans)
+		size += types.SliceSize(h.NegativeCounts) + types.SliceSize(h.PositiveCounts)
+
+		sharesBounds := func(other *mimirpb.Histogram) bool {
+			return other != nil && len(other.CustomValues) > 0 && len(h.CustomValues) > 0 && &other.CustomValues[0] == &h.CustomValues[0]
+		}
+		if !slices.ContainsFunc(histograms[:i], sharesBounds) {
+			size += types.SliceSize(h.CustomValues)
+		}
+	}
 	return size
 }

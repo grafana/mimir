@@ -713,6 +713,7 @@ type CachedSplit[T any] struct {
 	seriesMetadata           []types.SeriesMetadata
 	annotations              querierpb.Annotations
 	results                  []T
+	annotationsBytes         uint64 // Memory consumption tracked for annotations.
 	resultsBytes             uint64 // Memory consumption tracked for results.
 	stats                    *types.OperatorEvaluationStats
 	memoryConsumptionTracker *limiter.MemoryConsumptionTracker
@@ -743,9 +744,21 @@ func NewCachedSplit[T any](ctx context.Context, cached cache.GetResult[T], paren
 		return nil, err
 	}
 
+	annotationsBytes := uint64(0)
+	for _, annos := range [][]string{cached.Annotations.Warnings, cached.Annotations.Infos} {
+		annotationsBytes += types.SliceSize(annos)
+		for _, anno := range annos {
+			annotationsBytes += uint64(len(anno))
+		}
+	}
+	if err := parent.MemoryConsumptionTracker.IncreaseMemoryConsumption(annotationsBytes, limiter.RangeVectorSplittingIntermediateResults); err != nil {
+		return nil, err
+	}
+
 	return &CachedSplit[T]{
 		seriesMetadata:           seriesMetadata,
 		annotations:              cached.Annotations,
+		annotationsBytes:         annotationsBytes,
 		results:                  cached.Results,
 		resultsBytes:             cached.ResultsMemoryBytes,
 		stats:                    stats,
@@ -797,6 +810,9 @@ func (c *CachedSplit[T]) StoreResultsInCache(_ context.Context) error {
 func (c *CachedSplit[T]) Close() {
 	types.SeriesMetadataSlicePool.Put(&c.seriesMetadata, c.memoryConsumptionTracker)
 	c.releaseResults()
+	c.memoryConsumptionTracker.DecreaseMemoryConsumption(c.annotationsBytes, limiter.RangeVectorSplittingIntermediateResults)
+	c.annotations = querierpb.Annotations{}
+	c.annotationsBytes = 0
 	c.stats.Close()
 }
 
@@ -918,7 +934,7 @@ func (p *UncachedSplit[T]) AppendResultsAt(ctx context.Context, idx int, dst []T
 	}
 
 	dst = append(dst, results...)
-	p.releaseResults(p.resultsBytesPerSeries())
+	p.releaseResults(p.unreadResultsBytes(results))
 	return dst, nil
 }
 
@@ -932,6 +948,26 @@ func (p *UncachedSplit[T]) resultsBytesPerSeries() uint64 {
 	return uint64(len(p.ranges))*uint64(unsafe.Sizeof(*new(T))) + uint64(unsafe.Sizeof([]T{})) + types.IntSize // #nosec G103 -- nosemgrep: use-of-unsafe-block
 }
 
+// unreadResultsBytes returns the memory consumption tracked for results returned by NextSeries until the parent reads them.
+// For cacheable ranges, rangeBytes includes the data that the results reference.
+func (p *UncachedSplit[T]) unreadResultsBytes(results []T) uint64 {
+	size := p.resultsBytesPerSeries()
+	for rangeIdx := range results {
+		if !p.ranges[rangeIdx].Cacheable {
+			size += p.parent.codec.EstimateReferencedMemory(&results[rangeIdx])
+		}
+	}
+	return size
+}
+
+func (p *UncachedSplit[T]) trackResults(bytes uint64) error {
+	if err := p.parent.MemoryConsumptionTracker.IncreaseMemoryConsumption(bytes, limiter.RangeVectorSplittingIntermediateResults); err != nil {
+		return err
+	}
+	p.resultsBytes += bytes
+	return nil
+}
+
 func (p *UncachedSplit[T]) NextSeries(ctx context.Context) ([]T, error) {
 	localSeriesIdx := p.currentLocalSeriesIdx
 	p.currentLocalSeriesIdx++
@@ -940,8 +976,9 @@ func (p *UncachedSplit[T]) NextSeries(ctx context.Context) ([]T, error) {
 		return nil, err
 	}
 
-	// Sum the growth over all ranges, so that the tracker's lock is not taken for each range.
-	newBytes := p.resultsBytesPerSeries()
+	if err := p.trackResults(p.resultsBytesPerSeries()); err != nil {
+		return nil, err
+	}
 
 	results := make([]T, len(p.ranges))
 	for rangeIdx := range p.ranges {
@@ -960,24 +997,24 @@ func (p *UncachedSplit[T]) NextSeries(ctx context.Context) ([]T, error) {
 		}
 		results[rangeIdx] = result
 
-		if hasValue && p.ranges[rangeIdx].Cacheable {
+		if !hasValue {
+			continue
+		}
+
+		newBytes := p.parent.codec.EstimateReferencedMemory(&results[rangeIdx])
+		if p.ranges[rangeIdx].Cacheable {
 			oldSize := p.rangeSlicesSize(rangeIdx)
 			p.rangeResults[rangeIdx] = append(p.rangeResults[rangeIdx], result)
 			p.rangeSeriesMetadata[rangeIdx] = append(p.rangeSeriesMetadata[rangeIdx], localSeriesIdx)
+			newBytes += p.rangeSlicesSize(rangeIdx) - oldSize
+			p.rangeBytes[rangeIdx] += newBytes
+		}
 
-			growth := p.rangeSlicesSize(rangeIdx) - oldSize + p.parent.codec.EstimateReferencedMemory(&results[rangeIdx])
-			if err := p.parent.MemoryConsumptionTracker.IncreaseMemoryConsumption(growth, limiter.RangeVectorSplittingIntermediateResults); err != nil {
-				return nil, err
-			}
-			p.rangeBytes[rangeIdx] += growth
-			p.resultsBytes += growth
+		// A series can have many large histograms, so check the limit after each range.
+		if err := p.trackResults(newBytes); err != nil {
+			return nil, err
 		}
 	}
-
-	if err := p.parent.MemoryConsumptionTracker.IncreaseMemoryConsumption(newBytes, limiter.RangeVectorSplittingIntermediateResults); err != nil {
-		return nil, err
-	}
-	p.resultsBytes += newBytes
 
 	return results, nil
 }
@@ -1006,7 +1043,11 @@ func (p *UncachedSplit[T]) FinishedReading(ctx context.Context) error {
 	}
 
 	if p.resultGetter != nil {
-		p.releaseResults(uint64(len(p.resultGetter.resultBuffer)) * p.resultsBytesPerSeries())
+		unreadBytes := uint64(0)
+		for _, results := range p.resultGetter.resultBuffer {
+			unreadBytes += p.unreadResultsBytes(results)
+		}
+		p.releaseResults(unreadBytes)
 		p.resultGetter = nil
 	}
 	p.finishedReadingCalled = true

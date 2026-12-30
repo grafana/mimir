@@ -24,6 +24,7 @@ import (
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/stretchr/testify/require"
 
@@ -49,13 +50,14 @@ func TestQuerySplitting_MemoryConsumptionEstimate(t *testing.T) {
 		cacheableRanges   int
 		seriesPerRange    int
 		newSeriesPerRange int
-		histograms        bool
+		newHistogram      func(v float64) *histogram.FloatHistogram
 	}{
-		"few ranges with many churning series": {function: "increase", cacheableRanges: 20, seriesPerRange: 1_000, newSeriesPerRange: 500},
-		"many ranges with few churning series": {function: "increase", cacheableRanges: 100, seriesPerRange: 100, newSeriesPerRange: 50},
-		"stable series":                        {function: "increase", cacheableRanges: 20, seriesPerRange: 1_000},
-		"rate of histograms":                   {function: "rate", cacheableRanges: 20, seriesPerRange: 500, newSeriesPerRange: 250, histograms: true},
-		"sum_over_time of histograms":          {function: "sum_over_time", cacheableRanges: 20, seriesPerRange: 500, newSeriesPerRange: 250, histograms: true},
+		"few ranges with many churning series":   {function: "increase", cacheableRanges: 20, seriesPerRange: 1_000, newSeriesPerRange: 500},
+		"many ranges with few churning series":   {function: "increase", cacheableRanges: 100, seriesPerRange: 100, newSeriesPerRange: 50},
+		"stable series":                          {function: "increase", cacheableRanges: 20, seriesPerRange: 1_000},
+		"rate of histograms":                     {function: "rate", cacheableRanges: 20, seriesPerRange: 500, newSeriesPerRange: 250, newHistogram: exponentialHistogram},
+		"sum_over_time of histograms":            {function: "sum_over_time", cacheableRanges: 20, seriesPerRange: 500, newSeriesPerRange: 250, newHistogram: exponentialHistogram},
+		"rate of histograms with custom buckets": {function: "rate", cacheableRanges: 20, seriesPerRange: 500, newSeriesPerRange: 250, newHistogram: customBucketsHistogram},
 	}
 
 	for name, tc := range testCases {
@@ -63,19 +65,20 @@ func TestQuerySplitting_MemoryConsumptionEstimate(t *testing.T) {
 			// The query covers (1h, ts]. The aligned 2h ranges from 2h to ts are cacheable, and the head and tail are not.
 			ts := timestamp.Time(0).Add(time.Duration(tc.cacheableRanges+1) * splitInterval)
 			expr := fmt.Sprintf("sum(%s(test_metric[%dh]))", tc.function, 2*tc.cacheableRanges+1)
-			promStorage := storageWithSeries(t, tc.seriesPerRange, tc.newSeriesPerRange, tc.cacheableRanges+1, splitInterval, tc.histograms)
+			promStorage := storageWithSeries(t, tc.seriesPerRange, tc.newSeriesPerRange, tc.cacheableRanges+1, splitInterval, tc.newHistogram)
 
 			reg := prometheus.NewPedanticRegistry()
 			// Cached entries must not count towards the live heap of the query that writes them.
 			backend := &readOnlyBackend{InMemoryCache: caching.NewInMemoryCache()}
 			engine := createSplittingEngine(t, reg, splitInterval, false, true, cache.NewCacheFactoryWithBackend(backend, streamingpromql.NewStaticQueryLimitsProvider(), createEmptyPrefixCacheKeyGenerator(), reg, log.NewNopLogger()))
 
-			run := func(name string, expectedHits int) {
+			run := func(name string, options requestoptions.Options, expectedHits int) {
+				ctx := requestoptions.ContextWithOptions(t.Context(), options)
 				hitsBefore := backend.HitCount
 				estimateBefore := estimatedPeakMemoryConsumptionSum(t, reg)
 
 				peakHeap := measurePeakLiveHeap(promStorage, tc.cacheableRanges*tc.seriesPerRange/50, func(probed storage.Storage) {
-					result, _ := runInstantQueryWithContext(t, t.Context(), engine, probed, expr, ts)
+					result, _ := runInstantQueryWithContext(t, ctx, engine, probed, expr, ts)
 					require.NoError(t, result.Err)
 				})
 
@@ -87,7 +90,8 @@ func TestQuerySplitting_MemoryConsumptionEstimate(t *testing.T) {
 				require.InEpsilon(t, peakHeap, estimate, 0.25, "%s: estimated peak should be close to the peak live heap", name)
 			}
 
-			run("nothing cached", 0)
+			run("caching disabled", requestoptions.Options{CacheDisabled: true}, 0)
+			run("nothing cached", requestoptions.Options{}, 0)
 
 			backend.allowWrites = true
 			result, _ := runInstantQueryWithContext(t, t.Context(), engine, promStorage, expr, ts)
@@ -95,10 +99,10 @@ func TestQuerySplitting_MemoryConsumptionEstimate(t *testing.T) {
 			require.Len(t, backend.Entries, tc.cacheableRanges)
 			backend.allowWrites = false
 
-			run("everything cached", tc.cacheableRanges)
+			run("everything cached", requestoptions.Options{}, tc.cacheableRanges)
 
 			evictEverySecondRange(t, backend.Entries)
-			run("every second range missing", tc.cacheableRanges/2)
+			run("every second range missing", requestoptions.Options{}, tc.cacheableRanges/2)
 		})
 	}
 }
@@ -113,7 +117,7 @@ func TestQuerySplitting_UncacheableResultsNotRetained(t *testing.T) {
 
 	ts := timestamp.Time(0).Add((splitRanges + 1) * splitInterval)
 	expr := fmt.Sprintf("sum(increase(test_metric[%dh]))", 2*splitRanges+1)
-	promStorage := storageWithSeries(t, 200, 0, splitRanges+1, splitInterval, false)
+	promStorage := storageWithSeries(t, 200, 0, splitRanges+1, splitInterval, exponentialHistogram)
 
 	estimatedPeak := func(cacheDisabled bool) float64 {
 		reg := prometheus.NewPedanticRegistry()
@@ -138,7 +142,7 @@ func TestQuerySplitting_MemoryConsumptionLimit(t *testing.T) {
 
 	ts := timestamp.Time(0).Add((cacheableRanges + 1) * splitInterval)
 	expr := fmt.Sprintf("sum(increase(test_metric[%dh]))", 2*cacheableRanges+1)
-	promStorage := storageWithSeries(t, seriesPerRange, seriesPerRange/2, cacheableRanges+1, splitInterval, false)
+	promStorage := storageWithSeries(t, seriesPerRange, seriesPerRange/2, cacheableRanges+1, splitInterval, nil)
 	backend := caching.NewInMemoryCache()
 
 	// This limit is lower than the memory needed to buffer series from the uncached split.
@@ -228,9 +232,9 @@ func TestQuerySplitting_MemoryConsumptionReleasedOnPartialConsumption(t *testing
 	// Series 3 is the only series in the first range, so reading it from the next split buffers series 1 and 2.
 	promStorage := promqltest.LoadedStorage(t, `
 		load 10m
-			some_metric{env="1"} _x12 0+1x48
-			some_metric{env="2"} _x12 0+2x48
-			some_metric{env="3"} 0+3x60
+			some_metric_total{env="1"} _x12 0+1x48
+			some_metric_total{env="2"} _x12 0+2x48
+			some_metric_total{env="3"} 0+3x60
 			filter_metric{env="3"} 1+0x60
 	`)
 	t.Cleanup(func() { require.NoError(t, promStorage.Close()) })
@@ -238,9 +242,9 @@ func TestQuerySplitting_MemoryConsumptionReleasedOnPartialConsumption(t *testing
 	// Without caching, the split operator does not read the series that its parent skips.
 	ctx := user.InjectOrgID(requestoptions.ContextWithOptions(t.Context(), requestoptions.Options{CacheDisabled: true}), "test-user")
 	ts := timestamp.Time(0).Add(6 * time.Hour)
-	q, err := engine.NewInstantQuery(ctx, promStorage, nil, "sum_over_time(some_metric[5h]) and on(env) filter_metric", ts)
+	q, err := engine.NewInstantQuery(ctx, promStorage, nil, "increase(some_metric_total[5h]) and on(env) filter_metric", ts)
 	require.NoError(t, err)
-	require.Equal(t, expectedScalarResult(ts, 1935, "env", "3"), q.Exec(ctx))
+	require.Equal(t, expectedScalarResult(ts, 90, "env", "3"), q.Exec(ctx))
 	require.NotPanics(t, q.Close)
 }
 
@@ -287,13 +291,18 @@ func (b *readOnlyBackend) SetAsync(ctx context.Context, key string, value []byte
 }
 
 // storageWithSeries returns storage with seriesPerRange series in each range. Each range replaces newSeriesPerRange of the
-// series in the previous range.
-func storageWithSeries(t *testing.T, seriesPerRange, newSeriesPerRange, rangeCount int, rangeLength time.Duration, histograms bool) storage.Storage {
+// series in the previous range. Samples are floats if newHistogram is nil.
+func storageWithSeries(t *testing.T, seriesPerRange, newSeriesPerRange, rangeCount int, rangeLength time.Duration, newHistogram func(v float64) *histogram.FloatHistogram) storage.Storage {
 	t.Helper()
 
 	const samplesPerRange = 4
 
-	promStorage := promqltest.LoadedStorage(t, "")
+	// Histograms from the same chunk share their custom bucket bounds. The default block duration of the test storage is
+	// longer than in Mimir, so series would have chunks that span many ranges.
+	promStorage := promqltest.LoadedStorage(t, "", func(opts *tsdb.Options) {
+		opts.MinBlockDuration = rangeLength.Milliseconds()
+		opts.MaxBlockDuration = rangeLength.Milliseconds()
+	})
 	// Compaction runs in the background, so its memory consumption would be included in the measured live heap.
 	promStorage.DisableCompactions()
 	t.Cleanup(func() { require.NoError(t, promStorage.Close()) })
@@ -326,9 +335,8 @@ func storageWithSeries(t *testing.T, seriesPerRange, newSeriesPerRange, rangeCou
 			v := float64(rangeIdx*samplesPerRange + sampleIdx)
 			for i := range lbls {
 				var err error
-				if histograms {
-					h := &histogram.FloatHistogram{Count: 4 * v, Sum: v, PositiveSpans: []histogram.Span{{Length: 2}, {Offset: 2, Length: 2}}, PositiveBuckets: []float64{v, v, v, v}}
-					refs[i], err = app.AppendHistogram(refs[i], lbls[i], timestamp.FromTime(sampleT), nil, h)
+				if newHistogram != nil {
+					refs[i], err = app.AppendHistogram(refs[i], lbls[i], timestamp.FromTime(sampleT), nil, newHistogram(v))
 				} else {
 					refs[i], err = app.Append(refs[i], lbls[i], timestamp.FromTime(sampleT), v)
 				}
@@ -339,6 +347,18 @@ func storageWithSeries(t *testing.T, seriesPerRange, newSeriesPerRange, rangeCou
 	}
 
 	return promStorage
+}
+
+func exponentialHistogram(v float64) *histogram.FloatHistogram {
+	return &histogram.FloatHistogram{Count: 4 * v, Sum: v, PositiveSpans: []histogram.Span{{Length: 2}, {Offset: 2, Length: 2}}, PositiveBuckets: []float64{v, v, v, v}}
+}
+
+func customBucketsHistogram(v float64) *histogram.FloatHistogram {
+	bounds := make([]float64, 40)
+	for i := range bounds {
+		bounds[i] = float64(i + 1)
+	}
+	return &histogram.FloatHistogram{Schema: histogram.CustomBucketsSchema, Count: 4 * v, Sum: v, CustomValues: bounds, PositiveSpans: []histogram.Span{{Length: 4}}, PositiveBuckets: []float64{v, v, v, v}}
 }
 
 // measurePeakLiveHeap returns the largest increase in live heap bytes seen while f queries the storage it is given.
