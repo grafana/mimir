@@ -17,6 +17,7 @@ import (
 	model_timestamp "github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser/posrange"
+	"github.com/prometheus/prometheus/schema"
 	"github.com/prometheus/prometheus/util/annotations"
 
 	"github.com/grafana/mimir/pkg/streamingpromql/operators/selectors"
@@ -100,11 +101,26 @@ type infoOutputIndex struct {
 	index  int
 }
 
+// infoOutputMapping describes how one inner series's samples are routed to its output series.
+type infoOutputMapping struct {
+	// indexes maps each active group hashID to an index in [0, count). Multiple hashIDs can share
+	// an index when distinct groups project to the same final labelset for this inner series.
+	indexes []infoOutputIndex
+	// count is the number of distinct output series emitted by SeriesMetadata for this inner series.
+	count int
+}
+
 // infoGroupWalker walks the samples of the info series of one signature in timestamp order. At each timestamp where
 // at least one of the series has a sample, it finds the group of info series that enriches inner series at that
 // timestamp: for each info metric, the series with the newest original sample timestamp.
 type infoGroupWalker struct {
 	signature *infoSignature
+
+	// requestedDataLabels are the sorted unique non-metadata label names requested by the data-label
+	// selector, or empty when no data labels are requested (e.g. an omitted or metadata-only selector).
+	requestedDataLabels []string
+	// hashBuf is a reusable buffer for makeLabelSetsHash.
+	hashBuf []byte
 
 	// nextSamples is indexed by infoSeriesIndex: the index of the next sample to read from each info series.
 	nextSamples []int
@@ -134,6 +150,7 @@ func (w *infoGroupWalker) reset(signature *infoSignature, metricCount int) {
 	w.winners = resizeAndClear(w.winners, metricCount)
 	w.previousWinners = resizeAndClear(w.previousWinners, metricCount)
 	w.started = false
+	w.hash = ""
 }
 
 func resizeAndClear[T any](s []T, size int) []T {
@@ -180,9 +197,20 @@ func (w *infoGroupWalker) next() (ts int64, changed bool, ok bool, err error) {
 		winner := &w.winners[series.metricIndex]
 
 		// If a series of the same info metric has a sample at this timestamp too, keep the one with the newest
-		// original timestamp. Error out if the original timestamps are the same.
+		// original timestamp. Error out if the original timestamps are the same, unless the selector requested
+		// specific data labels and both series agree on all of them.
 		if winner.series != noInfoSeries {
 			if winner.originalT == originalT {
+				agree := len(w.requestedDataLabels) > 0
+				for _, name := range w.requestedDataLabels {
+					if w.signature.series[winner.series].labels.Get(name) != series.labels.Get(name) {
+						agree = false
+						break
+					}
+				}
+				if agree {
+					continue
+				}
 				return 0, false, false, fmt.Errorf("found duplicate series for info metric: existing %s, new %s, @ %d (%s)", w.signature.series[winner.series].labels.String(), series.labels.String(), ts, model_timestamp.Time(ts).Format(time.RFC3339Nano))
 			} else if winner.originalT > originalT {
 				continue
@@ -192,25 +220,29 @@ func (w *infoGroupWalker) next() (ts int64, changed bool, ok bool, err error) {
 		*winner = infoMetricWinner{series: infoSeriesIndex(seriesIndex), originalT: originalT}
 	}
 
-	// The group only depends on which series are chosen, not on their original timestamps.
-	changed = !w.started
+	// The group only depends on which series are chosen (and, when data labels are constrained,
+	// their values for those labels), not on their original timestamps.
+	winnersChanged := !w.started
 	for metricIndex, winner := range w.winners {
 		if winner.series != w.previousWinners[metricIndex] {
-			changed = true
+			winnersChanged = true
 			break
 		}
 	}
-	w.started = true
 
-	if changed {
+	if winnersChanged {
 		w.labelSets = w.labelSets[:0]
 		for _, winner := range w.winners {
 			if winner.series != noInfoSeries {
 				w.labelSets = append(w.labelSets, w.signature.series[winner.series].labels)
 			}
 		}
-		w.hash = makeLabelSetsHash(w.labelSets)
+		var newHash string
+		newHash, w.hashBuf = makeLabelSetsHash(w.labelSets, w.requestedDataLabels, w.hashBuf)
+		changed = !w.started || newHash != w.hash
+		w.hash = newHash
 	}
+	w.started = true
 
 	return ts, changed, true, nil
 }
@@ -262,8 +294,8 @@ type InfoFunction struct {
 	infoMetricCount int
 	// looks up the group of info series for each sample of the current inner series
 	groups infoGroupLookup
-	// inner series index - output series for each group of info series, in the order returned by SeriesMetadata
-	outputIndexes [][]infoOutputIndex
+	// inner series index - output series mapping for each group of info series, in the order returned by SeriesMetadata
+	outputMappings []infoOutputMapping
 	// inner series index - signature of the inner series, or nil if it can't be enriched
 	innerSignatures []*infoSignature
 	// stored series results for current inner series, by output series index
@@ -356,6 +388,20 @@ func filterInfoInnerMatchers(matchers, dataLabelMatchers types.Matchers) types.M
 	}
 
 	return innerMatchers
+}
+
+// requestedDataLabels returns the sorted unique non-metadata label names requested by the
+// data-label selector, or nil when no data labels are requested (e.g. an omitted or
+// metadata-only selector).
+func requestedDataLabels(dataLabelMatchers types.Matchers) []string {
+	var names []string
+	for _, m := range dataLabelMatchers {
+		if !schema.IsMetadataLabel(m.Name) {
+			names = append(names, m.Name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
 }
 
 // generateInfoMatchers creates matchers based on job and instance labels from inner series
@@ -517,7 +563,7 @@ func (f *InfoFunction) processSamplesFromInfoSeries(ctx context.Context, infoMet
 	}
 
 	hashIDs := map[string]labelSetsHashID{innerSeriesKey: innerSeriesHashID}
-	var walker infoGroupWalker
+	walker := infoGroupWalker{requestedDataLabels: requestedDataLabels(f.Info.Selector.Matchers)}
 
 	for i, metadata := range infoMetadata {
 		// Read all samples for this info series.
@@ -622,22 +668,38 @@ func (s *infoSignature) complete(walker *infoGroupWalker, metricCount int, inter
 }
 
 // makeLabelSetsHash creates a hash string to identify a unique set of label sets.
-// The result is independent of the order of labelSets.
-func makeLabelSetsHash(labelSets []labels.Labels) string {
+// When requestedDataLabels is non-empty (sorted ascending), only those labels are hashed so
+// info series that differ solely on unrequested labels share one group rather than splitting
+// output series with identical projected labels. When requestedDataLabels is empty, all
+// non-metadata labels are hashed (excluding __name__, __type__, and __unit__) to match what
+// combineLabels projects. The result is independent of the order of labelSets.
+func makeLabelSetsHash(labelSets []labels.Labels, requestedDataLabels []string, buf []byte) (string, []byte) {
 	length := len(labelSets)
 	if length == 0 {
-		return innerSeriesKey
+		return innerSeriesKey, buf
 	}
 
 	if length == 1 {
 		// Common case: a single info series contributes labels. Avoid the slice allocation and
 		// sort of the general path.
-		return strconv.FormatUint(labelSets[0].Hash(), 16)
+		var h uint64
+		if len(requestedDataLabels) == 0 {
+			// HashWithoutLabels always excludes __name__; pass __type__ and __unit__ (sorted)
+			// to exclude all schema.IsMetadataLabel labels.
+			h, buf = labelSets[0].HashWithoutLabels(buf, model.MetricTypeLabel, model.MetricUnitLabel)
+		} else {
+			h, buf = labelSets[0].HashForLabels(buf, requestedDataLabels...)
+		}
+		return strconv.FormatUint(h, 16), buf
 	}
 
 	hashArr := make([]uint64, length)
-	for i, labels := range labelSets {
-		hashArr[i] = labels.Hash()
+	for i, ls := range labelSets {
+		if len(requestedDataLabels) == 0 {
+			hashArr[i], buf = ls.HashWithoutLabels(buf, model.MetricTypeLabel, model.MetricUnitLabel)
+		} else {
+			hashArr[i], buf = ls.HashForLabels(buf, requestedDataLabels...)
+		}
 	}
 
 	slices.Sort(hashArr)
@@ -650,7 +712,7 @@ func makeLabelSetsHash(labelSets []labels.Labels) string {
 		b = strconv.AppendUint(b, h, 16)
 	}
 
-	return string(b)
+	return string(b), buf
 }
 
 // identifyIgnoreSeries marks inner series that are info metrics and are to be ignored.
@@ -767,11 +829,14 @@ func (f *InfoFunction) combineSeriesMetadata(innerMetadata []types.SeriesMetadat
 
 	lb := labels.NewBuilder(labels.EmptyLabels())
 
-	f.outputIndexes = make([][]infoOutputIndex, len(innerMetadata))
+	f.outputMappings = make([]infoOutputMapping, len(innerMetadata))
 	f.innerSignatures = make([]*infoSignature, len(innerMetadata))
 
 	// Shared by all inner series that are passed along unchanged.
-	unchanged := []infoOutputIndex{{hashID: innerSeriesHashID, index: 0}}
+	unchanged := infoOutputMapping{
+		indexes: []infoOutputIndex{{hashID: innerSeriesHashID, index: 0}},
+		count:   1,
+	}
 
 	// The output has at least one series per inner series in the common case, so seed the result
 	// slice at that size and grow it from the pool as needed. This lets us produce the final
@@ -782,28 +847,37 @@ func (f *InfoFunction) combineSeriesMetadata(innerMetadata []types.SeriesMetadat
 		return nil, err
 	}
 
-	labelSetsHashes := make(map[uint64]int) // hash -> input series index
+	type outputSeriesRef struct {
+		innerIndex  int
+		outputIndex int
+	}
+	labelSetsHashes := make(map[uint64]outputSeriesRef) // hash -> owning inner series & its output index
 
-	// appendSeries adds one output series for inner series i, erroring if a different input
-	// series has already produced the same labelset.
-	appendSeries := func(i int, metadata types.SeriesMetadata) error {
+	// appendSeries ensures an output series exists for inner series i with the given metadata,
+	// returning its output index within inner series i and whether a new output series was appended.
+	// It errors if a different input series has already produced the same labelset, and reuses the
+	// existing output index when distinct groups for the same inner series project to identical labels.
+	appendSeries := func(i, nextOutputIndex int, metadata types.SeriesMetadata) (int, bool, error) {
 		hash := metadata.Labels.Hash()
-		if existingSeriesIndex, exists := labelSetsHashes[hash]; exists && existingSeriesIndex != i {
-			return fmt.Errorf("vector cannot contain metrics with the same labelset")
+		if existing, exists := labelSetsHashes[hash]; exists {
+			if existing.innerIndex != i {
+				return 0, false, fmt.Errorf("vector cannot contain metrics with the same labelset")
+			}
+			return existing.outputIndex, false, nil
 		}
-		labelSetsHashes[hash] = i
+		labelSetsHashes[hash] = outputSeriesRef{innerIndex: i, outputIndex: nextOutputIndex}
 		if err := f.MemoryConsumptionTracker.IncreaseMemoryConsumptionForLabels(metadata.Labels); err != nil {
-			return err
+			return 0, false, err
 		}
 		result, err = types.SeriesMetadataSlicePool.AppendToSlice(result, f.MemoryConsumptionTracker, metadata)
-		return err
+		return nextOutputIndex, true, err
 	}
 
 	for i, innerSeries := range innerMetadata {
 		// If this inner series is an info series, pass the original series metadata along unchanged.
 		if _, shouldIgnore := ignoreSeries[i]; shouldIgnore {
-			f.outputIndexes[i] = unchanged
-			if err := appendSeries(i, innerSeries); err != nil {
+			f.outputMappings[i] = unchanged
+			if _, _, err := appendSeries(i, 0, innerSeries); err != nil {
 				return nil, err
 			}
 			continue
@@ -821,8 +895,8 @@ func (f *InfoFunction) combineSeriesMetadata(innerMetadata []types.SeriesMetadat
 			if hasNonEmptyDataLabelMatcher {
 				continue
 			}
-			f.outputIndexes[i] = unchanged
-			if err := appendSeries(i, innerSeries); err != nil {
+			f.outputMappings[i] = unchanged
+			if _, _, err := appendSeries(i, 0, innerSeries); err != nil {
 				return nil, err
 			}
 			continue
@@ -840,30 +914,35 @@ func (f *InfoFunction) combineSeriesMetadata(innerMetadata []types.SeriesMetadat
 		}
 
 		outputIndexes := make([]infoOutputIndex, 0, len(labelSetsOrder)+1)
+		outputCount := 0
 
 		// Only emit the original (un-enriched) series for timestamps without a matching
 		// info series when all data label matchers match empty string.
-		offset := 0
 		if !hasNonEmptyDataLabelMatcher {
-			outputIndexes = append(outputIndexes, infoOutputIndex{hashID: innerSeriesHashID, index: 0})
-			offset = 1
-			if err := appendSeries(i, innerSeries); err != nil {
+			idx, added, err := appendSeries(i, outputCount, innerSeries)
+			if err != nil {
 				return nil, err
 			}
+			if added {
+				outputCount++
+			}
+			outputIndexes = append(outputIndexes, infoOutputIndex{hashID: innerSeriesHashID, index: idx})
 		}
 
 		for j, labelSetsHash := range labelSetsOrder {
-			outputIndexes = append(outputIndexes, infoOutputIndex{hashID: hashIDs[labelSetsHash], index: j + offset})
-		}
-		f.outputIndexes[i] = outputIndexes
-		for _, newLabels := range newLabelSets {
-			if err := appendSeries(i, types.SeriesMetadata{
-				Labels:   newLabels,
+			idx, added, err := appendSeries(i, outputCount, types.SeriesMetadata{
+				Labels:   newLabelSets[j],
 				DropName: innerSeries.DropName,
-			}); err != nil {
+			})
+			if err != nil {
 				return nil, err
 			}
+			if added {
+				outputCount++
+			}
+			outputIndexes = append(outputIndexes, infoOutputIndex{hashID: hashIDs[labelSetsHash], index: idx})
 		}
+		f.outputMappings[i] = infoOutputMapping{indexes: outputIndexes, count: outputCount}
 	}
 
 	// These are only needed to build the series metadata, so don't keep them for the rest of the query.
@@ -893,8 +972,14 @@ func combineLabels(lb *labels.Builder, innerSeries types.SeriesMetadata, labelSe
 					return
 				}
 
-				// Ignore metric name.
-				if l.Name == model.MetricNameLabel {
+				// Ignore metadata labels (__name__, __type__, __unit__) so info series metadata
+				// never leaks onto enriched output series. Record non-__name__ metadata labels
+				// in savedLabels so non-empty metadata matchers (e.g. {__unit__=~".+"}) do not
+				// cause shouldSkip below to drop matching series.
+				if schema.IsMetadataLabel(l.Name) {
+					if l.Name != model.MetricNameLabel {
+						savedLabels[l.Name] = struct{}{}
+					}
 					return
 				}
 
@@ -970,22 +1055,22 @@ func (f *InfoFunction) NextSeries(ctx context.Context) (types.InstantVectorSerie
 			return types.InstantVectorSeriesData{}, err
 		}
 
-		outputIndexes := f.outputIndexes[f.nextInnerSeriesIndex]
+		mapping := f.outputMappings[f.nextInnerSeriesIndex]
 		signature := f.innerSignatures[f.nextInnerSeriesIndex]
 
 		// Cache the results for subsequent calls to NextSeries for this inner series, in the order of SeriesMetadata.
 		// All results for the previous inner series have been returned, so the slices can be reused.
-		f.storedSeriesResults = resizeAndClear(f.storedSeriesResults, len(outputIndexes))
+		f.storedSeriesResults = resizeAndClear(f.storedSeriesResults, mapping.count)
 
 		// The samples of the inner series are split between its output series, so count the samples of each output
 		// series first. This lets each output series get slices of the size it needs, rather than of the size of
 		// the whole inner series, which would count the same samples against the memory limit several times.
-		f.storedFloatCounts = resizeAndClear(f.storedFloatCounts, len(outputIndexes))
-		f.storedHistogramCounts = resizeAndClear(f.storedHistogramCounts, len(outputIndexes))
+		f.storedFloatCounts = resizeAndClear(f.storedFloatCounts, mapping.count)
+		f.storedHistogramCounts = resizeAndClear(f.storedHistogramCounts, mapping.count)
 
 		f.groups.reset(signature)
 		for _, point := range result.Floats {
-			if i := storedSeriesIndex(f.groups.at(point.T), outputIndexes); i >= 0 {
+			if i := storedSeriesIndex(f.groups.at(point.T), mapping.indexes); i >= 0 {
 				f.storedFloatCounts[i]++
 			}
 		}
@@ -993,7 +1078,7 @@ func (f *InfoFunction) NextSeries(ctx context.Context) (types.InstantVectorSerie
 		// Histogram samples are read separately from float samples, so start again from the earliest timestamp.
 		f.groups.reset(signature)
 		for _, point := range result.Histograms {
-			if i := storedSeriesIndex(f.groups.at(point.T), outputIndexes); i >= 0 {
+			if i := storedSeriesIndex(f.groups.at(point.T), mapping.indexes); i >= 0 {
 				f.storedHistogramCounts[i]++
 			}
 		}
@@ -1014,14 +1099,14 @@ func (f *InfoFunction) NextSeries(ctx context.Context) (types.InstantVectorSerie
 		// Go timestamp by timestamp and sort samples into the correct split series by copying.
 		f.groups.reset(signature)
 		for _, point := range result.Floats {
-			if i := storedSeriesIndex(f.groups.at(point.T), outputIndexes); i >= 0 {
+			if i := storedSeriesIndex(f.groups.at(point.T), mapping.indexes); i >= 0 {
 				f.storedSeriesResults[i].Floats = append(f.storedSeriesResults[i].Floats, promql.FPoint{T: point.T, F: point.F})
 			}
 		}
 
 		f.groups.reset(signature)
 		for _, point := range result.Histograms {
-			if i := storedSeriesIndex(f.groups.at(point.T), outputIndexes); i >= 0 {
+			if i := storedSeriesIndex(f.groups.at(point.T), mapping.indexes); i >= 0 {
 				f.storedSeriesResults[i].Histograms = append(f.storedSeriesResults[i].Histograms, promql.HPoint{T: point.T, H: point.H.Copy()})
 			}
 		}
@@ -1032,7 +1117,7 @@ func (f *InfoFunction) NextSeries(ctx context.Context) (types.InstantVectorSerie
 		// Go to the next inner series when we're ready.
 		f.nextInnerSeriesIndex++
 
-		if len(outputIndexes) == 0 {
+		if mapping.count == 0 {
 			continue
 		}
 
