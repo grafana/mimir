@@ -1627,54 +1627,70 @@ func TestBucketStore_Series(t *testing.T) {
 }
 
 func TestBucketStore_Series_SubsetLabelSharding(t *testing.T) {
+	// The store has 4 series with the same "foo" label and a different "i" label.
 	_, store, _, _, _, _, cleanup := setupStoreForHintsTest(t, 1)
 	defer cleanup()
 	srv := newStoreGatewayTestServer(t, store)
 
-	for _, skipChunks := range []bool{false, true} {
-		for _, streamingBatchSize := range []uint64{1, 5} {
-			t.Run(fmt.Sprintf("skipChunks=%t/streamingBatchSize=%d", skipChunks, streamingBatchSize), func(t *testing.T) {
-				req := &storepb.SeriesRequest{
-					MinTime:                  math.MinInt64,
-					MaxTime:                  math.MaxInt64,
-					Matchers:                 []storepb.LabelMatcher{{Type: storepb.LabelMatcher_EQ, Name: "foo", Value: "bar"}},
-					SkipChunks:               skipChunks,
-					StreamingChunksBatchSize: streamingBatchSize,
-				}
-				allSeries, warnings, _, _, err := srv.Series(t.Context(), req)
-				require.NoError(t, err)
-				require.Empty(t, warnings)
-				require.Len(t, allSeries, 4)
+	// Test cases share the store, and so its caches: full-label shards run both before and after subset-label shards
+	// to verify that neither reads hashes cached by the other.
+	// If the hashing function changes, the expected series may need to be regenerated.
+	testCases := []struct {
+		shard      string
+		skipChunks bool
+		expected   []string // Values of the "i" label, without labelLongSuffix.
+	}{
+		{shard: "1_of_3", expected: []string{"0000001"}},
+		{shard: "2_of_3", expected: []string{"0000002"}},
+		{shard: "3_of_3", expected: []string{"0000000", "0000003"}},
 
-				// Warm the full-label hash cache first, then verify subset queries don't poison it.
-				for _, byLabels := range [][]string{nil, {"foo"}, {"i"}, {"foo", "i"}, {"missing"}, nil} {
-					for shardIndex := uint64(0); shardIndex < 3; shardIndex++ {
-						shard := sharding.ShardSelector{ShardIndex: shardIndex, ShardCount: 3, ByLabels: byLabels}
-						var expected []*storeTestSeries
-						for _, series := range allSeries {
-							lset := mimirpb.FromLabelAdaptersToLabels(series.Labels)
-							var hash uint64
-							if len(byLabels) == 0 {
-								hash = labels.StableHash(lset)
-							} else {
-								hash, _ = lset.HashForLabels(nil, byLabels...)
-							}
-							if hash%shard.ShardCount == shardIndex {
-								expected = append(expected, series)
-							}
-						}
-						req.Matchers = []storepb.LabelMatcher{
-							{Type: storepb.LabelMatcher_EQ, Name: "foo", Value: "bar"},
-							{Type: storepb.LabelMatcher_EQ, Name: sharding.ShardLabel, Value: shard.LabelValue()},
-						}
-						actual, warnings, _, _, err := srv.Series(t.Context(), req)
-						require.NoError(t, err)
-						assert.Empty(t, warnings)
-						assert.Equal(t, expected, actual, "shard=%s", shard.LabelValue())
-					}
-				}
+		{shard: "1_of_3_by_foo", expected: []string{"0000000", "0000001", "0000002", "0000003"}},
+		{shard: "2_of_3_by_foo", expected: nil},
+		{shard: "3_of_3_by_foo", expected: nil},
+
+		{shard: "1_of_3_by_i", expected: []string{"0000000", "0000001"}},
+		{shard: "2_of_3_by_i", expected: []string{"0000002"}},
+		{shard: "3_of_3_by_i", expected: []string{"0000003"}},
+
+		{shard: "1_of_3_by_i", skipChunks: true, expected: []string{"0000000", "0000001"}},
+		{shard: "2_of_3_by_i", skipChunks: true, expected: []string{"0000002"}},
+		{shard: "3_of_3_by_i", skipChunks: true, expected: []string{"0000003"}},
+
+		{shard: "1_of_3_by_foo,i", expected: []string{"0000002", "0000003"}},
+		{shard: "2_of_3_by_foo,i", expected: []string{"0000000", "0000001"}},
+		{shard: "3_of_3_by_foo,i", expected: nil},
+
+		{shard: "1_of_3_by_missing", expected: []string{"0000000", "0000001", "0000002", "0000003"}},
+		{shard: "2_of_3_by_missing", expected: nil},
+		{shard: "3_of_3_by_missing", expected: nil},
+
+		{shard: "1_of_3", expected: []string{"0000001"}},
+		{shard: "2_of_3", expected: []string{"0000002"}},
+		{shard: "3_of_3", expected: []string{"0000000", "0000003"}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(fmt.Sprintf("%s/skipChunks=%t", tc.shard, tc.skipChunks), func(t *testing.T) {
+			series, warnings, _, _, err := srv.Series(t.Context(), &storepb.SeriesRequest{
+				MinTime: math.MinInt64,
+				MaxTime: math.MaxInt64,
+				Matchers: []storepb.LabelMatcher{
+					{Type: storepb.LabelMatcher_EQ, Name: "foo", Value: "bar"},
+					{Type: storepb.LabelMatcher_EQ, Name: sharding.ShardLabel, Value: tc.shard},
+				},
+				SkipChunks:               tc.skipChunks,
+				StreamingChunksBatchSize: 1,
 			})
-		}
+			require.NoError(t, err)
+			require.Empty(t, warnings)
+
+			var actual []string
+			for _, s := range series {
+				actual = append(actual, strings.TrimSuffix(mimirpb.FromLabelAdaptersToLabels(s.Labels).Get("i"), labelLongSuffix))
+				assert.Equal(t, tc.skipChunks, len(s.Chunks) == 0)
+			}
+			assert.Equal(t, tc.expected, actual)
+		})
 	}
 }
 

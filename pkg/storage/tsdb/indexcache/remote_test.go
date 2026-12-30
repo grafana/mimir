@@ -544,7 +544,7 @@ func TestRemoteIndexCache_SeriesForPostings_SubsetLabels(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []byte{2}, actual)
 
-	assert.Len(t, seriesForPostingsCacheKey(userID, blockID, subset, postingsKey), 225)
+	assert.Equal(t, "SP3:"+userID+":"+blockID.String()+":hQnGQTj0R83qstWPF3DgWG7n5ZzGkOhYhcZTVP0OK6Q", seriesForPostingsCacheKey(userID, blockID, subset, postingsKey))
 	// Existing ordinary/unsharded keys must remain readable across the rollout.
 	assert.Equal(t, "SP2:"+userID+":"+blockID.String()+":all:"+string(postingsKey), seriesForPostingsCacheKey(userID, blockID, nil, postingsKey))
 	assert.Equal(t, "SP2:"+userID+":"+blockID.String()+":2_of_16:"+string(postingsKey), seriesForPostingsCacheKey(userID, blockID, entries[1].shard, postingsKey))
