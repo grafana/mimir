@@ -65,6 +65,20 @@ func TestTimeseriesFromPool(t *testing.T) {
 	}
 }
 
+func TestResetPreallocTimeseriesSlice(t *testing.T) {
+	backing := []PreallocTimeseries{
+		{TimeSeries: &TimeSeries{}, marshalledData: []byte("a")},
+		{TimeSeries: &TimeSeries{}, marshalledData: []byte("b")},
+		{TimeSeries: &TimeSeries{}, marshalledData: []byte("c")},
+	}
+
+	got := resetPreallocTimeseriesSlice(backing[:1])
+
+	require.Empty(t, got)
+	require.Equal(t, cap(backing), cap(got))
+	require.Equal(t, make([]PreallocTimeseries, len(backing)), backing)
+}
+
 func TestReuseTimeseries_ClearsLabelsUpToCapacity(t *testing.T) {
 	labels := []LabelAdapter{
 		{Name: "__name__", Value: "up"},

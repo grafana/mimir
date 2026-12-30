@@ -44,6 +44,7 @@
 * [BUGFIX] Ingester: Fix `cortex_ingester_oldest_unshipped_block_timestamp_seconds` reading 0 when some tenants have shipped all of their blocks while other tenants still have unshipped blocks. #17360
 * [BUGFIX] Ingester: If a crash interrupts deletion of an idle TSDB, the ingester retries cleanup at startup and skips the TSDB if cleanup fails. #17843
 * [BUGFIX] Usage-tracker: Fix the client's asynchronous batched tracking sometimes not sending a batch when it reaches the maximum batch size. If the flush worker wasn't waiting at that moment, the flush signal was dropped, and the batch was only sent at the next batch delay tick. #17049
+* [BUGFIX] Distributor: Fix pooled write-request slices retaining earlier request buffers after series or exemplars are dropped, duplicate series are merged, or Remote Write 2.0 requests are unmarshalled. Also fix exemplar labels being overwritten when a time series is deep-copied after dropping an exemplar. #17667
 
 ### Mixin
 
