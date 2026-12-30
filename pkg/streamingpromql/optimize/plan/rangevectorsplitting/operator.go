@@ -731,7 +731,7 @@ func NewCachedSplit[T any](ctx context.Context, cached cache.GetResult[T], paren
 	}
 
 	for _, entry := range cached.SeriesMetadata {
-		metadata := querierpb.DecodeSeriesMetadata(entry)
+		metadata := types.SeriesMetadata{Labels: mimirpb.FromLabelAdaptersToLabelsWithCopy(entry.Labels), DropName: entry.DropName}
 		if err := parent.MemoryConsumptionTracker.IncreaseMemoryConsumptionForLabels(metadata.Labels); err != nil {
 			return nil, err
 		}
