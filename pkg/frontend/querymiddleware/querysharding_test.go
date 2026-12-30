@@ -1547,7 +1547,7 @@ func BenchmarkQueryShardingRewriting(b *testing.B) {
 					require.NoError(b, err)
 				}
 
-				_, err = sharder.Shard(ctx, tenants, parsedExpr, expr, timeRange, 0, 0, 1)
+				_, err = sharder.Shard(ctx, tenants, parsedExpr, QueryShardingOptions{OriginalExpression: expr, TimeRange: timeRange, TotalQueries: 1})
 				if err != nil {
 					require.NoError(b, err)
 				}

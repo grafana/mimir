@@ -56,10 +56,11 @@ func TestOptimizationPass(t *testing.T) {
 	const seriesPerShard = 1000
 
 	testCases := map[string]struct {
-		input          string
-		options        requestoptions.Options
-		hints          *querymiddleware.Hints
-		expectedOutput string
+		input               string
+		options             requestoptions.Options
+		subsetLabelsEnabled bool
+		hints               *querymiddleware.Hints
+		expectedOutput      string
 	}{
 		"unshardable expression": {
 			input:          `foo`,
@@ -83,6 +84,18 @@ func TestOptimizationPass(t *testing.T) {
 			},
 			// The requested shard count is rounded up to the next power of two.
 			expectedOutput: `sum(__sharded_concat__(sum(foo{__query_shard__="1_of_4"}), sum(foo{__query_shard__="2_of_4"}), sum(foo{__query_shard__="3_of_4"}), sum(foo{__query_shard__="4_of_4"})))`,
+		},
+		"classic histogram quantile with experimental subset sharding": {
+			input:               `histogram_quantile(0.9, sum by (le, span_name) (rate(metric[5m])))`,
+			options:             requestoptions.Options{TotalShards: 2},
+			subsetLabelsEnabled: true,
+			expectedOutput:      `__sharded_concat__(histogram_quantile(0.9, sum by (le, span_name) (rate(metric{__query_shard__="1_of_2_by_span_name"}[5m]))), histogram_quantile(0.9, sum by (le, span_name) (rate(metric{__query_shard__="2_of_2_by_span_name"}[5m]))))`,
+		},
+		"subset sharding deduplicates grouping labels": {
+			input:               `histogram_quantile(0.9, sum by (le, span_name, span_name) (rate(metric[5m])))`,
+			options:             requestoptions.Options{TotalShards: 2},
+			subsetLabelsEnabled: true,
+			expectedOutput:      `__sharded_concat__(histogram_quantile(0.9, sum by (le, span_name, span_name) (rate(metric{__query_shard__="1_of_2_by_span_name"}[5m]))), histogram_quantile(0.9, sum by (le, span_name, span_name) (rate(metric{__query_shard__="2_of_2_by_span_name"}[5m]))))`,
 		},
 		"shardable expression with estimated series count available": {
 			input: `sum(foo)`,
@@ -115,6 +128,7 @@ func TestOptimizationPass(t *testing.T) {
 				totalShards:         4,
 				maxShardedQueries:   6,
 				splitAndMergeShards: 1,
+				subsetLabelsEnabled: testCase.subsetLabelsEnabled,
 			}
 			pass := NewOptimizationPass(limits, seriesPerShard, querymiddleware.NewRequestHintsCardinalityEstimator(), reg, logger)
 
@@ -345,6 +359,7 @@ type mockLimits struct {
 	regexpSizeBytes     int
 	maxShardedQueries   int
 	splitAndMergeShards int
+	subsetLabelsEnabled bool
 }
 
 func (m *mockLimits) QueryShardingTotalShards(userID string) int {
@@ -353,6 +368,10 @@ func (m *mockLimits) QueryShardingTotalShards(userID string) int {
 
 func (m *mockLimits) QueryShardingMaxRegexpSizeBytes(userID string) int {
 	return m.regexpSizeBytes
+}
+
+func (m *mockLimits) QueryShardingSubsetLabelsEnabled(userID string) bool {
+	return m.subsetLabelsEnabled
 }
 
 func (m *mockLimits) QueryShardingMaxShardedQueries(userID string) int {

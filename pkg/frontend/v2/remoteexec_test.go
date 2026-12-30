@@ -2416,6 +2416,10 @@ func (m mockLimitedParallelismLimits) QueryShardingMaxRegexpSizeBytes(_ string) 
 	return 0
 }
 
+func (m mockLimitedParallelismLimits) QueryShardingSubsetLabelsEnabled(_ string) bool {
+	return false
+}
+
 func (m mockLimitedParallelismLimits) QueryShardingMaxShardedQueries(_ string) int {
 	return 0
 }

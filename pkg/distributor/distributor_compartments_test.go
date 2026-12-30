@@ -9,11 +9,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-kit/log"
 	"github.com/grafana/dskit/grpcutil"
+	"github.com/grafana/dskit/ring"
+	"github.com/grafana/dskit/tenant"
 	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kfake"
@@ -23,10 +29,14 @@ import (
 	"google.golang.org/grpc/codes"
 
 	"github.com/grafana/mimir/pkg/compartments"
+	"github.com/grafana/mimir/pkg/costattribution"
+	"github.com/grafana/mimir/pkg/costattribution/costattributionmodel"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/ingest"
 	"github.com/grafana/mimir/pkg/util/extract"
+	util_test "github.com/grafana/mimir/pkg/util/test"
 	"github.com/grafana/mimir/pkg/util/testkafka"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 const compartmentsTestTopicFormat = "compartment-<read-compartment-id>"
@@ -182,63 +192,225 @@ func TestDistributor_Push_Compartments_SoftErrorInOneCompartmentDoesNotCancelOth
 }
 
 func TestDistributor_Push_Compartments_HardErrorCancelsOtherCompartments(t *testing.T) {
-	ctx := user.InjectOrgID(context.Background(), "user")
+	const (
+		userID          = "user"
+		numCompartments = 3
+	)
 	now := time.Now()
 
-	const numCompartments = 3
 	d, kafkaCluster, _ := prepareCompartmentsTestDistributor(t, numCompartments)
 	router := compartmentsTestRouter(numCompartments)
 
 	// metric_a and metric_d shard to two different read compartments (asserted below as a precondition).
 	const failMetric, slowMetric = "metric_a", "metric_d"
-	failCompartment := router.CompartmentForMetric("user", failMetric)
-	slowCompartment := router.CompartmentForMetric("user", slowMetric)
+	failCompartment := router.CompartmentForMetric(userID, failMetric)
+	slowCompartment := router.CompartmentForMetric(userID, slowMetric)
 	require.NotEqual(t, failCompartment, slowCompartment, "test precondition: the two metrics must shard to different compartments")
 
-	// The failing compartment errors immediately with a hard error, while the slow compartment's Produce
-	// blocks until the test unblocks it (simulating a degraded Kafka). We then assert Push returns with the
-	// hard error before the slow compartment is unblocked, proving its in-flight write was cancelled.
-	// Each compartment's only active partition equals its compartment ID and is pinned to its own broker,
-	// so blocking the slow compartment's broker does not hold up the failing compartment's.
-	unblockSlow := make(chan struct{})
+	// The write of the failing compartment returns a hard error.
 	kafkaCluster.ControlKey(int16(kmsg.Produce), func(req kmsg.Request) (kmsg.Response, error, bool) {
 		kafkaCluster.KeepControl()
-		for _, topic := range req.(*kmsg.ProduceRequest).Topics {
-			for _, partition := range topic.Partitions {
-				switch partition.Partition {
-				case int32(failCompartment):
-					return testkafka.CreateProduceResponseError(req.GetVersion(), topic.Topic, partition.Partition, kerr.TopicAuthorizationFailed), nil, true
-				case int32(slowCompartment):
-					// SleepControl yields to other connections while this handler sleeps, so the failing
-					// compartment (on a different broker) can still fail fast. kfake otherwise runs control
-					// functions serially, which would deadlock a plain block here.
-					kafkaCluster.SleepControl(func() { <-unblockSlow })
-				}
-			}
-		}
-		return nil, nil, false
+		topic := req.(*kmsg.ProduceRequest).Topics[0]
+		return testkafka.CreateProduceResponseError(req.GetVersion(), topic.Topic, topic.Partitions[0].Partition, kerr.TopicAuthorizationFailed), nil, true
 	})
 
-	pushErr := make(chan error, 1)
-	go func() {
-		_, err := d.Push(ctx, &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
-			makeTimeseries([]string{model.MetricNameLabel, failMetric}, makeSamples(now.UnixMilli(), 1), nil, nil),
-			makeTimeseries([]string{model.MetricNameLabel, slowMetric}, makeSamples(now.UnixMilli(), 2), nil, nil),
-		}})
-		pushErr <- err
-	}()
+	// The max series limit check of the slow compartment blocks until its context is done.
+	var slowCtx context.Context
+	usageTracker := &usageTrackerClientMock{}
+	usageTracker.On("CanTrackAsync", mock.Anything).Return(false)
+	usageTracker.On("TrackSeries", mock.Anything, compartments.TenantIDWithReadCompartment(userID, tenant.Metadata{}, failCompartment), mock.Anything).Return([]uint64(nil), nil)
+	usageTracker.On("TrackSeries", mock.Anything, compartments.TenantIDWithReadCompartment(userID, tenant.Metadata{}, slowCompartment), mock.Anything).Run(func(args mock.Arguments) {
+		slowCtx = args.Get(0).(context.Context)
+		<-slowCtx.Done()
+	}).Return([]uint64(nil), context.Canceled)
+	d.cfg.UsageTrackerEnabled = true
+	d.usageTrackerClient = usageTracker
 
-	// Push must return before we unblock the slow compartment: the hard error cancels its in-flight write.
-	// The remote timeout is set well above this window (see prepareCompartmentsTestDistributor), so a Push
-	// that returns quickly can only be the result of fail-fast cancellation, not the timeout firing.
-	select {
-	case err := <-pushErr:
-		requirePushErrorWithCause(t, err, codes.Internal, mimirpb.ERROR_CAUSE_UNKNOWN)
-	case <-time.After(5 * time.Second):
-		close(unblockSlow)
-		t.Fatal("Push did not fail fast: it blocked waiting on the slow compartment")
+	// The timeout only stops the test if the hard error doesn't cancel the slow compartment.
+	ctx, cancel := context.WithTimeout(user.InjectOrgID(context.Background(), userID), 10*time.Second)
+	defer cancel()
+
+	_, err := d.Push(ctx, &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
+		makeTimeseries([]string{model.MetricNameLabel, failMetric}, makeSamples(now.UnixMilli(), 1), nil, nil),
+		makeTimeseries([]string{model.MetricNameLabel, slowMetric}, makeSamples(now.UnixMilli(), 2), nil, nil),
+	}})
+	requirePushErrorWithCause(t, err, codes.Internal, mimirpb.ERROR_CAUSE_UNKNOWN)
+	require.ErrorContains(t, err, "TOPIC_AUTHORIZATION_FAILED")
+	require.ErrorContains(t, context.Cause(slowCtx), "the write of another read compartment failed")
+}
+
+func TestDistributor_Push_Compartments_ReceivedMetrics(t *testing.T) {
+	const (
+		userID          = "user"
+		numCompartments = 3
+		// Different from the size of the decoded request, to check that the received bytes use the body size.
+		bodySize = 12345
+	)
+
+	// metric_a and metric_d shard to two different read compartments (asserted below as a precondition).
+	const metricA, metricD = "metric_a", "metric_d"
+	router := compartmentsTestRouter(numCompartments)
+	compartmentA := router.CompartmentForMetric(userID, metricA)
+	compartmentD := router.CompartmentForMetric(userID, metricD)
+	require.NotEqual(t, compartmentA, compartmentD)
+
+	now := time.Now().UnixMilli()
+	source := &mimirpb.WriteRequest{
+		Timeseries: []mimirpb.PreallocTimeseries{
+			makeTimeseries([]string{model.MetricNameLabel, metricA, "team", "one"}, makeSamples(now, 1), nil, nil),
+			makeTimeseries([]string{model.MetricNameLabel, metricA, "team", "two"}, makeSamples(now, 2), nil, nil),
+			makeTimeseries([]string{model.MetricNameLabel, metricD, "team", "one"}, makeSamples(now, 3), nil, makeExemplars([]string{"trace_id", "xxx"}, now, 1)),
+			makeTimeseries([]string{model.MetricNameLabel, metricD, "team", "two"}, nil, makeHistograms(now, util_test.GenerateTestHistogram(1)), nil),
+			makeTimeseries([]string{model.MetricNameLabel, metricD, "team", "three"}, makeSamples(now, 4), nil, nil),
+		},
+		Metadata: []*mimirpb.MetricMetadata{{MetricFamilyName: metricD, Type: mimirpb.GAUGE}},
 	}
-	close(unblockSlow)
+	histogramBuckets := source.Timeseries[3].Histograms[0].BucketCount()
+	var hashes []uint64
+	for _, ts := range source.Timeseries {
+		hashes = append(hashes, labels.StableHash(mimirpb.FromLabelAdaptersToLabels(ts.Labels)))
+	}
+	hashesA, hashesD := hashes[:2], hashes[2:]
+
+	type receivedMetrics struct {
+		samples, histograms, histogramBuckets, exemplars, metadata, bytes int
+		samplesByTeam                                                     map[string]int
+	}
+	allReceived := receivedMetrics{
+		samples: 5, histograms: 1, histogramBuckets: histogramBuckets, exemplars: 1, metadata: 1, bytes: bodySize,
+		samplesByTeam: map[string]int{"one": 2, "two": 2, "three": 1},
+	}
+
+	testCases := map[string]struct {
+		rejectedHashesA []uint64
+		rejectedHashesD []uint64
+		trackErrA       error
+		trackErrD       error
+		writeFailsInA   bool
+		expectedErr     string
+		expected        receivedMetrics
+	}{
+		"counts everything when all the read compartments accept all their series": {
+			expected: allReceived,
+		},
+		"doesn't count the rejected series, but counts the whole body size": {
+			rejectedHashesD: hashesD[:1],
+			expectedErr:     "1 series were rejected",
+			expected: receivedMetrics{
+				samples: 4, histograms: 1, histogramBuckets: histogramBuckets, metadata: 1, bytes: bodySize,
+				samplesByTeam: map[string]int{"one": 1, "two": 2, "three": 1},
+			},
+		},
+		"counts the metadata and the whole body size when one read compartment rejects all its series": {
+			rejectedHashesD: hashesD,
+			expectedErr:     "3 series were rejected",
+			expected: receivedMetrics{
+				samples: 2, metadata: 1, bytes: bodySize,
+				samplesByTeam: map[string]int{"one": 1, "two": 1},
+			},
+		},
+		"counts only the metadata and the whole body size when all the read compartments reject all their series": {
+			rejectedHashesA: hashesA,
+			rejectedHashesD: hashesD,
+			expectedErr:     "5 series were rejected",
+			expected:        receivedMetrics{metadata: 1, bytes: bodySize},
+		},
+		"counts the other read compartment when the limit check of one read compartment fails": {
+			trackErrA:   errors.New("usage-tracker service is unavailable"),
+			expectedErr: "failed to enforce max series limit",
+			expected: receivedMetrics{
+				samples: 3, histograms: 1, histogramBuckets: histogramBuckets, exemplars: 1, metadata: 1, bytes: bodySize,
+				samplesByTeam: map[string]int{"one": 1, "two": 1, "three": 1},
+			},
+		},
+		"counts only the whole body size when the limit checks of all the read compartments fail": {
+			trackErrA:   errors.New("usage-tracker service is unavailable"),
+			trackErrD:   errors.New("usage-tracker service is unavailable"),
+			expectedErr: "failed to enforce max series limit",
+			expected:    receivedMetrics{bytes: bodySize},
+		},
+		"counts everything when the write of one read compartment fails": {
+			writeFailsInA: true,
+			expectedErr:   ring.ErrNoActivePartitionFound.Error(),
+			expected:      allReceived,
+		},
+	}
+
+	for testName, testData := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			activePartitions := map[int][]int32{}
+			for c := 0; c < numCompartments; c++ {
+				// The write to a read compartment without an active partition fails.
+				if c != compartmentA || !testData.writeFailsInA {
+					activePartitions[c] = []int32{int32(c)}
+				}
+			}
+			d, _, _ := prepareCompartmentsTestDistributorWithActivePartitions(t, numCompartments, activePartitions)
+
+			limits := prepareDefaultLimits()
+			limits.MaxGlobalExemplarsPerUser = 10
+			limits.MaxCostAttributionCardinality = 10
+			limits.CostAttributionBaseTrackers = costattributionmodel.TrackerConfigs{
+				costattributionmodel.DefaultTrackerName: {Labels: costattributionmodel.Labels{{Input: "team"}}},
+			}
+			d.limits = validation.NewOverrides(*limits, nil)
+			attributionReg := prometheus.NewRegistry()
+			var err error
+			d.costAttributionMgr, err = costattribution.NewManager(5*time.Second, 10*time.Second, log.NewNopLogger(), d.limits, prometheus.NewRegistry(), attributionReg)
+			require.NoError(t, err)
+
+			trackerUserA := compartments.TenantIDWithReadCompartment(userID, tenant.Metadata{}, compartmentA)
+			trackerUserD := compartments.TenantIDWithReadCompartment(userID, tenant.Metadata{}, compartmentD)
+			usageTracker := &usageTrackerClientMock{}
+			usageTracker.On("CanTrackAsync", mock.Anything).Return(false)
+			usageTracker.On("TrackSeries", mock.Anything, trackerUserA, hashesA).Return(testData.rejectedHashesA, testData.trackErrA)
+			usageTracker.On("TrackSeries", mock.Anything, trackerUserD, hashesD).Return(testData.rejectedHashesD, testData.trackErrD)
+			d.cfg.UsageTrackerEnabled = true
+			d.usageTrackerClient = usageTracker
+
+			// The push changes the request, so each test case decodes its own copy.
+			wire, err := source.Marshal()
+			require.NoError(t, err)
+			var decoded mimirpb.PreallocWriteRequest
+			require.NoError(t, decoded.Unmarshal(wire))
+			request := NewParsedRequest(&decoded.WriteRequest, bodySize)
+
+			err = d.PushWithMiddlewares(user.InjectOrgID(t.Context(), userID), request)
+			if testData.expectedErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, testData.expectedErr)
+			}
+
+			value := func(counter *prometheus.CounterVec) int {
+				return int(testutil.ToFloat64(counter.WithLabelValues(userID)))
+			}
+			actual := receivedMetrics{
+				samples:          value(d.receivedSamples),
+				histograms:       value(d.receivedNativeHistogramSamples),
+				histogramBuckets: value(d.receivedNativeHistogramBuckets),
+				exemplars:        value(d.receivedExemplars),
+				metadata:         value(d.receivedMetadata),
+				bytes:            value(d.receivedBytes),
+			}
+			families, err := attributionReg.Gather()
+			require.NoError(t, err)
+			for _, family := range families {
+				if family.GetName() != "cortex_distributor_received_attributed_samples_total" {
+					continue
+				}
+				actual.samplesByTeam = map[string]int{}
+				for _, metric := range family.GetMetric() {
+					for _, label := range metric.GetLabel() {
+						if label.GetName() == "team" {
+							actual.samplesByTeam[label.GetValue()] = int(metric.GetCounter().GetValue())
+						}
+					}
+				}
+			}
+			require.Equal(t, testData.expected, actual)
+		})
+	}
 }
 
 // requirePushErrorWithCause asserts that err is a gRPC status error with the given code and cause detail.
@@ -327,14 +499,12 @@ func prepareCompartmentsTestDistributor(t *testing.T, numCompartments int) (*Dis
 		activePartitions[c] = []int32{int32(c)}
 	}
 
-	d, kafkaCluster, compartmentTopics, _ := prepareCompartmentsTestDistributorWithActivePartitions(t, numCompartments, activePartitions)
-	return d, kafkaCluster, compartmentTopics
+	return prepareCompartmentsTestDistributorWithActivePartitions(t, numCompartments, activePartitions)
 }
 
 // prepareCompartmentsTestDistributorWithActivePartitions is like prepareCompartmentsTestDistributor but
-// lets the caller choose each compartment ring's active partitions, and also returns the distributor's
-// metrics registry.
-func prepareCompartmentsTestDistributorWithActivePartitions(t *testing.T, numCompartments int, activePartitions map[int][]int32) (*Distributor, *kfake.Cluster, []string, *prometheus.Registry) {
+// lets the caller choose each compartment ring's active partitions.
+func prepareCompartmentsTestDistributorWithActivePartitions(t *testing.T, numCompartments int, activePartitions map[int][]int32) (*Distributor, *kfake.Cluster, []string) {
 	t.Helper()
 
 	router := compartmentsTestRouter(numCompartments)
@@ -354,7 +524,7 @@ func prepareCompartmentsTestDistributorWithActivePartitions(t *testing.T, numCom
 		require.NoError(t, kafkaCluster.MoveTopicPartition(compartmentTopics[c], int32(c), int32(c)))
 	}
 
-	distributors, _, regs, _ := prepare(t, prepConfig{
+	distributors, _, _, _ := prepare(t, prepConfig{
 		numDistributors:             1,
 		ingestStorageEnabled:        true,
 		ingestStoragePartitions:     int32(numCompartments),
@@ -366,15 +536,11 @@ func prepareCompartmentsTestDistributorWithActivePartitions(t *testing.T, numCom
 			cfg.Compartments.Enabled = true
 			cfg.Compartments.Read.NumCompartments = numCompartments
 			cfg.IngestStorageConfig.KafkaConfig.Topic = compartmentsTestTopicFormat
-			// Keep the remote timeout well above the fail-fast assertion window so that a Push returning
-			// quickly reflects cancellation rather than the timeout firing.
-			cfg.RemoteTimeout = 30 * time.Second
 		},
 	})
 	require.Len(t, distributors, 1)
-	require.Len(t, regs, 1)
 
-	return distributors[0], kafkaCluster, compartmentTopics, regs[0]
+	return distributors[0], kafkaCluster, compartmentTopics
 }
 
 func compartmentsTestRouter(numCompartments int) *compartments.TopicRouter {

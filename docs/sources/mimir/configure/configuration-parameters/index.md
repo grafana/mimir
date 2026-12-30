@@ -5181,6 +5181,13 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -query-frontend.query-sharding-max-regexp-size-bytes
 [query_sharding_max_regexp_size_bytes: <int> | default = 4096]
 
+# (experimental) Enable sharding eligible queries by a subset of labels, such as
+# the grouping labels of an aggregation, instead of by all labels of each
+# series. Only applies when query sharding is performed inside the Mimir query
+# engine (MQE).
+# CLI flag: -query-frontend.query-sharding-subset-labels-enabled
+[query_sharding_subset_labels_enabled: <boolean> | default = false]
+
 # (experimental) The max number of sharded queries that can be run for a
 # cardinality (active series and active native histogram metrics) request. 0 to
 # fall back to -query-frontend.query-sharding-max-sharded-queries.

@@ -885,6 +885,41 @@ func TestQuerySplitting_WithAtModifier_CacheBehavior(t *testing.T) {
 	verifyCacheStats(t, testCache, 3, 1, 2) // Q3: 1 get/1 hit on Q1's cache entry
 }
 
+func TestQuerySplitting_CacheTTL(t *testing.T) {
+	promStorage := promqltest.LoadedStorage(t, `
+		load 10m
+			test_metric{env="prod"} 0+1x100
+	`)
+	t.Cleanup(func() { require.NoError(t, promStorage.Close()) })
+
+	// Each query evaluates (2h, 7h], which has a single cacheable block: (4h-1ms, 6h-1ms].
+	const expectedTTL = 2*time.Hour - time.Millisecond + 10*time.Minute
+
+	testCases := map[string]struct {
+		expr string
+		ts   time.Time
+	}{
+		"range vector selector":             {expr: "sum_over_time(test_metric[5h])", ts: timestamp.Time(7 * hourInMs)},
+		"range vector selector with offset": {expr: "sum_over_time(test_metric[5h] offset 1h)", ts: timestamp.Time(8 * hourInMs)},
+		"subquery":                          {expr: "sum_over_time(test_metric[5h:10m])", ts: timestamp.Time(7 * hourInMs)},
+		"subquery with offset":              {expr: "sum_over_time(test_metric[5h:10m] offset 1h)", ts: timestamp.Time(8 * hourInMs)},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			testCache, mimirEngine := setupEngineAndCache(t)
+
+			result, _ := runInstantQuery(t, mimirEngine, promStorage, tc.expr, tc.ts)
+			require.NoError(t, result.Err)
+
+			require.Len(t, testCache.Entries, 1)
+			for _, entry := range testCache.Entries {
+				require.Equal(t, expectedTTL, entry.TTL)
+			}
+		})
+	}
+}
+
 func TestQuerySplitting_With3hRange_NoCacheableRanges(t *testing.T) {
 	testCache, mimirEngine := setupEngineAndCache(t)
 	promStorage := promqltest.LoadedStorage(t, `

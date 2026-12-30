@@ -715,6 +715,10 @@ func (m multiTenantMockLimits) QueryShardingMaxRegexpSizeBytes(userID string) in
 	return m.byTenant[userID].maxRegexpSizeBytes
 }
 
+func (m multiTenantMockLimits) QueryShardingSubsetLabelsEnabled(string) bool {
+	return false
+}
+
 func (m multiTenantMockLimits) CompactorSplitAndMergeShards(userID string) int {
 	return m.byTenant[userID].compactorShards
 }
@@ -884,6 +888,10 @@ func (m mockLimits) QueryShardingMaxShardedQueries(string) int {
 
 func (m mockLimits) QueryShardingMaxRegexpSizeBytes(string) int {
 	return m.maxRegexpSizeBytes
+}
+
+func (m mockLimits) QueryShardingSubsetLabelsEnabled(string) bool {
+	return false
 }
 
 func (m mockLimits) CardinalityShardingMaxShardedQueries(string) int {
