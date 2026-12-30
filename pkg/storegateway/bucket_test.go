@@ -2275,7 +2275,7 @@ func TestBucketStore_Series_ErrorUnmarshallingRequestHints(t *testing.T) {
 		Matchers: []storepb.LabelMatcher{
 			{Type: storepb.LabelMatcher_EQ, Name: "foo", Value: "bar"},
 		},
-		Hints: mustMarshalAny(&hintspb.SeriesResponseHints{}),
+		Hints: mustMarshalAny(&hintspb.SeriesResponseHints{}), //nolint:staticcheck // We want to intentionally access a deprecated field
 	}
 
 	srv := newStoreGatewayTestServer(t, store)
@@ -2972,7 +2972,7 @@ func TestLabelNamesAndValuesHints(t *testing.T) {
 			labelNamesReq: &storepb.LabelNamesRequest{
 				Start: 0,
 				End:   3,
-				Hints: mustMarshalAny(&hintspb.LabelNamesRequestHints{
+				Hints: mustMarshalAny(&hintspb.LabelNamesRequestHints{ //nolint:staticcheck // We want to intentionally access a deprecated field
 					BlockMatchers: []storepb.LabelMatcher{
 						{Type: storepb.LabelMatcher_EQ, Name: block.BlockIDLabel, Value: block1.String()},
 					},
@@ -2989,7 +2989,7 @@ func TestLabelNamesAndValuesHints(t *testing.T) {
 				Label: "ext1",
 				Start: 0,
 				End:   3,
-				Hints: mustMarshalAny(&hintspb.LabelValuesRequestHints{
+				Hints: mustMarshalAny(&hintspb.LabelValuesRequestHints{ //nolint:staticcheck // We want to intentionally access a deprecated field
 					BlockMatchers: []storepb.LabelMatcher{
 						{Type: storepb.LabelMatcher_EQ, Name: block.BlockIDLabel, Value: block1.String()},
 					},

@@ -1,5 +1,11 @@
 # Changelog
 
+## main / unreleased
+
+### Grafana Mimir
+
+* [ENHANCEMENT] Upgrade Go to 1.27.5. #17918
+
 ## 3.2.8
 
 ### Grafana Mimir
