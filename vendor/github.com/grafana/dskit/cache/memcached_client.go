@@ -11,7 +11,6 @@ import (
 	"net"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-kit/log"
@@ -103,31 +102,24 @@ type MemcachedClientConfig struct {
 	// MaxAsyncConcurrency specifies the maximum number of SetAsync goroutines.
 	MaxAsyncConcurrency int `yaml:"max_async_concurrency" category:"advanced"`
 
-	// MaxAsyncBufferSize specifies the queue buffer size for SetAsync operations.
+	// MaxAsyncBufferSize specifies the queue buffer size in batches of multiple items
+	// for SetAsync operations.
 	MaxAsyncBufferSize int `yaml:"max_async_buffer_size" category:"advanced"`
-
-	// AsyncBufferBatchEnabled enables an alternate way to queue asynchronous operations
-	// resulting in batching them into fewer network operations.
-	AsyncBufferBatchEnabled bool `yaml:"async_buffer_batch_enabled" category:"experimental"`
-
-	// MaxQueuedBatches is the max number of batches of items that can be queued when
-	// the batching queue is being used (instead of the async queue).
-	MaxQueuedBatches int `yaml:"max_queued_batches" category:"experimental"`
 
 	// MaxAsyncBufferServerBatchSize is how many entries in a batch should be written to
 	// a server using a single network operation.
-	MaxAsyncBufferServerBatchSize int `yaml:"max_async_buffer_server_batch_size" category:"experimental"`
+	MaxAsyncBufferServerBatchSize int `yaml:"max_async_buffer_server_batch_size" category:"advanced"`
 
 	// MaxAsyncBufferBatchItems is the max number of items that should be held while being
 	// batched to be sent to the cache.
-	MaxAsyncBufferBatchItems int `yaml:"max_async_buffer_batch_items" category:"experimental"`
+	MaxAsyncBufferBatchItems int `yaml:"max_async_buffer_batch_items" category:"advanced"`
 
 	// MaxAsyncBufferBatchSize is the max amount of space that items being batched can take up.
-	MaxAsyncBufferBatchSize int `yaml:"max_async_buffer_batch_size" category:"experimental"`
+	MaxAsyncBufferBatchSize int `yaml:"max_async_buffer_batch_size" category:"advanced"`
 
 	// MaxAsyncBufferBatchAge is the max age of the oldest item in a batch before the batch is
 	// flushed.
-	MaxAsyncBufferBatchAge time.Duration `yaml:"max_async_buffer_batch_age" category:"experimental"`
+	MaxAsyncBufferBatchAge time.Duration `yaml:"max_async_buffer_batch_age" category:"advanced"`
 
 	// MaxGetMultiConcurrency specifies the maximum number of concurrent GetMulti() operations.
 	// If set to 0, concurrency is unlimited.
@@ -143,9 +135,9 @@ type MemcachedClientConfig struct {
 	// Items bigger than MaxItemSize are skipped. If set to 0, no maximum size is enforced.
 	MaxItemSize int `yaml:"max_item_size" category:"advanced"`
 
-	// FreeListShards specifies the number of shards to "stripe" the free list used for connections
-	// in the cache client over.
-	FreeListShards int `yaml:"free_list_shards" category:"experimental"`
+	// FreeListStripes specifies the number of stripes to split the free list used for
+	// connections in the cache client over to reduce lock contention.
+	FreeListStripes int `yaml:"free_list_stripes" category:"advanced"`
 
 	// TLSEnabled enables connecting to Memcached with TLS.
 	TLSEnabled bool `yaml:"tls_enabled" category:"advanced"`
@@ -162,18 +154,16 @@ func (c *MemcachedClientConfig) RegisterFlagsWithPrefix(prefix string, f *flag.F
 	f.DurationVar(&c.ConnectTimeout, prefix+"connect-timeout", 200*time.Millisecond, "The connection timeout.")
 	f.Float64Var(&c.MinIdleConnectionsHeadroomPercentage, prefix+"min-idle-connections-headroom-percentage", -1, "The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely.")
 	f.IntVar(&c.MaxIdleConnections, prefix+"max-idle-connections", 100, "The maximum number of idle connections that will be maintained per address.")
-	f.IntVar(&c.MaxAsyncConcurrency, prefix+"max-async-concurrency", 50, "The maximum number of concurrent asynchronous operations can occur.")
-	f.IntVar(&c.MaxAsyncBufferSize, prefix+"max-async-buffer-size", 25000, "The maximum number of enqueued asynchronous operations allowed.")
-	f.BoolVar(&c.AsyncBufferBatchEnabled, prefix+"async-buffer-batch-enabled", false, "Enable the use of an alternate async queue for writes that batches them for efficiency.")
-	f.IntVar(&c.MaxQueuedBatches, prefix+"max-queued-batches", 128, "The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use.")
-	f.IntVar(&c.MaxAsyncBufferServerBatchSize, prefix+"max-async-buffer-server-batch-size", 64, "Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use.")
-	f.IntVar(&c.MaxAsyncBufferBatchItems, prefix+"max-async-buffer-batch-items", 1024, "Number of items to batch before flushing if the alternate async queue for writes is in use.")
-	f.IntVar(&c.MaxAsyncBufferBatchSize, prefix+"max-async-buffer-batch-size", 16*1024*1024, "Size of items to batch before flushing if the alternate async queue for writes is in use.")
-	f.DurationVar(&c.MaxAsyncBufferBatchAge, prefix+"max-async-buffer-batch-age", time.Second, "Max age of items to batch before flushing if the alternate async queue for writes is in use.")
+	f.IntVar(&c.MaxAsyncConcurrency, prefix+"max-async-concurrency", 16, "The maximum number of concurrent asynchronous set operations can occur.")
+	f.IntVar(&c.MaxAsyncBufferSize, prefix+"max-async-buffer-size", 128, "The maximum number of batches of multiple items that can be queued.")
+	f.IntVar(&c.MaxAsyncBufferServerBatchSize, prefix+"max-async-buffer-server-batch-size", 32, "Number of items within a batch to write to a server in a single network operation.")
+	f.IntVar(&c.MaxAsyncBufferBatchItems, prefix+"max-async-buffer-batch-items", 1024, "Number of items to batch before flushing.")
+	f.IntVar(&c.MaxAsyncBufferBatchSize, prefix+"max-async-buffer-batch-size", 16*1024*1024, "Size of items to batch before flushing.")
+	f.DurationVar(&c.MaxAsyncBufferBatchAge, prefix+"max-async-buffer-batch-age", time.Second, "Max age of items to batch before flushing.")
 	f.IntVar(&c.MaxGetMultiConcurrency, prefix+"max-get-multi-concurrency", 100, "The maximum number of concurrent connections running get operations. If set to 0, concurrency is unlimited.")
 	f.IntVar(&c.MaxGetMultiBatchSize, prefix+"max-get-multi-batch-size", 100, "The maximum number of keys a single underlying get operation should run. If more keys are specified, internally keys are split into multiple batches and fetched concurrently, honoring the max concurrency. If set to 0, the max batch size is unlimited.")
 	f.IntVar(&c.MaxItemSize, prefix+"max-item-size", 1024*1024, "The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced.")
-	f.IntVar(&c.FreeListShards, prefix+"free-list-shards", 1, "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.")
+	f.IntVar(&c.FreeListStripes, prefix+"free-list-stripes", 16, "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.")
 
 	f.BoolVar(&c.TLSEnabled, prefix+"tls-enabled", false, "Enable connecting to Memcached with TLS.")
 	c.TLS.RegisterFlagsWithPrefix(prefix, f)
@@ -189,34 +179,32 @@ func (c *MemcachedClientConfig) Validate() error {
 		return fmt.Errorf("%w: max-async-concurrency must be positive", ErrMemcachedInvalidConfiguration)
 	}
 
+	if c.MaxAsyncBufferSize <= 0 {
+		return fmt.Errorf("%w: max-async-buffer-size must be positive", ErrMemcachedInvalidConfiguration)
+	}
+
+	if c.MaxAsyncBufferServerBatchSize <= 0 {
+		return fmt.Errorf("%w: max-async-buffer-server-batch-size must be positive", ErrMemcachedInvalidConfiguration)
+	}
+
+	if c.MaxAsyncBufferBatchItems <= 0 {
+		return fmt.Errorf("%w: max-async-buffer-batch-items must be positive", ErrMemcachedInvalidConfiguration)
+	}
+
+	if c.MaxAsyncBufferBatchSize <= 0 {
+		return fmt.Errorf("%w: max-async-buffer-batch-size must be positive", ErrMemcachedInvalidConfiguration)
+	}
+
+	if c.MaxAsyncBufferBatchAge <= time.Duration(0) {
+		return fmt.Errorf("%w: max-async-buffer-batch-age must be positive", ErrMemcachedInvalidConfiguration)
+	}
+
 	if c.AddressesLookupPeriod <= 0 {
 		return fmt.Errorf("%w: addresses-lookup-period must be positive", ErrMemcachedInvalidConfiguration)
 	}
 
-	if c.FreeListShards <= 0 {
-		return fmt.Errorf("%w: free-list-shards must be positive", ErrMemcachedInvalidConfiguration)
-	}
-
-	if c.AsyncBufferBatchEnabled {
-		if c.MaxQueuedBatches <= 0 {
-			return fmt.Errorf("%w: max-queued-batches must be positive", ErrMemcachedInvalidConfiguration)
-		}
-
-		if c.MaxAsyncBufferServerBatchSize <= 0 {
-			return fmt.Errorf("%w: max-async-buffer-server-batch-size must be positive", ErrMemcachedInvalidConfiguration)
-		}
-
-		if c.MaxAsyncBufferBatchItems <= 0 {
-			return fmt.Errorf("%w: max-async-buffer-batch-items must be positive", ErrMemcachedInvalidConfiguration)
-		}
-
-		if c.MaxAsyncBufferBatchSize <= 0 {
-			return fmt.Errorf("%w: max-async-buffer-batch-size must be positive", ErrMemcachedInvalidConfiguration)
-		}
-
-		if c.MaxAsyncBufferBatchAge <= time.Duration(0) {
-			return fmt.Errorf("%w: max-async-buffer-batch-age must be positive", ErrMemcachedInvalidConfiguration)
-		}
+	if c.FreeListStripes <= 0 {
+		return fmt.Errorf("%w: free-list-stripes must be positive", ErrMemcachedInvalidConfiguration)
 	}
 
 	return nil
@@ -228,9 +216,7 @@ type MemcachedClient struct {
 	client   memcachedClientBackend
 	selector updatableServerSelector
 	metrics  *clientMetrics
-
-	queue      *asyncQueue
-	batchQueue *batchingQueue
+	queue    *batchingQueue
 
 	// Name provides an identifier for the instantiated Client
 	name string
@@ -275,7 +261,7 @@ func NewMemcachedClientWithConfig(logger log.Logger, name string, config Memcach
 	// for servers selection.
 	selector := &MemcachedJumpHashSelector{}
 
-	client := memcache.NewStripedFromSelector(selector, config.FreeListShards)
+	client := memcache.NewStripedFromSelector(selector, config.FreeListStripes)
 	client.Timeout = config.Timeout
 	client.ConnectTimeout = config.ConnectTimeout
 	client.MinIdleConnsHeadroomPercentage = config.MinIdleConnectionsHeadroomPercentage
@@ -331,30 +317,20 @@ func newMemcachedClient(
 	metrics := newClientMetrics(reg)
 	logger = log.With(logger, "name", name)
 
-	var (
-		queue      *asyncQueue
-		batchQueue *batchingQueue
+	queueHandler := newInstrumentedResultHandler(metrics, logger)
+	queue := newBatchingQueue(
+		client,
+		queueHandler,
+		config.MaxAsyncBufferSize,
+		config.MaxAsyncConcurrency,
+		config.MaxAsyncBufferBatchItems,
+		config.MaxAsyncBufferBatchSize,
+		config.MaxAsyncBufferBatchAge,
 	)
-
-	if config.AsyncBufferBatchEnabled {
-		handler := newInstrumentedResultHandler(metrics, logger)
-		batchQueue = newBatchingQueue(
-			client,
-			handler,
-			config.MaxQueuedBatches,
-			config.MaxAsyncConcurrency,
-			config.MaxAsyncBufferBatchItems,
-			config.MaxAsyncBufferBatchSize,
-			config.MaxAsyncBufferBatchAge,
-		)
-	} else {
-		queue = newAsyncQueue(config.MaxAsyncBufferSize, config.MaxAsyncConcurrency)
-	}
 
 	c := &MemcachedClient{
 		metrics:         metrics,
 		queue:           queue,
-		batchQueue:      batchQueue,
 		logger:          logger,
 		config:          config,
 		client:          client,
@@ -377,6 +353,9 @@ func newMemcachedClient(
 			"max_idle_connections":                     strconv.Itoa(config.MaxIdleConnections),
 			"max_async_concurrency":                    strconv.Itoa(config.MaxAsyncConcurrency),
 			"max_async_buffer_size":                    strconv.Itoa(config.MaxAsyncBufferSize),
+			"max_async_buffer_batch_items":             strconv.Itoa(config.MaxAsyncBufferBatchItems),
+			"max_async_buffer_batch_size":              strconv.Itoa(config.MaxAsyncBufferBatchSize),
+			"max_async_buffer_batch_age":               fmt.Sprintf("%f.3", config.MaxAsyncBufferBatchAge.Seconds()),
 			"max_item_size":                            strconv.FormatUint(uint64(config.MaxItemSize), 10),
 			"max_get_multi_concurrency":                strconv.Itoa(config.MaxGetMultiConcurrency),
 			"max_get_multi_batch_size":                 strconv.Itoa(config.MaxGetMultiBatchSize),
@@ -392,12 +371,7 @@ func (c *MemcachedClient) Stop() {
 	close(c.stop)
 
 	// Stop running async operations.
-	if c.queue != nil {
-		c.queue.stop()
-	}
-	if c.batchQueue != nil {
-		c.batchQueue.stop()
-	}
+	c.queue.stop()
 
 	// Stop the underlying client.
 	c.client.Close()
@@ -411,48 +385,14 @@ func (c *MemcachedClient) Name() string {
 }
 
 func (c *MemcachedClient) SetMultiAsync(data map[string][]byte, ttl time.Duration, opts ...Option) {
-	if c.config.AsyncBufferBatchEnabled {
-		options := newOptions(opts)
-		for k, v := range data {
-			c.setBatchQueue(k, v, ttl, options)
-		}
-	} else {
-		memcacheOpts := toMemcacheOptions(opts...)
-		for k, v := range data {
-			c.setAsyncQueue(k, v, ttl, memcacheOpts)
-		}
+	options := newOptions(opts)
+	for k, v := range data {
+		c.setBatchQueue(k, v, ttl, options)
 	}
 }
 
 func (c *MemcachedClient) SetAsync(key string, value []byte, ttl time.Duration, opts ...Option) {
-	if c.config.AsyncBufferBatchEnabled {
-		c.setBatchQueue(key, value, ttl, newOptions(opts))
-	} else {
-		c.setAsyncQueue(key, value, ttl, toMemcacheOptions(opts...))
-	}
-}
-
-// setAsyncQueue takes options that are already converted, so SetMultiAsync converts
-// them once for all keys. The callers convert them before the operation is
-// queued, because it runs after they return.
-func (c *MemcachedClient) setAsyncQueue(key string, value []byte, ttl time.Duration, memcacheOpts []memcache.Option) {
-	if !c.itemSizeIsAcceptable(key, value, opSet) {
-		return
-	}
-
-	err := c.queue.submit(func() {
-		// Because this operation is executed in a separate goroutine: We run the operation without
-		// a context (it is expected to keep running no matter what happens) and we don't return the
-		// error (it will be tracked via metrics instead of being returned to the caller).
-		_ = c.storeOperation(context.Background(), key, value, ttl, opSet, func(_ context.Context, key string, value []byte, ttl time.Duration) error {
-			return c.setSingleItem(key, value, ttl, memcacheOpts)
-		})
-	})
-
-	if err != nil {
-		c.metrics.skipped.WithLabelValues(opSet, reasonAsyncBufferFull).Inc()
-		level.Debug(c.logger).Log("msg", "failed to store item to cache because the async buffer is full", "key", key, "err", err, "buffer_size", c.config.MaxAsyncBufferSize)
-	}
+	c.setBatchQueue(key, value, ttl, newOptions(opts))
 }
 
 func (c *MemcachedClient) setBatchQueue(key string, value []byte, ttl time.Duration, options *Options) {
@@ -467,15 +407,11 @@ func (c *MemcachedClient) setBatchQueue(key string, value []byte, ttl time.Durat
 
 	ttlSeconds, ok := toSeconds(ttl)
 	if !ok {
-		// Note that we're figuring out TTL here and short-circuit if it's not valid. We use
-		// the "skipped" metric here since we don't make it to the point of calling the underlying
-		// client. This is different from the way invalid TTLs are tracked in the single-set path
-		// as errors since they occur after the "operations" counter for sets has been incremented.
 		c.metrics.skipped.WithLabelValues(opSetMulti, reasonInvalidTTL).Inc()
 		return
 	}
 
-	err := c.batchQueue.submit(&memcache.Item{
+	err := c.queue.submit(&memcache.Item{
 		Key:        key,
 		ShardKey:   options.ShardKey,
 		Value:      value,
@@ -485,7 +421,7 @@ func (c *MemcachedClient) setBatchQueue(key string, value []byte, ttl time.Durat
 
 	if err != nil {
 		c.metrics.skipped.WithLabelValues(opSetMulti, reasonAsyncBufferFull).Inc()
-		level.Debug(c.logger).Log("msg", "failed to store item to cache because the async buffer is full", "key", key, "err", err, "buffer_size", c.config.MaxQueuedBatches)
+		level.Debug(c.logger).Log("msg", "failed to store item to cache because the async buffer is full", "key", key, "err", err, "buffer_size", c.config.MaxAsyncBufferSize)
 	}
 }
 
@@ -507,22 +443,18 @@ func (c *MemcachedClient) Set(ctx context.Context, key string, value []byte, ttl
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			return c.setSingleItem(key, value, ttl, memcacheOpts)
+			ttlSeconds, ok := toSeconds(ttl)
+			if !ok {
+				return fmt.Errorf("%w: for set operation on %s %s", ErrInvalidTTL, key, ttl)
+			}
+
+			return c.client.Set(&memcache.Item{
+				Key:        key,
+				Value:      value,
+				Expiration: ttlSeconds,
+			}, memcacheOpts...)
 		}
 	})
-}
-
-func (c *MemcachedClient) setSingleItem(key string, value []byte, ttl time.Duration, memcacheOpts []memcache.Option) error {
-	ttlSeconds, ok := toSeconds(ttl)
-	if !ok {
-		return fmt.Errorf("%w: for set operation on %s %s", ErrInvalidTTL, key, ttl)
-	}
-
-	return c.client.Set(&memcache.Item{
-		Key:        key,
-		Value:      value,
-		Expiration: ttlSeconds,
-	}, memcacheOpts...)
 }
 
 func (c *MemcachedClient) Add(ctx context.Context, key string, value []byte, ttl time.Duration, opts ...Option) error {
@@ -814,30 +746,6 @@ func (c *MemcachedClient) storeOperation(ctx context.Context, key string, value 
 	c.metrics.dataSize.WithLabelValues(operation).Observe(float64(len(value)))
 	c.metrics.duration.WithLabelValues(operation).Observe(time.Since(start).Seconds())
 	return err
-}
-
-// wait submits an async task and blocks until it completes if the non-batching queue
-// is in use. If the batching queue is in use, this returns an error. This can be used
-// during tests to ensure that async "sets" have completed before attempting to read them.
-func (c *MemcachedClient) wait() error {
-	if c.queue == nil {
-		// Batching queue is in use, we can't wait for a task to tell when everything
-		// in the queue has been evaluated.
-		return errors.New("batching queue in use, cannot wait for queue consumption")
-	}
-
-	var wg sync.WaitGroup
-
-	wg.Add(1)
-	err := c.queue.submit(func() {
-		wg.Done()
-	})
-	if err != nil {
-		return err
-	}
-
-	wg.Wait()
-	return nil
 }
 
 func (c *MemcachedClient) trackError(op string, err error, msg ...interface{}) {

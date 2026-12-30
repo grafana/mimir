@@ -17,7 +17,9 @@ const numSlots = 1 << 16
 // slotTable gives the read compartment of each slot.
 type slotTable [numSlots]uint8
 
-// Router assigns a tenant's metric to a read compartment, based on a hash of the user ID and metric name.
+// Router assigns a tenant's metric to a read compartment, based on a hash of the user ID and metric name
+// (with classic histogram suffixes _bucket, _sum, and _count stripped so all series of a classic histogram
+// route to the same compartment).
 // The hash selects one of numSlots slots, and a slot table gives the read compartment of the slot.
 type Router struct {
 	numCompartments int
@@ -102,8 +104,33 @@ func mix32(h uint32) uint32 {
 	return h
 }
 
+// routingMetricName strips a trailing classic histogram suffix (_bucket, _sum, or _count) when a
+// non-empty base name remains, so all series of a classic histogram and its base name route together.
+func routingMetricName(metricName string) string {
+	n := len(metricName)
+	if n <= 4 {
+		return metricName
+	}
+	// Dispatch on the last byte so non-histogram names reject in one byte load, keeping the function
+	// under Go's inline budget (cost 74 <= 80) with zero bounds checks or memequal calls.
+	switch metricName[n-1] {
+	case 't':
+		if n > 7 && metricName[n-7:] == "_bucket" {
+			return metricName[:n-7]
+		}
+		if n > 6 && metricName[n-6:] == "_count" {
+			return metricName[:n-6]
+		}
+	case 'm':
+		if metricName[n-4:] == "_sum" {
+			return metricName[:n-4]
+		}
+	}
+	return metricName
+}
+
 func slotForMetric(userID, metricName string) uint16 {
-	return uint16(mix32(mimirpb.ShardByMetricName(userID, metricName)) >> 16)
+	return uint16(mix32(mimirpb.ShardByMetricName(userID, routingMetricName(metricName))) >> 16)
 }
 
 // CompartmentForMetric returns the read compartment ID for the given tenant's metric name, for data

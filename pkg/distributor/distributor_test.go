@@ -75,6 +75,7 @@ import (
 	"github.com/grafana/mimir/pkg/util/extract"
 	"github.com/grafana/mimir/pkg/util/globalerror"
 	"github.com/grafana/mimir/pkg/util/limiter"
+	"github.com/grafana/mimir/pkg/util/retryafter"
 	util_test "github.com/grafana/mimir/pkg/util/test"
 	"github.com/grafana/mimir/pkg/util/testkafka"
 	"github.com/grafana/mimir/pkg/util/validation"
@@ -89,6 +90,7 @@ var (
 
 func TestConfig_Validate(t *testing.T) {
 	tests := map[string]struct {
+		initConfig func(*Config)
 		initLimits func(*validation.Limits)
 		expected   error
 	}{
@@ -108,6 +110,23 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expected: nil,
 		},
+		"should fail if the retry-after min backoff is greater than the max backoff": {
+			initConfig: func(cfg *Config) {
+				cfg.RetryConfig.MinBackoff = 10 * time.Second
+				cfg.RetryConfig.MaxBackoff = 5 * time.Second
+			},
+			initLimits: func(_ *validation.Limits) {},
+			expected:   retryafter.ErrMinBackoffAboveMaxBackoff,
+		},
+		"should fail if the retry-after min backoff is greater than the max backoff with the header disabled": {
+			initConfig: func(cfg *Config) {
+				cfg.RetryConfig.Enabled = false
+				cfg.RetryConfig.MinBackoff = 10 * time.Second
+				cfg.RetryConfig.MaxBackoff = 5 * time.Second
+			},
+			initLimits: func(_ *validation.Limits) {},
+			expected:   retryafter.ErrMinBackoffAboveMaxBackoff,
+		},
 	}
 
 	for testName, testData := range tests {
@@ -116,6 +135,9 @@ func TestConfig_Validate(t *testing.T) {
 			limits := validation.Limits{}
 			flagext.DefaultValues(&cfg, &limits)
 
+			if testData.initConfig != nil {
+				testData.initConfig(&cfg)
+			}
 			testData.initLimits(&limits)
 
 			assert.Equal(t, testData.expected, cfg.Validate(limits, compartments.Config{}))
@@ -489,7 +511,7 @@ func TestDistributor_MetricsCleanup(t *testing.T) {
 		# TYPE cortex_distributor_non_ha_samples_received_total counter
 		cortex_distributor_non_ha_samples_received_total{user="userA"} 5
 
-		# HELP cortex_distributor_received_bytes_total The total number of uncompressed bytes received in the original request body (before any protocol conversion). Excludes requests rejected by middleware (e.g., rate limiting, size limits, HA deduplication) but includes bytes from requests where individual samples may be filtered or rejected during processing.
+		# HELP cortex_distributor_received_bytes_total The total number of uncompressed bytes received in the original request body (before any protocol conversion). Excludes requests rejected by middleware (e.g., rate limiting, size limits, HA deduplication), but includes requests rejected by the max series limit and requests where individual samples may be filtered or rejected during processing.
 		# TYPE cortex_distributor_received_bytes_total counter
 		cortex_distributor_received_bytes_total{user="userA"} 100
 		cortex_distributor_received_bytes_total{user="userB"} 200
@@ -540,7 +562,7 @@ func TestDistributor_MetricsCleanup(t *testing.T) {
 		# HELP cortex_distributor_non_ha_samples_received_total The total number of received samples for a user that has HA tracking turned on, but the sample didn't contain both HA labels.
 		# TYPE cortex_distributor_non_ha_samples_received_total counter
 
-		# HELP cortex_distributor_received_bytes_total The total number of uncompressed bytes received in the original request body (before any protocol conversion). Excludes requests rejected by middleware (e.g., rate limiting, size limits, HA deduplication) but includes bytes from requests where individual samples may be filtered or rejected during processing.
+		# HELP cortex_distributor_received_bytes_total The total number of uncompressed bytes received in the original request body (before any protocol conversion). Excludes requests rejected by middleware (e.g., rate limiting, size limits, HA deduplication), but includes requests rejected by the max series limit and requests where individual samples may be filtered or rejected during processing.
 		# TYPE cortex_distributor_received_bytes_total counter
 		cortex_distributor_received_bytes_total{user="userB"} 200
 
@@ -1077,7 +1099,7 @@ func TestDistributor_Push_RulerHADedupe(t *testing.T) {
 			httpReq := createRequest(t, body).WithContext(ctx)
 			httpReq.Header.Set("client-id", "ruler")
 			response := httptest.NewRecorder()
-			handler := Handler(100000, nil, nil, false, false, d.limits, RetryConfig{}, d.PushWithMiddlewares, nil, log.NewNopLogger())
+			handler := Handler(100000, nil, nil, false, false, d.limits, retryafter.Config{}, d.PushWithMiddlewares, nil, log.NewNopLogger())
 			handler.ServeHTTP(response, httpReq)
 			require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
 			require.Contains(t, response.Body.String(), replicaMismatch)
@@ -1747,10 +1769,10 @@ func TestDistributor_ValidateSeries(t *testing.T) {
 			require.Len(t, regs, 1)
 
 			cfg := newValidationConfig("user", "user", ds[0].limits)
-			now := mtime.Now()
+			validator := ds[0].newWriteRequestValidator("user", mtime.Now(), cfg, true, true, 0, 0)
 			for _, ts := range tc.req.Timeseries {
 				var res validationResult
-				ds[0].validateSeries(&res, now, &ts, "user", cfg, true, true, 0, 0, nil, ds[0].sampleDelay.WithLabelValues("user"))
+				validator.validateSeries(&res, &ts)
 				require.NoError(t, res.Error())
 				ds[0].sampleValidationMetrics.update(res.discardedSamplesByReason, "user", "test-group")
 			}
@@ -1927,9 +1949,10 @@ func BenchmarkDistributor_SampleDuplicateTimestamp(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for n := 0; n < b.N; n++ {
+				validator := ds[0].newWriteRequestValidator("user", now, cfg, true, true, 0, 0)
 				for _, ts := range timeseries[n] {
 					var res validationResult
-					ds[0].validateSeries(&res, now, &ts, "user", cfg, true, true, 0, 0, nil, ds[0].sampleDelay.WithLabelValues("user"))
+					validator.validateSeries(&res, &ts)
 					if err := res.Error(); err != nil {
 						b.Fatal(err)
 					}
@@ -2172,9 +2195,10 @@ func TestDistributor_ExemplarValidation(t *testing.T) {
 			require.Len(t, regs, 1)
 
 			cfg := newValidationConfig("user", "user", ds[0].limits)
+			validator := ds[0].newWriteRequestValidator("user", now, cfg, false, false, tc.minExemplarTS, tc.maxExemplarTS)
 			for _, ts := range tc.req.Timeseries {
 				var res validationResult
-				ds[0].validateSeries(&res, now, &ts, "user", cfg, false, false, tc.minExemplarTS, tc.maxExemplarTS, nil, ds[0].sampleDelay.WithLabelValues("user"))
+				validator.validateSeries(&res, &ts)
 				assert.NoError(t, res.Error())
 			}
 
@@ -2281,9 +2305,10 @@ func TestDistributor_HistogramReduction(t *testing.T) {
 			require.Len(t, regs, 1)
 
 			cfg := newValidationConfig("user", "user", ds[0].limits)
+			validator := ds[0].newWriteRequestValidator("user", now, cfg, false, false, 0, 0)
 			for _, ts := range tc.req.Timeseries {
 				var res validationResult
-				ds[0].validateSeries(&res, now, &ts, "user", cfg, false, false, 0, 0, nil, ds[0].sampleDelay.WithLabelValues("user"))
+				validator.validateSeries(&res, &ts)
 				if tc.expectedError != nil {
 					require.ErrorAs(t, res.Error(), &tc.expectedError)
 				} else {

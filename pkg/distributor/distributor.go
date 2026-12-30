@@ -7,7 +7,6 @@ package distributor
 
 import (
 	"context"
-	stderrors "errors"
 	"flag"
 	"fmt"
 	"io"
@@ -64,6 +63,7 @@ import (
 	util_math "github.com/grafana/mimir/pkg/util/math"
 	"github.com/grafana/mimir/pkg/util/pool"
 	"github.com/grafana/mimir/pkg/util/reactivelimiter"
+	"github.com/grafana/mimir/pkg/util/retryafter"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -109,7 +109,6 @@ const (
 type usageTrackerGenericClient interface {
 	services.Service
 	TrackSeries(ctx context.Context, userID string, series []uint64) ([]uint64, error)
-	TrackSeriesMulti(ctx context.Context, users []usagetrackerclient.UserSeries) ([][]uint64, error)
 	TrackSeriesAsync(ctx context.Context, userID string, series []uint64) error
 	CanTrackAsync(userID string) bool
 }
@@ -275,8 +274,8 @@ type KeepIdentifyingOTelResourceAttributesConfig interface {
 type Config struct {
 	PoolConfig PoolConfig `yaml:"pool"`
 
-	RetryConfig     RetryConfig     `yaml:"retry_after_header"`
-	HATrackerConfig HATrackerConfig `yaml:"ha_tracker"`
+	RetryConfig     retryafter.Config `yaml:"retry_after_header"`
+	HATrackerConfig HATrackerConfig   `yaml:"ha_tracker"`
 
 	MaxRecvMsgSize           int           `yaml:"max_recv_msg_size" category:"advanced"`
 	MaxOTLPRequestSize       int           `yaml:"max_otlp_request_size" category:"experimental"`
@@ -378,7 +377,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	cfg.PoolConfig.RegisterFlags(f)
 	cfg.HATrackerConfig.RegisterFlags(f)
 	cfg.DistributorRing.RegisterFlags(f, logger)
-	cfg.RetryConfig.RegisterFlags(f)
+	cfg.RetryConfig.RegisterFlagsWithPrefix("distributor.retry-after-header.", f, true, "429/5xx errors")
 	cfg.UsageTrackerClient.RegisterFlagsWithPrefix("distributor.usage-tracker-client.", f)
 	cfg.ReactiveLimiter.RegisterFlagsWithPrefixAndRejectionFactors("distributor.reactive-limiter.", f, 1.0, 2.0)
 
@@ -617,7 +616,7 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 		}, []string{"user"}),
 		receivedBytes: promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 			Name: "cortex_distributor_received_bytes_total",
-			Help: "The total number of uncompressed bytes received in the original request body (before any protocol conversion). Excludes requests rejected by middleware (e.g., rate limiting, size limits, HA deduplication) but includes bytes from requests where individual samples may be filtered or rejected during processing.",
+			Help: "The total number of uncompressed bytes received in the original request body (before any protocol conversion). Excludes requests rejected by middleware (e.g., rate limiting, size limits, HA deduplication), but includes requests rejected by the max series limit and requests where individual samples may be filtered or rejected during processing.",
 		}, []string{"user"}),
 		incomingRequests: promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 			Name: "cortex_distributor_requests_in_total",
@@ -1058,7 +1057,7 @@ func (d *Distributor) stopping(_ error) error {
 // series, and records the removals in res. If res.Error() holds an error
 // afterwards, it explains the first invalid finding.
 // May alter timeseries data in-place.
-func (d *Distributor) validateSamples(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries, cfg sampleValidationConfig, sampleDelay prometheus.Observer) {
+func (v *writeRequestValidator) validateSamples(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries) {
 	if len(ts.Samples) == 0 {
 		return
 	}
@@ -1084,9 +1083,9 @@ func (d *Distributor) validateSamples(res *validationResult, now model.Time, ts 
 			timestamps[s.TimestampMs] = struct{}{}
 		}
 		delta := now - model.Time(s.TimestampMs)
-		sampleDelay.Observe(float64(delta) / 1000)
+		v.sampleDelay.Observe(float64(delta) / 1000)
 
-		if !validateSample(res, now, cfg, ts.Labels, s) {
+		if !validateSample(res, now, v.cfg.samples, ts.Labels, s) {
 			continue
 		}
 
@@ -1104,7 +1103,7 @@ func (d *Distributor) validateSamples(res *validationResult, now model.Time, ts 
 // series, and records the removals in res. If res.Error() holds an error
 // afterwards, it explains the first invalid finding.
 // May alter timeseries data in-place.
-func (d *Distributor) validateHistograms(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries, cfg sampleValidationConfig, sampleDelay prometheus.Observer) {
+func (v *writeRequestValidator) validateHistograms(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries) {
 	if len(ts.Histograms) == 0 {
 		return
 	}
@@ -1134,9 +1133,9 @@ func (d *Distributor) validateHistograms(res *validationResult, now model.Time, 
 		}
 
 		delta := now - model.Time(ts.Histograms[idx].Timestamp)
-		sampleDelay.Observe(float64(delta) / 1000)
+		v.sampleDelay.Observe(float64(delta) / 1000)
 
-		updated, valid := validateSampleHistogram(res, now, cfg, ts.Labels, &ts.Histograms[idx])
+		updated, valid := validateSampleHistogram(res, now, v.cfg.samples, ts.Labels, &ts.Histograms[idx])
 		if !valid {
 			histogramsUpdated = true
 			continue
@@ -1155,14 +1154,14 @@ func (d *Distributor) validateHistograms(res *validationResult, now model.Time, 
 
 // validateExemplars validates exemplars of a single timeseries.
 // May alter timeseries data in-place.
-func (d *Distributor) validateExemplars(ts *mimirpb.PreallocTimeseries, userID string, minExemplarTS, maxExemplarTS int64) {
-	if d.limits.MaxGlobalExemplarsPerUser(userID) == 0 {
+func (v *writeRequestValidator) validateExemplars(ts *mimirpb.PreallocTimeseries) {
+	if v.maxGlobalExemplarsPerUser == 0 {
 		ts.ClearExemplars()
 		return
 	}
-	allowedExemplars := d.limits.MaxExemplarsPerSeriesPerRequest(userID)
+	allowedExemplars := v.maxExemplarsPerSeriesPerRequest
 	if allowedExemplars > 0 && len(ts.Exemplars) > allowedExemplars {
-		d.exemplarValidationMetrics.tooManyExemplars.WithLabelValues(userID).Add(float64(len(ts.Exemplars) - allowedExemplars))
+		v.exemplarMetrics.tooManyExemplars.WithLabelValues(v.userID).Add(float64(len(ts.Exemplars) - allowedExemplars))
 		ts.ResizeExemplars(allowedExemplars)
 	}
 
@@ -1170,13 +1169,13 @@ func (d *Distributor) validateExemplars(ts *mimirpb.PreallocTimeseries, userID s
 	isInOrder := true
 	for i := 0; i < len(ts.Exemplars); {
 		e := ts.Exemplars[i]
-		if err := validateExemplar(d.exemplarValidationMetrics, userID, ts.Labels, e); err != nil {
+		if err := validateExemplar(v.exemplarMetrics, v.userID, ts.Labels, e); err != nil {
 			// OTel sends empty exemplars by default which aren't useful and are discarded by TSDB, so let's just skip invalid ones and ingest the data we can instead of returning an error.
 			ts.DeleteExemplarByMovingLast(i)
 			// Don't increase index i. After moving the last exemplar to this index, we want to check it again.
 			continue
 		}
-		if !validateExemplarTimestamp(d.exemplarValidationMetrics, userID, minExemplarTS, maxExemplarTS, e) {
+		if !validateExemplarTimestamp(v.exemplarMetrics, v.userID, v.minExemplarTS, v.maxExemplarTS, e) {
 			ts.DeleteExemplarByMovingLast(i)
 			// Don't increase index i. After moving the last exemplar to this index, we want to check it again.
 			continue
@@ -1193,29 +1192,69 @@ func (d *Distributor) validateExemplars(ts *mimirpb.PreallocTimeseries, userID s
 	}
 }
 
+// writeRequestValidator validates the series of a single write request.
+//
+// Series can't be validated in isolation, only in the context of their whole write request:
+// validation may replace label values, and in a RW v2 request the series that reference
+// the same symbol share its bytes, so they must all get the same replacement.
+// Use a new writeRequestValidator for each request, and validate all its series with it.
+type writeRequestValidator struct {
+	userID                          string
+	now                             time.Time
+	cfg                             validationConfig
+	skipLabelValidation             bool
+	skipLabelCountValidation        bool
+	minExemplarTS                   int64
+	maxExemplarTS                   int64
+	maxGlobalExemplarsPerUser       int
+	maxExemplarsPerSeriesPerRequest int
+	sampleDelay                     prometheus.Observer
+	exemplarMetrics                 *exemplarValidationMetrics
+
+	valueTooLongSummaries labelValueTooLongSummaries
+	// valueTooLongReplacements keys reference the request buffer, so the validator must not outlive the request.
+	valueTooLongReplacements map[mimirpb.UnsafeMutableString]string
+}
+
+func (d *Distributor) newWriteRequestValidator(userID string, now time.Time, cfg validationConfig, skipLabelValidation, skipLabelCountValidation bool, minExemplarTS, maxExemplarTS int64) *writeRequestValidator {
+	return &writeRequestValidator{
+		userID:                          userID,
+		now:                             now,
+		cfg:                             cfg,
+		skipLabelValidation:             skipLabelValidation,
+		skipLabelCountValidation:        skipLabelCountValidation,
+		minExemplarTS:                   minExemplarTS,
+		maxExemplarTS:                   maxExemplarTS,
+		maxGlobalExemplarsPerUser:       d.limits.MaxGlobalExemplarsPerUser(userID),
+		maxExemplarsPerSeriesPerRequest: d.limits.MaxExemplarsPerSeriesPerRequest(userID),
+		sampleDelay:                     d.sampleDelay.WithLabelValues(userID),
+		exemplarMetrics:                 d.exemplarValidationMetrics,
+	}
+}
+
 // validateSeries removes invalid or duplicated samples and histograms from a
 // single time series, and records the removals in res. If res.Error() holds an
 // error afterwards, it explains the first validation finding. Returns true if
 // the entire series is considered valid. May alter timeseries data in-place.
-func (d *Distributor) validateSeries(res *validationResult, nowt time.Time, ts *mimirpb.PreallocTimeseries, userID string, cfg validationConfig, skipLabelValidation, skipLabelCountValidation bool, minExemplarTS, maxExemplarTS int64, valueTooLongSummaries *labelValueTooLongSummaries, sampleDelay prometheus.Observer) (valid bool) {
+func (v *writeRequestValidator) validateSeries(res *validationResult, ts *mimirpb.PreallocTimeseries) (valid bool) {
 	totalSamplesAndHistograms := len(ts.Samples) + len(ts.Histograms)
-	if !validateLabels(res, cfg.labels, ts.Labels, skipLabelValidation, skipLabelCountValidation, valueTooLongSummaries, totalSamplesAndHistograms) {
+	if !v.validateLabels(res, ts.Labels, totalSamplesAndHistograms) {
 		// The whole timeseries is invalid, all of its samples are rejected: drop them.
 		ts.Samples = ts.Samples[:0]
 		ts.Histograms = ts.Histograms[:0]
 		return false
 	}
 
-	now := model.TimeFromUnixNano(nowt.UnixNano())
-	d.validateSamples(res, now, ts, cfg.samples, sampleDelay)
-	d.validateHistograms(res, now, ts, cfg.samples, sampleDelay)
+	now := model.TimeFromUnixNano(v.now.UnixNano())
+	v.validateSamples(res, now, ts)
+	v.validateHistograms(res, now, ts)
 	if res.rejectedSamples > 0 && len(ts.Samples)+len(ts.Histograms) == 0 {
 		// The series is empty, as a result of validation. The
 		// prePushValidationMiddleware will remove it from the push request, hence, there
 		// is no point in validating its exemplars.
 		return false
 	}
-	d.validateExemplars(ts, userID, minExemplarTS, maxExemplarTS)
+	v.validateExemplars(ts)
 	return true
 }
 
@@ -1234,8 +1273,9 @@ func (d *Distributor) wrapPushWithMiddlewares(next PushFunc) PushFunc {
 	middlewares = append(middlewares, d.prePushSortAndFilterMiddleware)
 	middlewares = append(middlewares, d.prePushMergeMiddleware)
 	middlewares = append(middlewares, d.prePushValidationMiddleware)
-	middlewares = append(middlewares, d.cfg.PushWrappers...)             // TODO GEM has a BI middleware. It should probably be applied after prePushMaxSeriesLimitMiddleware
-	middlewares = append(middlewares, d.prePushMaxSeriesLimitMiddleware) // Should be the very last, to enforce the max series limit on top of all filtering, relabelling and other changes (e.g. GEM aggregations) previous middlewares could do
+	middlewares = append(middlewares, d.cfg.PushWrappers...)                     // TODO GEM has a BI middleware. It should probably be applied after prePushMaxSeriesLimitMiddleware
+	middlewares = append(middlewares, d.prePushSplitByReadCompartmentMiddleware) // Should run after all the middlewares that change the series, because the metric name selects the read compartment
+	middlewares = append(middlewares, d.prePushMaxSeriesLimitMiddleware)         // Should be the very last, to enforce the max series limit on top of all filtering, relabelling and other changes (e.g. GEM aggregations) previous middlewares could do
 
 	for ix := len(middlewares) - 1; ix >= 0; ix-- {
 		next = middlewares[ix](next)
@@ -1646,12 +1686,13 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 
 		var rejectedSamplesCount int64
 		var seriesRes validationResult
-		sampleDelay := d.sampleDelay.WithLabelValues(userID)
 		var removeIndexes []int
 		totalSamples, totalExemplars := 0, 0
 		const maxMetricsWithDeduplicatedSamplesToTrace = 10
 		var dedupedPerUnsafeMetricName map[string]int
-		var valueTooLongSummaries labelValueTooLongSummaries
+		skipLabelValidation := d.cfg.SkipLabelValidation || req.GetSkipLabelValidation()
+		skipLabelCountValidation := d.cfg.SkipLabelCountValidation || req.GetSkipLabelCountValidation()
+		validator := d.newWriteRequestValidator(userID, now, cfg, skipLabelValidation, skipLabelCountValidation, minExemplarTS, maxExemplarTS)
 
 		for tsIdx, ts := range req.Timeseries {
 			totalSamples += len(ts.Samples)
@@ -1663,12 +1704,9 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 
 			d.labelsHistogram.Observe(float64(len(ts.Labels)))
 
-			skipLabelValidation := d.cfg.SkipLabelValidation || req.GetSkipLabelValidation()
-			skipLabelCountValidation := d.cfg.SkipLabelCountValidation || req.GetSkipLabelCountValidation()
-
 			// Note that validateSeries may drop some data in ts.
 			seriesRes.resetCounters()
-			valid := d.validateSeries(&seriesRes, now, &req.Timeseries[tsIdx], userID, cfg, skipLabelValidation, skipLabelCountValidation, minExemplarTS, maxExemplarTS, &valueTooLongSummaries, sampleDelay)
+			valid := validator.validateSeries(&seriesRes, &req.Timeseries[tsIdx])
 			d.sampleValidationMetrics.update(seriesRes.discardedSamplesByReason, userID, pushReq.group)
 			d.updateCostAttribution(ts.Labels, userID, seriesRes.discardedSamplesByReason, now)
 			rejectedSamplesCount += int64(seriesRes.rejectedSamples)
@@ -1725,7 +1763,7 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 			d.droppedNativeHistograms.WithLabelValues(userID).Add(float64(droppedNativeHistograms))
 		}
 
-		d.logLabelValueTooLongSummaries(userID, valueTooLongSummaries)
+		d.logLabelValueTooLongSummaries(userID, validator.valueTooLongSummaries)
 
 		d.incomingSamplesPerRequest.WithLabelValues(userID).Observe(float64(totalSamples))
 		d.incomingExemplarsPerRequest.WithLabelValues(userID).Observe(float64(totalExemplars))
@@ -1865,6 +1903,131 @@ func (d *Distributor) logLabelValueTooLongSummaries(userID string, valueTooLongS
 
 }
 
+// prePushSplitByReadCompartmentMiddleware splits the request into one request for each read compartment
+// that has series or metadata, when compartments are enabled. The next middlewares and the push run for
+// each of these requests, so they handle the requests in the same way as when compartments are disabled.
+// The body size can't be split by read compartment, so this middleware also counts the received bytes, with
+// or without compartments.
+func (d *Distributor) prePushSplitByReadCompartmentMiddleware(next PushFunc) PushFunc {
+	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
+		req, err := pushReq.WriteRequest()
+		if err != nil {
+			return err
+		}
+
+		userID, err := tenant.TenantID(ctx)
+		if err != nil {
+			return err
+		}
+
+		// Use the uncompressed body size (original wire bytes).
+		// This properly accounts for different protocols (e.g., RW2, OTLP).
+		bodySize := pushReq.UncompressedBodySize()
+		if bodySize == 0 {
+			// Fallback if unknown.
+			bodySize = req.Size()
+		}
+		d.receivedBytes.WithLabelValues(userID).Add(float64(bodySize))
+
+		if !d.cfg.Compartments.Enabled {
+			return next(ctx, pushReq)
+		}
+
+		indexes, initialMetadataIndex := indexesByReadCompartment(d.compartmentRouter, userID, req)
+		var readCompartments []int
+		for compartment := range indexes {
+			if len(indexes[compartment]) > 0 {
+				readCompartments = append(readCompartments, compartment)
+			}
+		}
+
+		if len(readCompartments) <= 1 {
+			if len(readCompartments) == 1 {
+				pushReq.readCompartment = readCompartments[0]
+			}
+			return next(ctx, pushReq)
+		}
+
+		return d.pushReadCompartmentRequests(ctx, next, pushReq, req, indexes, initialMetadataIndex, readCompartments)
+	})
+}
+
+// pushReadCompartmentRequests calls next with one request for each of the readCompartments in parallel,
+// and waits for all of them. When the write of one read compartment fails, the client must retry the whole
+// request, so we cancel the requests of the other read compartments and return the error of that write.
+// This doesn't stop the writes that have started, because they are detached from the request context.
+func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next PushFunc, pushReq *Request, req *mimirpb.WriteRequest, indexes [][]int, initialMetadataIndex int, readCompartments []int) error {
+	var (
+		totalSeries              = len(req.Timeseries)
+		compartmentWriteRequests = make([]*mimirpb.WriteRequest, len(readCompartments))
+		compartmentRequests      = make([]*Request, len(readCompartments))
+		unreleasedRequests       = atomic.NewInt64(int64(len(readCompartments)))
+	)
+
+	// The requests of the read compartments use the decoded data of pushReq, so pushReq releases it after
+	// all of them. The max series limit returns the series that it rejects to the pool, so pushReq
+	// releases only the series that the requests of the read compartments kept.
+	releaseCompartmentRequest := func() {
+		if unreleasedRequests.Dec() > 0 {
+			return
+		}
+		req.Timeseries = req.Timeseries[:0]
+		for _, compartmentWriteRequest := range compartmentWriteRequests {
+			req.Timeseries = append(req.Timeseries, compartmentWriteRequest.Timeseries...)
+		}
+		pushReq.releaseWriteRequest()
+	}
+
+	compartmentsCtx, cancelCompartments := context.WithCancelCause(ctx)
+	defer cancelCompartments(nil)
+
+	for i, compartment := range readCompartments {
+		compartmentWriteRequest := req.ForIndexes(indexes[compartment], initialMetadataIndex)
+		compartmentWriteRequests[i] = compartmentWriteRequest
+
+		compartmentRequest := newRequest(func() (*mimirpb.WriteRequest, func(), int, error) {
+			return compartmentWriteRequest, releaseCompartmentRequest, pushReq.UncompressedBodySize(), nil
+		})
+		compartmentRequest.group = pushReq.group
+		compartmentRequest.readCompartment = compartment
+		// Initialize the request now, so that its cleanup releases it even if no middleware reads it.
+		compartmentRequest.initWriteRequest()
+		compartmentRequests[i] = compartmentRequest
+	}
+
+	var (
+		wg           sync.WaitGroup
+		errs         = make([]error, len(compartmentRequests))
+		failureOnce  sync.Once
+		writeFailure error
+	)
+	for i, compartmentRequest := range compartmentRequests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			errs[i] = next(compartmentsCtx, compartmentRequest)
+			if isReadCompartmentWriteFailure(errs[i]) {
+				failureOnce.Do(func() {
+					writeFailure = errs[i]
+					cancelCompartments(errors.Wrap(writeFailure, "the write of another read compartment failed"))
+				})
+			}
+		}()
+	}
+
+	// We can't return early when a write fails. When this function returns, the decoded data of pushReq goes
+	// back to the pool, and the requests of the other read compartments might still use it. We could return
+	// the data to the pool asynchronously, after all the requests are done, but for now we chose the simple
+	// approach.
+	wg.Wait()
+
+	if writeFailure != nil {
+		return writeFailure
+	}
+	return readCompartmentRequestsError(errs, totalSeries)
+}
+
 // prePushMaxSeriesLimitMiddleware enforces the per-tenant max series limit when the usage-tracker service is enabled.
 func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
@@ -1904,18 +2067,15 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 			seriesHashes[idx] = labels.StableHash(nonCopiedLabels)
 		}
 
+		// The usage-tracker tracks the series of each read compartment with a different tenant ID.
+		usageTrackerUserID := limitsKey
+		if d.cfg.Compartments.Enabled {
+			usageTrackerUserID = d.cfg.Compartments.ReadCompartmentTenantID(userID, metadata, pushReq.readCompartment)
+		}
+
 		// Track the series and check if anyone should be rejected because over the limit.
 		// For users that are far from their limits, we can do this asynchronously.
-		var (
-			trackedAsync   bool
-			rejectedHashes []uint64
-		)
-		if d.compartmentRouter == nil {
-			trackedAsync, rejectedHashes, err = d.trackTenantSeries(ctx, limitsKey, seriesHashes)
-		} else {
-			seriesHashesByReadCompartment := groupSeriesHashesByReadCompartment(d.compartmentRouter, d.cfg.Compartments, userID, metadata, req.Timeseries, seriesHashes)
-			trackedAsync, rejectedHashes, err = d.trackReadCompartmentSeries(ctx, seriesHashesByReadCompartment)
-		}
+		trackedAsync, rejectedHashes, err := d.trackTenantSeries(ctx, usageTrackerUserID, seriesHashes)
 		if err != nil {
 			return errors.Wrap(err, "failed to enforce max series limit")
 		}
@@ -1935,16 +2095,11 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 		if len(rejectedHashes) > 0 {
 			discardedSamples = filterOutRejectedSeries(req, seriesHashes, rejectedHashes)
 			d.discardedSamplesPerUserSeriesLimit.WithLabelValues(userID, pushReq.group).Add(float64(discardedSamples))
-
-			if d.compartmentRouter != nil {
-				activeSeriesLimitedErr = newActiveSeriesLimitedInReadCompartmentsError(totalTimeseries, len(rejectedHashes), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
-			} else {
-				activeSeriesLimitedErr = newActiveSeriesLimitedError(totalTimeseries, len(rejectedHashes), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
-			}
+			activeSeriesLimitedErr = newActiveSeriesLimitedError(totalTimeseries, len(rejectedHashes), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
 		}
 
-		if len(req.Timeseries) == 0 {
-			// All series have been rejected, no need to talk to ingesters.
+		if len(req.Timeseries) == 0 && len(req.Metadata) == 0 {
+			// The usage-tracker rejected all the series and the request has no metadata to write.
 			return activeSeriesLimitedErr
 		}
 
@@ -1967,47 +2122,16 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 	})
 }
 
-// trackTenantSeries tracks seriesHashes for limitsKey. When the usage-tracker client allows
+// trackTenantSeries tracks seriesHashes for usageTrackerUserID. When the usage-tracker client allows
 // asynchronous tracking, it does not wait for the result and returns trackedAsync true. Otherwise it
 // returns the rejected hashes.
-func (d *Distributor) trackTenantSeries(ctx context.Context, limitsKey string, seriesHashes []uint64) (trackedAsync bool, rejectedHashes []uint64, err error) {
-	if d.usageTrackerClient.CanTrackAsync(limitsKey) {
-		d.trackSeriesAsync(ctx, limitsKey, seriesHashes)
+func (d *Distributor) trackTenantSeries(ctx context.Context, usageTrackerUserID string, seriesHashes []uint64) (trackedAsync bool, rejectedHashes []uint64, err error) {
+	if d.usageTrackerClient.CanTrackAsync(usageTrackerUserID) {
+		d.trackSeriesAsync(ctx, usageTrackerUserID, seriesHashes)
 		return true, nil, nil
 	}
-	rejectedHashes, err = d.usageTrackerClient.TrackSeries(ctx, limitsKey, seriesHashes)
+	rejectedHashes, err = d.usageTrackerClient.TrackSeries(ctx, usageTrackerUserID, seriesHashes)
 	return false, rejectedHashes, err
-}
-
-// trackReadCompartmentSeries tracks the series of each read compartment in
-// seriesHashesByReadCompartment. When the usage-tracker client allows asynchronous tracking for all
-// read compartments, it does not wait for the results and returns trackedAsync true. Otherwise it
-// tracks all read compartments in one synchronous call so they share the same per-partition sync
-// batches. Then it returns the rejected hashes of all read compartments.
-func (d *Distributor) trackReadCompartmentSeries(ctx context.Context, seriesHashesByReadCompartment []usagetrackerclient.UserSeries) (trackedAsync bool, rejectedHashes []uint64, err error) {
-	canTrackAsync := true
-	for _, seriesHashes := range seriesHashesByReadCompartment {
-		if !d.usageTrackerClient.CanTrackAsync(seriesHashes.UserID) {
-			canTrackAsync = false
-			break
-		}
-	}
-	if canTrackAsync {
-		for _, seriesHashes := range seriesHashesByReadCompartment {
-			d.trackSeriesAsync(ctx, seriesHashes.UserID, seriesHashes.Series)
-		}
-		return true, nil, nil
-	}
-
-	rejected, err := d.usageTrackerClient.TrackSeriesMulti(ctx, seriesHashesByReadCompartment)
-	if err != nil {
-		return false, nil, err
-	}
-
-	for _, hashes := range rejected {
-		rejectedHashes = append(rejectedHashes, hashes...)
-	}
-	return false, rejectedHashes, nil
 }
 
 // trackSeriesAsync tracks seriesHashes for usageTrackerUserID. It does not wait for the result.
@@ -2443,22 +2567,25 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 	}
 
 	var (
-		ingestersSubring  ring.DoBatchRing
-		partitionSubrings []*ring.ActivePartitionBatchRing
+		ingestersSubring ring.DoBatchRing
+		partitionSubring *ring.ActivePartitionBatchRing
+		topic            = d.cfg.IngestStorageConfig.KafkaConfig.Topic
+		readCompartment  = 0
 	)
 
-	// Shuffle-shard each read compartment's partition ring (a single ring at index 0 when compartments
-	// are disabled).
+	if d.cfg.Compartments.Enabled {
+		readCompartment = pushReq.readCompartment
+		topic = d.compartmentRouter.TopicForCompartment(readCompartment)
+	}
+
+	// Shuffle-shard the partition ring of the read compartment of the request (the single partition
+	// ring when compartments are disabled).
 	if d.cfg.IngestStorageConfig.Enabled {
-		shardSize := d.limits.EffectiveIngestionPartitionsTenantWriteShardSize(userID)
-		partitionSubrings = make([]*ring.ActivePartitionBatchRing, d.ingesterPartitionRings.Count())
-		for c := range partitionSubrings {
-			subring, err := d.ingesterPartitionRings.PartitionRing(c).ShuffleShard(userID, shardSize)
-			if err != nil {
-				return err
-			}
-			partitionSubrings[c] = ring.NewActivePartitionBatchRing(subring)
+		subring, err := d.ingesterPartitionRings.PartitionRing(readCompartment).ShuffleShard(userID, d.limits.EffectiveIngestionPartitionsTenantWriteShardSize(userID))
+		if err != nil {
+			return err
 		}
+		partitionSubring = ring.NewActivePartitionBatchRing(subring)
 	}
 
 	if !d.cfg.IngestStorageConfig.Enabled || d.cfg.IngestStorageConfig.Migration.DistributorSendToIngestersEnabled {
@@ -2469,16 +2596,16 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 	// that may outlive this call. Ingest storage can release decoded data earlier.
 	cleanupInDefer = false
 
-	return d.sendWriteRequestToBackends(ctx, userID, req, ingestersSubring, partitionSubrings, pushReq.releaseWriteRequest, pushReq.CleanUp)
+	return d.sendWriteRequestToBackends(ctx, userID, req, ingestersSubring, partitionSubring, topic, pushReq.releaseWriteRequest, pushReq.CleanUp)
 }
 
 // sendWriteRequestToBackends sends the input req data to backends. The backends could be:
 // - Ingesters, when ingestersSubring is not nil
-// - Ingest storage partitions, when partitionSubrings is not empty (one subring per read compartment)
+// - Ingest storage partitions of topic, when partitionSubring is not nil
 //
 // The input cleanup function is guaranteed to be called after all requests to all backends have completed.
 // When ingest storage is the only backend, releaseRequest is called once req has been serialized.
-func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID string, req *mimirpb.WriteRequest, ingestersSubring ring.DoBatchRing, partitionSubrings []*ring.ActivePartitionBatchRing, releaseRequest, cleanup func()) error {
+func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID string, req *mimirpb.WriteRequest, ingestersSubring ring.DoBatchRing, partitionSubring *ring.ActivePartitionBatchRing, topic string, releaseRequest, cleanup func()) error {
 	var (
 		wg            = sync.WaitGroup{}
 		partitionsErr error
@@ -2486,7 +2613,7 @@ func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID s
 	)
 
 	// Ensure at least one ring has been provided.
-	if ingestersSubring == nil && len(partitionSubrings) == 0 {
+	if ingestersSubring == nil && partitionSubring == nil {
 		// It should never happen. If it happens, it's a logic bug.
 		panic("no tenant subring has been provided to sendWriteRequestToBackends()")
 	}
@@ -2542,24 +2669,17 @@ func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID s
 	}
 
 	// Keep it easy if there's only 1 backend to write to.
-	if len(partitionSubrings) == 0 {
+	if partitionSubring == nil {
 		keys, initialMetadataIndex := getSeriesAndMetadataTokens(tenantID, req)
 		return d.sendWriteRequestToIngesters(ctx, ingestersSubring, req, keys, initialMetadataIndex, remoteRequestContext, batchOptions)
 	}
 
 	if ingestersSubring == nil {
-		if d.cfg.Compartments.Enabled {
-			return d.sendWriteRequestToCompartments(ctx, tenantID, partitionSubrings, req, partitionsRequestContext, releaseRequest, batchOptions.Cleanup)
-		}
-
-		// When compartments are disabled, New() guarantees there is exactly one partition ring.
 		keys, initialMetadataIndex := getSeriesAndMetadataTokens(tenantID, req)
-		return d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubrings[0], req, keys, initialMetadataIndex, partitionsRequestContext, releaseRequest, batchOptions.Cleanup)
+		return d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubring, topic, req, keys, initialMetadataIndex, partitionsRequestContext, releaseRequest, batchOptions.Cleanup)
 	}
 
-	// Dual-write to ingesters and partitions. Compartments are never enabled here: config validation
-	// forbids combining compartments with the migration's distributor-send-to-ingesters, so the single
-	// partition ring is used.
+	// Dual-write to ingesters and partitions.
 	cleanupWaitBackends := atomic.NewInt64(2)
 	batchOptions.Cleanup = func() {
 		if cleanupWaitBackends.Dec() == 0 {
@@ -2582,7 +2702,7 @@ func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID s
 		defer wg.Done()
 
 		// The ingester writes still read decoded data, so retain it until both backends finish.
-		partitionsErr = d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubrings[0], req, keys, initialMetadataIndex, partitionsRequestContext, nil, batchOptions.Cleanup)
+		partitionsErr = d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubring, topic, req, keys, initialMetadataIndex, partitionsRequestContext, nil, batchOptions.Cleanup)
 	}()
 
 	// Wait until all backends have done.
@@ -2626,7 +2746,7 @@ func (d *Distributor) sendWriteRequestToIngesters(ctx context.Context, tenantRin
 	return errors.Wrap(err, "send data to ingesters")
 }
 
-func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID string, tenantRing *ring.ActivePartitionBatchRing, req *mimirpb.WriteRequest, keys []uint32, initialMetadataIndex int, remoteRequestContext func() context.Context, releaseRequest, cleanup func()) error {
+func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID string, tenantRing *ring.ActivePartitionBatchRing, topic string, req *mimirpb.WriteRequest, keys []uint32, initialMetadataIndex int, remoteRequestContext func() context.Context, releaseRequest, cleanup func()) error {
 	defer cleanup()
 
 	// Group keys by partition.
@@ -2646,7 +2766,7 @@ func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID
 
 	// Write all partitions in a single ProduceSync call.
 	writeCtx := remoteRequestContext()
-	write, err := d.ingestStorageWriter.Serialize(d.cfg.IngestStorageConfig.KafkaConfig.Topic, tenantID, partitionRequests)
+	write, err := d.ingestStorageWriter.Serialize(topic, tenantID, partitionRequests)
 	if err == nil {
 		if releaseRequest != nil {
 			releaseRequest()
@@ -2658,86 +2778,6 @@ func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID
 
 	// Since data may be written to different backends it may be helpful to clearly identify which backend failed.
 	return errors.Wrap(err, "send data to partitions")
-}
-
-// sendWriteRequestToCompartments shards the write request across read compartments (each with its own
-// partition ring and Kafka topic) and writes each compartment's partitions in a single ProduceSync
-// call. It is used only when compartments are enabled, where the distributor never also writes to
-// ingesters (config validation forbids combining compartments with distributor-send-to-ingesters).
-func (d *Distributor) sendWriteRequestToCompartments(ctx context.Context, tenantID string, partitionSubrings []*ring.ActivePartitionBatchRing, req *mimirpb.WriteRequest, remoteRequestContext func() context.Context, releaseRequest, cleanup func()) error {
-	defer cleanup()
-
-	cts, initialMetadataIndex := getCompartmentTokensForWriteRequest(d.compartmentRouter, tenantID, req)
-
-	// errgroup.WithContext cancels writeCtx as soon as any compartment returns a hard error, so the
-	// remaining compartments stop waiting on their in-flight ProduceSync instead of blocking until the
-	// remote timeout.
-	g, writeCtx := errgroup.WithContext(remoteRequestContext())
-
-	// Every compartment reads the decoded request, so serialize all of them before releasing it.
-	writes := make([]ingest.SerializedWrite, 0, len(cts))
-	for _, ct := range cts {
-		// Group this compartment's keys by partition within its own partition ring.
-		partitionKeys, err := partitionSubrings[ct.compartmentID].GetKeysByPartition(ctx, ct.tokens)
-		if err != nil {
-			return errors.Wrap(err, "send data to partitions")
-		}
-
-		// Build per-partition write requests, remapping the per-compartment token indexes back to
-		// the original WriteRequest indexes.
-		partitionRequests := make([]ingest.PartitionWriteRequest, 0, len(partitionKeys))
-		for _, pk := range partitionKeys {
-			partitionRequests = append(partitionRequests, ingest.PartitionWriteRequest{
-				PartitionID:  pk.PartitionID,
-				WriteRequest: req.ForIndexes(ct.writeRequestIndexes(pk.Indexes), initialMetadataIndex),
-			})
-		}
-
-		write, err := d.ingestStorageWriter.Serialize(ct.topic, tenantID, partitionRequests)
-		if err != nil {
-			return errors.Wrap(wrapPartitionsPushError(err), "send data to partitions")
-		}
-		writes = append(writes, write)
-	}
-	releaseRequest()
-
-	var (
-		softErrsMu sync.Mutex
-		softErrs   []error
-	)
-
-	for _, write := range writes {
-		g.Go(func() error {
-			// Write all partitions of this compartment in a single ProduceSync call to its topic.
-			err := d.ingestStorageWriter.Produce(writeCtx, write)
-			err = wrapPartitionsPushError(err)
-			err = wrapDeadlineExceededPushError(err)
-			if err == nil {
-				return nil
-			}
-
-			// A soft error must not cancel the other compartments, so we return nil to the group and
-			// collect it separately.
-			if isIngestionClientError(err) {
-				softErrsMu.Lock()
-				softErrs = append(softErrs, err)
-				softErrsMu.Unlock()
-				return nil
-			}
-
-			// Returning a hard error cancels writeCtx via the errgroup, unblocking the other compartments.
-			return err
-		})
-	}
-
-	// Hard errors take precedence over soft ones so the client gets a 5xx and retries.
-	if hardErr := g.Wait(); hardErr != nil {
-		return errors.Wrap(hardErr, "send data to partitions")
-	}
-	if len(softErrs) > 0 {
-		return errors.Wrap(stderrors.Join(softErrs...), "send data to partitions")
-	}
-	return nil
 }
 
 // getSeriesAndMetadataTokens returns a slice of tokens for the series and metadata from the request in this specific order.
@@ -2805,15 +2845,6 @@ func (d *Distributor) updateReceivedMetrics(ctx context.Context, pushReq *Reques
 	d.receivedNativeHistogramBuckets.WithLabelValues(userID).Add(float64(receivedHistogramBuckets))
 	d.receivedExemplars.WithLabelValues(userID).Add(float64(receivedExemplars))
 	d.receivedMetadata.WithLabelValues(userID).Add(float64(receivedMetadata))
-
-	// Use the uncompressed body size (original wire bytes).
-	// This properly accounts for different protocols (e.g., RW2, OTLP).
-	reqSize := pushReq.UncompressedBodySize()
-	if reqSize == 0 {
-		// Fallback if unknown.
-		reqSize = req.Size()
-	}
-	d.receivedBytes.WithLabelValues(userID).Add(float64(reqSize))
 }
 
 // forReplicationSets runs f, in parallel, for all ingesters in the input replicationSets.

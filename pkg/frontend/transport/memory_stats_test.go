@@ -20,6 +20,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+
+	"github.com/grafana/mimir/pkg/util/retryafter"
 )
 
 func TestHandler_MemoryTracking(t *testing.T) {
@@ -174,7 +176,10 @@ func TestHandler_MemoryTrackingDisabledByDefault(t *testing.T) {
 }
 
 func TestHandler_MemoryTrackingRequiresQueryStats(t *testing.T) {
-	cfg := HandlerConfig{QueryStatsMemoryTrackingEnabled: true}
+	cfg := HandlerConfig{
+		QueryStatsMemoryTrackingEnabled: true,
+		RetryAfterHeader:                retryafter.Config{MinBackoff: time.Second, MaxBackoff: time.Second},
+	}
 	require.EqualError(t, cfg.Validate(), "-query-frontend.query-stats-memory-tracking-enabled requires -query-frontend.query-stats-enabled")
 
 	cfg.QueryStatsEnabled = true

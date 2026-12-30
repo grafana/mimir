@@ -1035,15 +1035,19 @@ retry_after_header:
   [enabled: <boolean> | default = true]
 
   # (advanced) Minimum duration of the Retry-After HTTP header in responses to
-  # 429/5xx errors. Must be greater than or equal to 1s. Backoff is calculated
-  # as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
-  # direction. RetryAttempt is the value of the Retry-Attempt HTTP header.
+  # 429/5xx errors. Must be a whole number of seconds, greater than or equal to
+  # 1s, and less than or equal to -distributor.retry-after-header.max-backoff.
+  # Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random
+  # jitter of 50% in either direction. RetryAttempt is the value of the
+  # Retry-Attempt HTTP header.
   # CLI flag: -distributor.retry-after-header.min-backoff
   [min_backoff: <duration> | default = 6s]
 
   # (advanced) Maximum duration of the Retry-After HTTP header in responses to
-  # 429/5xx errors. Must be greater than or equal to 1s. Backoff is calculated
-  # as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
+  # 429/5xx errors. Must be a whole number of seconds, greater than or equal to
+  # 1s, and greater than or equal to
+  # -distributor.retry-after-header.min-backoff. Backoff is calculated as
+  # MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
   # direction. RetryAttempt is the value of the Retry-Attempt HTTP header.
   # CLI flag: -distributor.retry-after-header.max-backoff
   [max_backoff: <duration> | default = 1m36s]
@@ -2439,6 +2443,31 @@ The `frontend` block configures the query-frontend.
 # CLI flag: -query-frontend.active-series-write-timeout
 [active_series_write_timeout: <duration> | default = 5m]
 
+retry_after_header:
+  # (experimental) Enables inclusion of the Retry-After header in the response:
+  # true includes it for client retry guidance, false omits it.
+  # CLI flag: -query-frontend.retry-after-header.enabled
+  [enabled: <boolean> | default = false]
+
+  # (experimental) Minimum duration of the Retry-After HTTP header in responses
+  # to 429 errors when the tenant's query-scheduler queue is full. Must be a
+  # whole number of seconds, greater than or equal to 1s, and less than or equal
+  # to -query-frontend.retry-after-header.max-backoff. Backoff is calculated as
+  # MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
+  # direction. RetryAttempt is the value of the Retry-Attempt HTTP header.
+  # CLI flag: -query-frontend.retry-after-header.min-backoff
+  [min_backoff: <duration> | default = 6s]
+
+  # (experimental) Maximum duration of the Retry-After HTTP header in responses
+  # to 429 errors when the tenant's query-scheduler queue is full. Must be a
+  # whole number of seconds, greater than or equal to 1s, and greater than or
+  # equal to -query-frontend.retry-after-header.min-backoff. Backoff is
+  # calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of
+  # 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP
+  # header.
+  # CLI flag: -query-frontend.retry-after-header.max-backoff
+  [max_backoff: <duration> | default = 1m36s]
+
 # Address of the query-scheduler component, in host:port format. The host should
 # resolve to all query-scheduler instances. This option should be set only when
 # query-scheduler component is in use and
@@ -2698,12 +2727,6 @@ The `query_scheduler` block configures the query-scheduler.
 # blast radius when shuffle-sharding is enabled.
 # CLI flag: -query-scheduler.querier-forget-delay
 [querier_forget_delay: <duration> | default = 0s]
-
-# (experimental) Enable the cortex_query_scheduler_queue_max_wait_seconds
-# metric, which reports how long the oldest request still waiting in the queue
-# has been waiting. Disabling it skips the per-tick scan over inflight requests.
-# CLI flag: -query-scheduler.queue-max-wait-metric-enabled
-[queue_max_wait_metric_enabled: <boolean> | default = true]
 
 # (experimental) Enable the cortex_query_scheduler_max_queue_length metric,
 # which reports the per-tenant peak queue length observed since the last scrape.
@@ -6792,6 +6815,11 @@ tsdb:
   # CLI flag: -blocks-storage.tsdb.dir
   [dir: <string> | default = "./tsdb/"]
 
+  # (experimental) Storage engine of the ingesters' per-tenant TSDBs. Supported
+  # value: prometheus.
+  # CLI flag: -blocks-storage.tsdb.engine
+  [engine: <string> | default = "prometheus"]
+
   # TSDB blocks retention before a block is removed. If shipping is enabled, the
   # retention will be relative to the time when the block was uploaded to
   # storage. If shipping is disabled then it's relative to the creation time of
@@ -7601,41 +7629,29 @@ The `memcached` block configures the Memcached-based caching backend. The suppor
 # CLI flag: -<prefix>.memcached.max-idle-connections
 [max_idle_connections: <int> | default = 100]
 
-# (advanced) The maximum number of concurrent asynchronous operations can occur.
+# (advanced) The maximum number of concurrent asynchronous set operations can
+# occur.
 # CLI flag: -<prefix>.memcached.max-async-concurrency
-[max_async_concurrency: <int> | default = 50]
+[max_async_concurrency: <int> | default = 16]
 
-# (advanced) The maximum number of enqueued asynchronous operations allowed.
+# (advanced) The maximum number of batches of multiple items that can be queued.
 # CLI flag: -<prefix>.memcached.max-async-buffer-size
-[max_async_buffer_size: <int> | default = 25000]
+[max_async_buffer_size: <int> | default = 128]
 
-# (experimental) Enable the use of an alternate async queue for writes that
-# batches them for efficiency.
-# CLI flag: -<prefix>.memcached.async-buffer-batch-enabled
-[async_buffer_batch_enabled: <boolean> | default = false]
-
-# (experimental) The maximum number of batches of multiple items that can be
-# queued if the alternate async queue for writes is in use.
-# CLI flag: -<prefix>.memcached.max-queued-batches
-[max_queued_batches: <int> | default = 128]
-
-# (experimental) Number of items within a batch to write to a server in a single
-# network operation if the alternate async queue for writes is in use.
+# (advanced) Number of items within a batch to write to a server in a single
+# network operation.
 # CLI flag: -<prefix>.memcached.max-async-buffer-server-batch-size
-[max_async_buffer_server_batch_size: <int> | default = 64]
+[max_async_buffer_server_batch_size: <int> | default = 32]
 
-# (experimental) Number of items to batch before flushing if the alternate async
-# queue for writes is in use.
+# (advanced) Number of items to batch before flushing.
 # CLI flag: -<prefix>.memcached.max-async-buffer-batch-items
 [max_async_buffer_batch_items: <int> | default = 1024]
 
-# (experimental) Size of items to batch before flushing if the alternate async
-# queue for writes is in use.
+# (advanced) Size of items to batch before flushing.
 # CLI flag: -<prefix>.memcached.max-async-buffer-batch-size
 [max_async_buffer_batch_size: <int> | default = 16777216]
 
-# (experimental) Max age of items to batch before flushing if the alternate
-# async queue for writes is in use.
+# (advanced) Max age of items to batch before flushing.
 # CLI flag: -<prefix>.memcached.max-async-buffer-batch-age
 [max_async_buffer_batch_age: <duration> | default = 1s]
 
@@ -7656,12 +7672,11 @@ The `memcached` block configures the Memcached-based caching backend. The suppor
 # CLI flag: -<prefix>.memcached.max-item-size
 [max_item_size: <int> | default = 1048576]
 
-# (experimental) The number of shards to stripe the free list used for
-# connections in the cache client over. Must be a power of 2. Increasing the
-# number of shards reduces lock contention at the cost of higher or wasted
-# memory.
-# CLI flag: -<prefix>.memcached.free-list-shards
-[free_list_shards: <int> | default = 1]
+# (advanced) The number of stripes to split the free list used for connections
+# in the cache client over. Must be a power of 2. Increasing the number of
+# stripes reduces lock contention at the cost of marginally higher memory.
+# CLI flag: -<prefix>.memcached.free-list-stripes
+[free_list_stripes: <int> | default = 16]
 
 # (advanced) Enable connecting to Memcached with TLS.
 # CLI flag: -<prefix>.memcached.tls-enabled

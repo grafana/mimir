@@ -146,13 +146,13 @@ var testCasesPropagateMatchersWithData = map[string]string{
 	`label_replace(up{foo="bar"}, "zoo", "$1", "faf", "(.*)") + label_replace(down{baz="fob"}, "zoo", "$1", "faf", "(.*)")`: `label_replace(up{foo="bar"}, "zoo", "$1", "faf", "(.*)") + label_replace(down{baz="fob"}, "zoo", "$1", "faf", "(.*)")`,
 	`info(up{foo="bar"}) + info(down{baz="fob"})`: `info(up{foo="bar"}) + info(down{baz="fob"})`,
 
-	// sort_by_label() and sort_by_label_desc() keep all labels and give the same order to the series that are left, so matchers propagate through them.
+	// Sorting functions keep all labels, so matchers propagate through them.
 	`sort_by_label(up{foo="bar"}, "boo") + sort_by_label_desc(down{baz="fob"}, "faf")`: `sort_by_label(up{foo="bar", baz="fob"}, "boo") + sort_by_label_desc(down{baz="fob", foo="bar"}, "faf")`,
 	`sort_by_label(up{foo="bar"} * down, "boo") / left`:                                `sort_by_label(up{foo="bar"} * down{foo="bar"}, "boo") / left{foo="bar"}`,
 	`up{foo="bar"} + (sort_by_label(left, "boo") * on() group_left() threshold)`:       `up{foo="bar"} + (sort_by_label(left{foo="bar"}, "boo") * on() group_left() threshold)`,
-	// sort() and sort_desc() can give a different order to series with equal values when the input changes, so matchers don't propagate through them.
-	`sort(up{foo="bar"}) + sort_desc(down{baz="fob"})`: `sort(up{foo="bar"}) + sort_desc(down{baz="fob"})`,
-	`sort(up{foo="bar"} * down) / left`:                `sort(up{foo="bar"} * down{foo="bar"}) / left`,
+	`sort(up{foo="bar"}) + sort_desc(down{baz="fob"})`:                                 `sort(up{foo="bar", baz="fob"}) + sort_desc(down{baz="fob", foo="bar"})`,
+	`sort(up{foo="bar"} * down) / left`:                                                `sort(up{foo="bar"} * down{foo="bar"}) / left{foo="bar"}`,
+	`up{foo="bar"} + (sort(left) * on() group_left() threshold)`:                       `up{foo="bar"} + (sort(left{foo="bar"}) * on() group_left() threshold)`,
 
 	// Ensure matchers are propagated across different kinds of nested expressions.
 
@@ -208,6 +208,33 @@ var testCasesPropagateMatchersWithData = map[string]string{
 	`(up{foo="bar"} unless on(baz) down) + left`:            `(up{foo="bar"} unless on(baz) down) + left{foo="bar"}`,
 	`(up unless on(baz) down{foo="bar"}) + left`:            `(up unless on(baz) down{foo="bar"}) + left`,
 	`(up{foo="bar"} * on(baz) down) + left`:                 `(up{foo="bar"} * on(baz) down) + left`,
+	// Functions and aggregations that remove or set a label. A matcher on such a label must not propagate into the input of
+	// the function or aggregation, as the input series don't have the value of the label in the result, and the matchers
+	// of the input on this label must not propagate outwards, as they don't hold for the result. Matchers on other labels
+	// still propagate in both directions.
+	// histogram_quantile, histogram_fraction and histogram_quantiles remove the le label.
+	`histogram_quantile(0.1, req_bucket) * cap{job="a", le!="0.5"}`:                   `histogram_quantile(0.1, req_bucket{job="a"}) * cap{job="a", le!="0.5"}`,
+	`cap{job="a", le!="0.5"} * on(job, le) histogram_quantile(0.1, req_bucket)`:       `cap{job="a", le!="0.5"} * on(job, le) histogram_quantile(0.1, req_bucket{job="a"})`,
+	`histogram_quantile(0.1, req_bucket{job="a", le=~".+"}) * cap`:                    `histogram_quantile(0.1, req_bucket{job="a", le=~".+"}) * cap{job="a"}`,
+	`histogram_fraction(0, 0.5, req_bucket) * cap{job="a", le!="0.5"}`:                `histogram_fraction(0, 0.5, req_bucket{job="a"}) * cap{job="a", le!="0.5"}`,
+	`histogram_quantiles(req_bucket, "q", 0.1) * on(job, le) cap{job="a", le!="0.5"}`: `histogram_quantiles(req_bucket{job="a"}, "q", 0.1) * on(job, le) cap{job="a", le!="0.5"}`,
+	// histogram_quantiles also sets its destination label.
+	`histogram_quantiles(req_bucket, "q", 0.5) * on(job, q) quantile{job="a", q="0.5"}`: `histogram_quantiles(req_bucket{job="a"}, "q", 0.5) * on(job, q) quantile{job="a", q="0.5"}`,
+	`quantile{job="a", q="0.5"} / on(job, q) histogram_quantiles(req_bucket, "q", 0.5)`: `quantile{job="a", q="0.5"} / on(job, q) histogram_quantiles(req_bucket{job="a"}, "q", 0.5)`,
+	`histogram_quantiles(req_bucket{job="a", q=""}, "q", 0.5) * on(job, q) quantile`:    `histogram_quantiles(req_bucket{job="a", q=""}, "q", 0.5) * on(job, q) quantile{job="a"}`,
+	// count_values sets its label to the sample value.
+	`count_values without (instance) ("value", pods) * on(job, value) val{job="a", value="1"}`: `count_values without (instance) ("value", pods{job="a"}) * on(job, value) val{job="a", value="1"}`,
+	`val{job="a", value="1"} * on(job, value) count_values without (instance) ("value", pods)`: `val{job="a", value="1"} * on(job, value) count_values without (instance) ("value", pods{job="a"})`,
+	`count_values without (instance) ("value", pods{job="a", value=""}) * on(job, value) val`:  `count_values without (instance) ("value", pods{job="a", value=""}) * on(job, value) val{job="a"}`,
+	// Matchers on labels that the functions and aggregations keep propagate in both directions.
+	`histogram_quantile(0.1, req_bucket) * cap{job="a"}`:                            `histogram_quantile(0.1, req_bucket{job="a"}) * cap{job="a"}`,
+	`histogram_quantile(0.1, req_bucket{job="a"}) * cap`:                            `histogram_quantile(0.1, req_bucket{job="a"}) * cap{job="a"}`,
+	`histogram_fraction(0, 0.5, req_bucket) * cap{job="a"}`:                         `histogram_fraction(0, 0.5, req_bucket{job="a"}) * cap{job="a"}`,
+	`histogram_fraction(0, 0.5, req_bucket{job="a"}) * cap`:                         `histogram_fraction(0, 0.5, req_bucket{job="a"}) * cap{job="a"}`,
+	`histogram_quantiles(req_bucket, "q", 0.5) * on(job, q) quantile{job="a"}`:      `histogram_quantiles(req_bucket{job="a"}, "q", 0.5) * on(job, q) quantile{job="a"}`,
+	`histogram_quantiles(req_bucket{job="a"}, "q", 0.5) * on(job, q) quantile`:      `histogram_quantiles(req_bucket{job="a"}, "q", 0.5) * on(job, q) quantile{job="a"}`,
+	`count_values without (instance) ("value", pods) * on(job, value) val{job="a"}`: `count_values without (instance) ("value", pods{job="a"}) * on(job, value) val{job="a"}`,
+	`count_values without (instance) ("value", pods{job="a"}) * on(job, value) val`: `count_values without (instance) ("value", pods{job="a"}) * on(job, value) val{job="a"}`,
 }
 
 // These test cases are only used in TestPropagateMatchers, so the metrics and labels can be freely chosen independently of the data loaded in TestPropagateMatchersWithData. Running them in TestPropagateMatchersWithData would be pointless as the results would be empty anyway.
@@ -289,6 +316,50 @@ func TestPropagateMatchers(t *testing.T) {
 	}
 }
 
+// TestPropagateMatchersWithInvalidArguments tests that the pass returns an error for arguments that the parser doesn't
+// allow, so these expressions can only come from code that builds or changes an expression.
+func TestPropagateMatchersWithInvalidArguments(t *testing.T) {
+	testCases := map[string]struct {
+		query       string
+		change      func(expr *parser.BinaryExpr)
+		expectedErr string
+	}{
+		"count_values with a parameter that isn't a string literal": {
+			query: `count_values("value", foo) + bar`,
+			change: func(expr *parser.BinaryExpr) {
+				expr.LHS.(*parser.AggregateExpr).Param = &parser.NumberLiteral{Val: 1}
+			},
+			expectedErr: "expected a string literal parameter for count_values, got 1",
+		},
+		"histogram_quantiles with fewer than 2 arguments": {
+			query: `histogram_quantiles(foo, "quantile", 0.5) + bar`,
+			change: func(expr *parser.BinaryExpr) {
+				call := expr.LHS.(*parser.Call)
+				call.Args = call.Args[:1]
+			},
+			expectedErr: "expected at least 2 arguments for histogram_quantiles, got 1",
+		},
+		"histogram_quantiles with a destination label that isn't a string literal": {
+			query: `histogram_quantiles(foo, "quantile", 0.5) + bar`,
+			change: func(expr *parser.BinaryExpr) {
+				expr.LHS.(*parser.Call).Args[1] = &parser.NumberLiteral{Val: 1}
+			},
+			expectedErr: "expected a string literal destination label for histogram_quantiles, got 1",
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			expr, err := promqlext.NewPromQLParser().ParseExpr(testCase.query)
+			require.NoError(t, err)
+			testCase.change(expr.(*parser.BinaryExpr))
+
+			_, err = ast.NewPropagateMatchers(prometheus.NewPedanticRegistry()).Apply(context.Background(), expr, nil)
+			require.EqualError(t, err, testCase.expectedErr)
+		})
+	}
+}
+
 func checkPropagateMatchersMetrics(t *testing.T, g prometheus.Gatherer, expectedTotal, expectedChanged int) {
 	const metricNameTotal = "cortex_mimir_query_engine_propagate_matchers_attempted_total"
 	const metricNameChanged = "cortex_mimir_query_engine_propagate_matchers_rewritten_total"
@@ -315,6 +386,21 @@ func TestPropagateMatchersWithData(t *testing.T) {
 			left{foo="bar2",baz="fob2",boo="far2",faf="bob2"} 0+7x<num samples>
 			right{foo="bar2",baz="fob2",boo="far2",faf="bob2"} 0+8x<num samples>
 			threshold 0+9x<num samples>
+			req_bucket{job="a", le="0.5"} 1+0x<num samples>
+			req_bucket{job="a", le="1"} 4+0x<num samples>
+			req_bucket{job="a", le="+Inf"} 5+0x<num samples>
+			req_bucket{job="b", le="0.5"} 2+0x<num samples>
+			req_bucket{job="b", le="1"} 3+0x<num samples>
+			req_bucket{job="b", le="+Inf"} 4+0x<num samples>
+			cap{job="a"} 1+0x<num samples>
+			cap{job="b"} 2+0x<num samples>
+			quantile{job="a", q="0.5"} 1+0x<num samples>
+			quantile{job="b", q="0.5"} 2+0x<num samples>
+			pods{job="a", instance="i1"} 1+0x<num samples>
+			pods{job="a", instance="i2"} 2+0x<num samples>
+			pods{job="b", instance="i1"} 1+0x<num samples>
+			val{job="a", value="1"} 1+0x<num samples>
+			val{job="b", value="1"} 2+0x<num samples>
 	`, testCasesPropagateMatchersWithData)
 }
 
@@ -355,8 +441,10 @@ func TestFunctionsForVectorSelectorArgumentIndex(t *testing.T) {
 }
 
 // TestPropagateMatchersWithEqualValues tests that the rewritten query produces the same results as the original one on
-// data where many series have the same value, so that functions that sort by value have to order series with equal
-// values. Each query runs on both engines, and the results of each engine must not change when matchers propagate.
+// data where many series have the same value, for queries where the order of series with equal values can't change
+// the result. Each query runs on both engines, and the results of each engine must not change when matchers propagate.
+// sort() and sort_desc() don't guarantee an order for series with equal values, so queries such as
+// limitk(3, sort(left) * right) can keep different series when matchers propagate. This test doesn't include them.
 func TestPropagateMatchersWithEqualValues(t *testing.T) {
 	// Go's sort uses insertion sort, which is stable, for 12 or fewer elements, so the data needs more series than that.
 	queryable := promqltest.LoadedStorage(t, `
@@ -405,16 +493,6 @@ func TestPropagateMatchersWithEqualValues(t *testing.T) {
 		// ordered is true if the order of the results is part of the result, as the query is sorted.
 		ordered bool
 	}{
-		"limitk with sort on the left side": {
-			// limitk keeps the first series in the order of its input, and the binary operation returns series in the order of its left side.
-			query: `limitk(3, sort(left) * on(i, env) right{env="x"})`,
-		},
-		"limitk with sort_desc on the left side": {
-			query: `limitk(3, sort_desc(left) * on(i, env) right{env="x"})`,
-		},
-		"limitk with sort on the right side": {
-			query: `limitk(3, right{env="x"} * on(i, env) sort(left))`,
-		},
 		"limitk with sort_by_label on the left side": {
 			// sort_by_label compares the full label set when the given labels are equal, so no two series are equal.
 			query: `limitk(3, sort_by_label(left, "env") * on(i, env) right{env="x"})`,
@@ -422,19 +500,16 @@ func TestPropagateMatchersWithEqualValues(t *testing.T) {
 		"limitk with sort_by_label_desc on the left side": {
 			query: `limitk(3, sort_by_label_desc(left, "env") * on(i, env) right{env="x"})`,
 		},
+		"sort_by_label of a binary operation with sort_by_label on the left side": {
+			query:   `sort_by_label(sort_by_label(left, "env") * on(i, env) right{env="x"}, "env")`,
+			ordered: true,
+		},
 		"limit_ratio with sort on the left side": {
 			// limit_ratio selects each series from a hash of its own labels, so the order of its input doesn't matter.
 			query: `limit_ratio(0.5, sort(left) * on(i, env) right{env="x"})`,
 		},
 		"limit_ratio with sort_desc on the left side": {
 			query: `limit_ratio(0.5, sort_desc(left) * on(i, env) right{env="x"})`,
-		},
-		"topk with sort on the left side": {
-			query: `topk(3, sort(left) * on(i, env) right{env="x"})`,
-		},
-		"sort of a binary operation with sort on the left side": {
-			query:   `sort(sort(left) * on(i, env) right{env="x"})`,
-			ordered: true,
 		},
 	}
 

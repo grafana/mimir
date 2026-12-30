@@ -9,6 +9,11 @@ local jsonpath = import 'github.com/jsonnet-libs/xtd/jsonpath.libsonnet';
     compartments_read_count: 1,
     compartments_write_count: 1,
 
+    // Number of write compartments whose Kafka cluster the consumers (ingesters, block-builders,
+    // block-builder-schedulers, query-frontends) read. To add a write compartment, first increase this
+    // setting and wait until every consumer runs with it, then increase compartments_write_count.
+    compartments_write_consumers_count: self.compartments_write_count,
+
     // Kafka topic produced/consumed per read compartment. Must contain the '<read-compartment-id>'
     // placeholder, which Mimir replaces with the read compartment index at runtime.
     compartments_ingest_storage_kafka_topic: 'ingest-rc-<read-compartment-id>',
@@ -27,6 +32,8 @@ local jsonpath = import 'github.com/jsonnet-libs/xtd/jsonpath.libsonnet';
 
   assert $._config.compartments_read_count >= 1 : 'compartments_read_count must be >= 1',
   assert $._config.compartments_write_count >= 1 : 'compartments_write_count must be >= 1',
+  assert $._config.compartments_write_consumers_count >= $._config.compartments_write_count
+         : 'compartments_write_consumers_count must be >= compartments_write_count',
 
   assert !$._config.compartments_enabled || $._config.ruler_remote_evaluation_enabled
          : 'compartments require ruler remote rule evaluation (ruler_remote_evaluation_enabled)',
@@ -53,7 +60,7 @@ local jsonpath = import 'github.com/jsonnet-libs/xtd/jsonpath.libsonnet';
   mimirCompartmentsCommonArgs:: {
     'compartments.enabled': true,
     'compartments.read.num-compartments': $._config.compartments_read_count,
-    'compartments.write.num-compartments': $._config.compartments_write_count,
+    'compartments.write.num-compartments': $._config.compartments_write_consumers_count,
     'ingest-storage.kafka.topic': $._config.compartments_ingest_storage_kafka_topic,
   },
 

@@ -6,12 +6,20 @@ to a partition within that compartment.
 ## Two-level sharding
 
 1. **To a read compartment, by metric name.** Each series (and each metadata item) is assigned to a read
-   compartment by hashing the tenant and the metric name:
+   compartment by hashing the tenant and the routing metric name:
 
    ```
-   slot             = mix32(hash(user_id, metric_name)) >> 16
+   routing_name     = strip_classic_histogram_suffix(metric_name)
+   slot             = mix32(hash(user_id, routing_name)) >> 16
    read_compartment = slot_table[slot]
    ```
+
+   Before hashing, a trailing `_bucket`, `_sum`, or `_count` suffix is removed when a non-empty base
+   name remains. This sends all series of a classic histogram (`<name>_bucket`, `<name>_sum`, and
+   `<name>_count`), along with its base name `<name>` (metadata and any native histogram of the same
+   name), to the same read compartment. Because routing only inspects the metric name, other metrics
+   ending in those suffixes (such as a summary's `_sum` and `_count` series) also route with their
+   base name.
 
    The slot table has 65536 slots and is built from the number of read compartments. Each compartment
    owns its fair share of slots. Adding one compartment moves only the slots of its fair share, and
@@ -76,6 +84,17 @@ read compartments of all the compartment epochs of that period.
 
 Every distributor and querier must load the same compartment epochs. Each component exports a hash of
 the compartment epochs that it loaded, so that a difference is visible.
+
+## Tenant shard size
+
+The tenant shard size is applied in its entirety to each read compartment's ring (partitions, store-gateways
+and compactors), clamped to the ring's size. It isn't divided across the compartments, and `0` means the
+whole ring. So a tenant uses up to the shard size in every compartment it has series in, and at least one
+partition in each of them.
+
+Adding a read compartment doesn't change the existing shards. Changing the shard size follows the usual
+procedure: increasing is safe, and decreasing means lowering the write shard size, waiting for the TSDB
+retention, and then lowering the read shard size.
 
 ## Why the metric name is the segmentation label
 

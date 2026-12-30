@@ -544,11 +544,11 @@ func TestStreamBucketSearchResultsBatching(t *testing.T) {
 	assert.Nil(t, sent[2].ResponseHints, "response_hints must NOT ride on the trailer batch")
 }
 
-// TestStreamBucketSearchResultsHeaderOnlyWhenNoResults asserts the SG still
-// emits the header batch when the iterator produces zero results — the
-// querier's consistency check needs the header even from SGs that found
-// nothing for the requested blocks (so those blocks are correctly classified
-// as queried-but-empty rather than still-missing).
+// TestStreamBucketSearchResultsHeaderOnlyWhenNoResults asserts the
+// store-gateway still emits the header batch when the iterator produces zero
+// results — the querier's consistency check needs the header even from
+// store-gateways that found nothing for the requested blocks (so those blocks
+// are correctly classified as queried-but-empty rather than still-missing).
 func TestStreamBucketSearchResultsHeaderOnlyWhenNoResults(t *testing.T) {
 	rs := storage.NewSearchResultSetFromSlice(nil, nil)
 	var sent []*storepb.SearchResultBatch
@@ -567,10 +567,10 @@ func TestStreamBucketSearchResultsHeaderOnlyWhenNoResults(t *testing.T) {
 	assert.Empty(t, sent[0].Warnings)
 }
 
-// TestStreamBucketSearchResultsHeaderWhenNoQueriedBlocks asserts the SG
-// always sends the header batch even when no blocks were queried — the
-// querier-side header read would otherwise block waiting for a message that
-// never arrives.
+// TestStreamBucketSearchResultsHeaderWhenNoQueriedBlocks asserts the
+// store-gateway always sends the header batch even when no blocks were
+// queried — the querier-side header read would otherwise block waiting for a
+// message that never arrives.
 func TestStreamBucketSearchResultsHeaderWhenNoQueriedBlocks(t *testing.T) {
 	rs := storage.NewSearchResultSetFromSlice(nil, nil)
 	var sent []*storepb.SearchResultBatch

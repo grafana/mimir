@@ -301,7 +301,10 @@ func MetricsQueryFunc(qf rules.QueryFunc, userID string, queries, failedQueries 
 			//
 			// All errors will still be counted towards "evaluation failures" metrics and logged by Prometheus Ruler,
 			// but we only want internal errors here.
-			if isStorageError(origErr) {
+			//
+			// An ingester "too busy" rejection is translated to a timeout, but it is still a server-side failure, and
+			// it is counted as one when the remote querier is used, so we count it here too.
+			if isStorageError(origErr) || mimirpb.IsTooBusyError(origErr) {
 				failedQueries.WithLabelValues(userID, failureReason).Inc()
 			}
 

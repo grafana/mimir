@@ -4,6 +4,7 @@ package otlpappender
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/prometheus/common/model"
@@ -37,6 +38,11 @@ func appendHistogram(t *testing.T, ca *MimirAppender, ls labels.Labels, meta met
 		Exemplars:        es,
 	})
 	require.NoError(t, err)
+}
+
+func histogramWithStartTimestamp(h mimirpb.Histogram, st int64) mimirpb.Histogram {
+	h.StartTimestamp = st
+	return h
 }
 
 func TestMimirAppender(t *testing.T) {
@@ -73,7 +79,7 @@ func TestMimirAppender(t *testing.T) {
 					TimeSeries: &mimirpb.TimeSeries{
 						Labels: []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "spam"}, {Name: "a", Value: "ham"}},
 						Samples: []mimirpb.Sample{
-							{TimestampMs: 2000, Value: 42.0},
+							{TimestampMs: 2000, Value: 42.0, StartTimestamp: 1000},
 						},
 						CreatedTimestamp: 1000,
 						Exemplars: []mimirpb.Exemplar{
@@ -116,8 +122,8 @@ func TestMimirAppender(t *testing.T) {
 					TimeSeries: &mimirpb.TimeSeries{
 						Labels: []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "spam"}, {Name: "a", Value: "ham"}},
 						Samples: []mimirpb.Sample{
-							{TimestampMs: 2000, Value: 42.0},
-							{TimestampMs: 3000, Value: 52.0},
+							{TimestampMs: 2000, Value: 42.0, StartTimestamp: 1000},
+							{TimestampMs: 3000, Value: 52.0, StartTimestamp: 1000},
 						},
 						CreatedTimestamp: 1000,
 						Exemplars: []mimirpb.Exemplar{
@@ -165,7 +171,7 @@ func TestMimirAppender(t *testing.T) {
 					TimeSeries: &mimirpb.TimeSeries{
 						Labels: []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "spam"}, {Name: "a", Value: "ham"}},
 						Samples: []mimirpb.Sample{
-							{TimestampMs: 2000, Value: 42.0},
+							{TimestampMs: 2000, Value: 42.0, StartTimestamp: 1000},
 						},
 						CreatedTimestamp: 1000,
 						Exemplars: []mimirpb.Exemplar{
@@ -181,7 +187,7 @@ func TestMimirAppender(t *testing.T) {
 					TimeSeries: &mimirpb.TimeSeries{
 						Labels: []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "spam"}, {Name: "a", Value: "cheese"}},
 						Samples: []mimirpb.Sample{
-							{TimestampMs: 3000, Value: 52.0},
+							{TimestampMs: 3000, Value: 52.0, StartTimestamp: 1000},
 						},
 						CreatedTimestamp: 1000,
 						Exemplars: []mimirpb.Exemplar{
@@ -224,7 +230,7 @@ func TestMimirAppender(t *testing.T) {
 					TimeSeries: &mimirpb.TimeSeries{
 						Labels: []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "spam"}, {Name: "a", Value: "ham"}},
 						Samples: []mimirpb.Sample{
-							{TimestampMs: 2000, Value: 42.0},
+							{TimestampMs: 2000, Value: 42.0, StartTimestamp: 1000},
 						},
 						CreatedTimestamp: 1000,
 						Exemplars: []mimirpb.Exemplar{
@@ -240,7 +246,7 @@ func TestMimirAppender(t *testing.T) {
 					TimeSeries: &mimirpb.TimeSeries{
 						Labels: []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "spam"}, {Name: "a", Value: "ham"}},
 						Samples: []mimirpb.Sample{
-							{TimestampMs: 3000, Value: 52.0},
+							{TimestampMs: 3000, Value: 52.0, StartTimestamp: 2400},
 						},
 						CreatedTimestamp: 2400,
 						Exemplars: []mimirpb.Exemplar{
@@ -356,7 +362,7 @@ func TestMimirAppender(t *testing.T) {
 					TimeSeries: &mimirpb.TimeSeries{
 						Labels: []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "spam"}, {Name: "a", Value: "ham"}},
 						Samples: []mimirpb.Sample{
-							{TimestampMs: defaultIntervalForStartTimestamps - 2000, Value: 42.0},
+							{TimestampMs: defaultIntervalForStartTimestamps - 2000, Value: 42.0, StartTimestamp: 1000},
 							{TimestampMs: defaultIntervalForStartTimestamps + 3000, Value: 52.0},
 						},
 						CreatedTimestamp: 1000,
@@ -399,7 +405,7 @@ func TestMimirAppender(t *testing.T) {
 					TimeSeries: &mimirpb.TimeSeries{
 						Labels: []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "spam"}, {Name: "a", Value: "ham"}},
 						Histograms: []mimirpb.Histogram{
-							mimirpb.FromHistogramToHistogramProto(2000, test.GenerateTestHistogram(1)),
+							histogramWithStartTimestamp(mimirpb.FromHistogramToHistogramProto(2000, test.GenerateTestHistogram(1)), 1000),
 						},
 						CreatedTimestamp: 1000,
 						Exemplars: []mimirpb.Exemplar{
@@ -442,10 +448,10 @@ func TestMimirAppender(t *testing.T) {
 					TimeSeries: &mimirpb.TimeSeries{
 						Labels: []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "spam_count"}, {Name: "a", Value: "ham"}},
 						Samples: []mimirpb.Sample{
-							{TimestampMs: 2000, Value: 42.0},
+							{TimestampMs: 2000, Value: 42.0, StartTimestamp: 1000},
 						},
 						Histograms: []mimirpb.Histogram{
-							mimirpb.FromHistogramToHistogramProto(3000, test.GenerateTestHistogram(2)),
+							histogramWithStartTimestamp(mimirpb.FromHistogramToHistogramProto(3000, test.GenerateTestHistogram(2)), 1000),
 						},
 						CreatedTimestamp: 1000,
 						Exemplars: []mimirpb.Exemplar{
@@ -555,8 +561,17 @@ func TestMimirAppender(t *testing.T) {
 						} else if tc.expectTimeseries != nil {
 							expectedTimeseries = make([]mimirpb.PreallocTimeseries, len(tc.expectTimeseries))
 							for i, ts := range tc.expectTimeseries {
-								innerTs := *ts.TimeSeries    // Shallow copy to modify CreatedTimestamp.
-								innerTs.CreatedTimestamp = 0 // Set CreatedTimestamp to 0 if the feature is disabled.
+								// Clear the created and start timestamps if the feature is disabled.
+								innerTs := *ts.TimeSeries
+								innerTs.CreatedTimestamp = 0
+								innerTs.Samples = slices.Clone(innerTs.Samples)
+								for j := range innerTs.Samples {
+									innerTs.Samples[j].StartTimestamp = 0
+								}
+								innerTs.Histograms = slices.Clone(innerTs.Histograms)
+								for j := range innerTs.Histograms {
+									innerTs.Histograms[j].StartTimestamp = 0
+								}
 								expectedTimeseries[i].TimeSeries = &innerTs
 							}
 						}

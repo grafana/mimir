@@ -65,13 +65,19 @@ func (c *MimirAppender) Append(_ storage.SeriesRef, ls labels.Labels, ct, t int6
 		c.createNewSeries(&idx, collisionIdx, hash, ls, ct)
 	}
 
+	// The start timestamp is written both per sample and per series (in createNewSeries),
+	// so that ingesters that only read the per-series created timestamp keep working during a rollout.
 	switch {
 	case fh != nil:
-		c.series[idx.idx].Histograms = append(c.series[idx.idx].Histograms, mimirpb.FromFloatHistogramToHistogramProto(t, fh))
+		hp := mimirpb.FromFloatHistogramToHistogramProto(t, fh)
+		hp.StartTimestamp = ct
+		c.series[idx.idx].Histograms = append(c.series[idx.idx].Histograms, hp)
 	case h != nil:
-		c.series[idx.idx].Histograms = append(c.series[idx.idx].Histograms, mimirpb.FromHistogramToHistogramProto(t, h))
+		hp := mimirpb.FromHistogramToHistogramProto(t, h)
+		hp.StartTimestamp = ct
+		c.series[idx.idx].Histograms = append(c.series[idx.idx].Histograms, hp)
 	default:
-		c.series[idx.idx].Samples = append(c.series[idx.idx].Samples, mimirpb.Sample{TimestampMs: t, Value: v})
+		c.series[idx.idx].Samples = append(c.series[idx.idx].Samples, mimirpb.Sample{TimestampMs: t, Value: v, StartTimestamp: ct})
 	}
 	c.appendExemplars(idx.idx, opts.Exemplars)
 	c.appendMetadata(opts.MetricFamilyName, opts.Metadata)
