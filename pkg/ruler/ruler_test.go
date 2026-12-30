@@ -8,6 +8,7 @@ package ruler
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3295,5 +3296,257 @@ func TestConfig_Validate(t *testing.T) {
 		limits := validation.MockDefaultLimits()
 
 		require.NoError(t, cfg.Validate(*limits))
+	})
+}
+
+// TestRuler_GetRules_PaginationWalk walks all pages of GetRules using the returned next token and
+// verifies that every rule group is returned exactly once, in order, and that the walk terminates.
+//
+// It covers namespaces where one name is a prefix of another and the longer one continues with a
+// character that sorts before '/' (e.g. "team" and "team-dev"). Groups are sorted by
+// (namespace, group) but the next token is "namespace/group", so comparing tokens as plain strings
+// made the walk restart at the same page forever.
+func TestRuler_GetRules_PaginationWalk(t *testing.T) {
+	type nsGroup struct{ namespace, group string }
+
+	testCases := map[string]struct {
+		groups []nsGroup
+		// pageSize defaults to 2 if not set.
+		pageSize int32
+	}{
+		"namespace that is a prefix of another namespace": {
+			groups: []nsGroup{
+				{"team", "a"}, {"team", "b"}, {"team", "c"},
+				{"team-dev", "a"}, {"team-dev", "b"}, {"team-dev", "c"},
+				{"zone", "a"},
+			},
+		},
+		"namespace prefix followed by other characters sorting before slash": {
+			groups: []nsGroup{
+				{"ns", "a"}, {"ns", "b"},
+				{"ns 1", "a"}, {"ns 1", "b"},
+				{"ns.1", "a"}, {"ns.1", "b"},
+				{"ns0", "a"}, {"ns0", "b"},
+			},
+		},
+		"slash in group names sharing a prefix": {
+			groups: []nsGroup{
+				{"n", "b/1"}, {"n", "b/2"}, {"n", "b/3"}, {"n", "c"},
+			},
+		},
+		// Namespaces are stored escaped, which can change their relative order: "a b" is stored as "a%20b" and
+		// "\u00e9" as "%C3%A9", so the order of the stored names differs from the order of the namespaces.
+		"escaped namespaces ordered differently than their decoded names": {
+			pageSize: 1,
+			groups: []nsGroup{
+				{"a b", "g"}, {"a!", "g"}, {"a$", "g"},
+			},
+		},
+		"non-ASCII namespace ordered differently than its escaped name": {
+			pageSize: 1,
+			groups: []nsGroup{
+				{"z", "g"}, {"zz", "g"}, {"\u00e9", "g"},
+			},
+		},
+		"namespaces containing slashes": {
+			pageSize: 1,
+			groups: []nsGroup{
+				{"team-a", "g"}, {"team a", "g"}, {"team/x", "g"}, {"team/x/y", "g"}, {"team/x-dev", "g"},
+			},
+		},
+		"namespaces containing percent signs": {
+			pageSize: 1,
+			groups: []nsGroup{
+				{"100%", "g"}, {"100%25", "g"}, {"a%2Fb", "g"}, {"a/b", "g"}, {"a%252Fb", "g"},
+			},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			const userID = "user1"
+
+			var descs rulespb.RuleGroupList
+			for _, g := range tc.groups {
+				descs = append(descs, &rulespb.RuleGroupDesc{
+					User:      userID,
+					Namespace: g.namespace,
+					Name:      g.group,
+					Rules:     []*rulespb.RuleDesc{createRecordingRule("UP_RULE", "up")},
+					Interval:  10 * time.Second,
+				})
+			}
+
+			// Expected order is the order GetRules sorts by: namespace, then group name.
+			expected := make([]nsGroup, len(tc.groups))
+			copy(expected, tc.groups)
+			slices.SortFunc(expected, func(a, b nsGroup) int {
+				if c := strings.Compare(a.namespace, b.namespace); c != 0 {
+					return c
+				}
+				return strings.Compare(a.group, b.group)
+			})
+
+			cfg := defaultRulerConfig(t)
+			rulerAddrMap := map[string]*Ruler{}
+			r := prepareRuler(t, cfg, newMockRuleStore(map[string]rulespb.RuleGroupList{userID: descs}),
+				withStart(), withRulerAddrMap(rulerAddrMap), withRulerAddrAutomaticMapping())
+
+			ctx := user.InjectOrgID(t.Context(), userID)
+
+			// Rules are synced asynchronously, wait until all groups are loaded.
+			test.Poll(t, 5*time.Second, len(tc.groups), func() interface{} {
+				rls, _, err := r.GetRules(ctx, RulesRequest{Filter: AnyRule})
+				if err != nil {
+					return -1
+				}
+				return len(rls.Groups)
+			})
+
+			pageSize := tc.pageSize
+			if pageSize == 0 {
+				pageSize = 2
+			}
+			maxPages := len(tc.groups) + 1 // A correct walk needs at most ceil(n/pageSize) pages.
+
+			var got []nsGroup
+			token := ""
+			for page := 0; ; page++ {
+				require.Less(t, page, maxPages, "pagination did not terminate, collected so far: %v", got)
+
+				rls, next, err := r.GetRules(ctx, RulesRequest{Filter: AnyRule, MaxGroups: pageSize, NextToken: token})
+				require.NoError(t, err)
+				for _, g := range rls.Groups {
+					got = append(got, nsGroup{g.Group.Namespace, g.Group.Name})
+				}
+
+				if next == "" {
+					break
+				}
+				require.NotEqual(t, token, next, "next token did not advance")
+				token = next
+			}
+
+			require.Equal(t, expected, got)
+		})
+	}
+}
+
+// TestRuler_GetRules_PaginationTokenPosition verifies which groups are returned for a given pagination token.
+// In production most rulers receive tokens pointing at groups they don't hold (the group belongs to another ruler or was
+// deleted since the previous page), so the token must be treated as a position in the (namespace, group) order.
+func TestRuler_GetRules_PaginationTokenPosition(t *testing.T) {
+	const userID = "user1"
+
+	var descs rulespb.RuleGroupList
+	for _, g := range [][2]string{{"a", "z"}, {"b", "a"}, {"b", "c"}, {"c", "a"}} {
+		descs = append(descs, &rulespb.RuleGroupDesc{
+			User:      userID,
+			Namespace: g[0],
+			Name:      g[1],
+			Rules:     []*rulespb.RuleDesc{createRecordingRule("UP_RULE", "up")},
+			Interval:  10 * time.Second,
+		})
+	}
+
+	r := prepareRuler(t, defaultRulerConfig(t), newMockRuleStore(map[string]rulespb.RuleGroupList{userID: descs}),
+		withStart(), withRulerAddrMap(map[string]*Ruler{}), withRulerAddrAutomaticMapping())
+	ctx := user.InjectOrgID(t.Context(), userID)
+
+	// Rules are synced asynchronously, wait until all groups are loaded.
+	test.Poll(t, 5*time.Second, len(descs), func() interface{} {
+		rls, _, err := r.GetRules(ctx, RulesRequest{Filter: AnyRule})
+		if err != nil {
+			return -1
+		}
+		return len(rls.Groups)
+	})
+
+	testCases := map[string]struct {
+		token    string
+		expected []string
+	}{
+		"no token":                                      {"", []string{"a/z", "b/a", "b/c", "c/a"}},
+		"token of the first group":                      {getRuleGroupNextToken("a", "z"), []string{"a/z", "b/a", "b/c", "c/a"}},
+		"token of a group in the middle":                {getRuleGroupNextToken("b", "c"), []string{"b/c", "c/a"}},
+		"token of a missing group in a known namespace": {getRuleGroupNextToken("b", "b"), []string{"b/c", "c/a"}},
+		"token of a missing group after a known group":  {getRuleGroupNextToken("a", "zz"), []string{"b/a", "b/c", "c/a"}},
+		"token of a missing group before all groups":    {getRuleGroupNextToken("0", "a"), []string{"a/z", "b/a", "b/c", "c/a"}},
+		"token after the last group":                    {getRuleGroupNextToken("d", "a"), nil},
+		"token that is not valid base64":                {"!!!", nil},
+		"token without a separator":                     {base64.URLEncoding.EncodeToString([]byte("noseparator")), nil},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			rls, _, err := r.GetRules(ctx, RulesRequest{Filter: AnyRule, MaxGroups: 10, NextToken: tc.token})
+			require.NoError(t, err)
+
+			var actual []string
+			for _, g := range rls.Groups {
+				actual = append(actual, g.Group.Namespace+"/"+g.Group.Name)
+			}
+			require.Equal(t, tc.expected, actual)
+		})
+	}
+}
+
+func TestRuleGroupNextToken(t *testing.T) {
+	// legacyToken is how tokens were created before namespaces were escaped.
+	legacyToken := func(namespace, group string) string {
+		return base64.URLEncoding.EncodeToString([]byte(namespace + "/" + group))
+	}
+
+	t.Run("token is unchanged for namespaces without '/' and '%'", func(t *testing.T) {
+		for _, namespace := range []string{"team", "team-dev", "my rules", "a$b", "\u00e9", "a.b_c:d"} {
+			for _, group := range []string{"g", "b/1", "a%20b", "x/y/z"} {
+				require.Equal(t, legacyToken(namespace, group), getRuleGroupNextToken(namespace, group), "namespace %q, group %q", namespace, group)
+			}
+		}
+	})
+
+	t.Run("token round trips", func(t *testing.T) {
+		namespaces := []string{"team", "team a", "team/x", "team/x/y", "/", "100%", "100%25", "a%2Fb", "a/b", "a%252Fb", "%", "%%2F/", ""}
+		groups := []string{"g", "b/1", "/", "a%2Fb", "%", ""}
+		seen := map[string][2]string{}
+		for _, namespace := range namespaces {
+			for _, group := range groups {
+				token := getRuleGroupNextToken(namespace, group)
+
+				actualNamespace, actualGroup, ok := parseRuleGroupNextToken(token)
+				require.True(t, ok, "namespace %q, group %q", namespace, group)
+				require.Equal(t, namespace, actualNamespace)
+				require.Equal(t, group, actualGroup)
+
+				// Different groups must never share a token.
+				require.NotContains(t, seen, token, "namespace %q, group %q collides with %q", namespace, group, seen[token])
+				seen[token] = [2]string{namespace, group}
+			}
+		}
+	})
+
+	t.Run("legacy tokens are understood for namespaces without '/', '%2F' and '%25'", func(t *testing.T) {
+		for _, namespace := range []string{"team", "team-dev", "my rules", "a%20b", "\u00e9"} {
+			for _, group := range []string{"g", "b/1"} {
+				actualNamespace, actualGroup, ok := parseRuleGroupNextToken(legacyToken(namespace, group))
+				require.True(t, ok)
+				require.Equal(t, namespace, actualNamespace)
+				require.Equal(t, group, actualGroup)
+			}
+		}
+	})
+
+	t.Run("invalid tokens are rejected", func(t *testing.T) {
+		validToken := getRuleGroupNextToken("team", "ab")
+		for _, token := range []string{
+			"",
+			"!!!",
+			base64.URLEncoding.EncodeToString([]byte("noseparator")),
+			// Valid base64 prefix with the padding stripped.
+			strings.TrimRight(validToken, "="),
+		} {
+			_, _, ok := parseRuleGroupNextToken(token)
+			require.False(t, ok, "token %q", token)
+		}
 	})
 }

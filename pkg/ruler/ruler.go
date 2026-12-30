@@ -1371,7 +1371,21 @@ func (r *Ruler) getLocalRules(ctx context.Context, userID string, req RulesReque
 	groupSet := makeStringFilterSet(req.RuleGroup)
 	ruleSet := makeStringFilterSet(req.RuleName)
 
-	foundToken := false
+	var tokenNamespace, tokenGroup string
+	if req.NextToken != "" {
+		var ok bool
+		tokenNamespace, tokenGroup, ok = parseRuleGroupNextToken(req.NextToken)
+		if !ok {
+			// An invalid token doesn't point at any group, so there is nothing to return.
+			return groupDescs, nil
+		}
+	}
+
+	type namespacedGroup struct {
+		group     *promRules.Group
+		namespace string
+	}
+	namespacedGroups := make([]namespacedGroup, 0, len(groups))
 	for _, group := range groups {
 		if groupSet.IsFiltered(group.Name()) {
 			continue
@@ -1382,11 +1396,28 @@ func (r *Ruler) getLocalRules(ctx context.Context, userID string, req RulesReque
 		if err != nil {
 			return nil, errors.Wrap(err, "unable to decode rule filename")
 		}
+		namespacedGroups = append(namespacedGroups, namespacedGroup{group: group, namespace: decodedNamespace})
+	}
+
+	// The manager returns groups ordered by their escaped file name, which doesn't always match the order of the
+	// decoded namespaces (e.g. a space or a non-ASCII character is escaped to a '%' sequence). Pagination tokens are
+	// compared and the results are merged by decoded namespace and group name, so the groups must be iterated in the
+	// same order, otherwise skipping up to the token and cutting the page at MaxGroups can pick the wrong groups.
+	slices.SortFunc(namespacedGroups, func(a, b namespacedGroup) int {
+		if c := strings.Compare(a.namespace, b.namespace); c != 0 {
+			return c
+		}
+		return strings.Compare(a.group.Name(), b.group.Name())
+	})
+
+	foundToken := false
+	for _, ng := range namespacedGroups {
+		group, decodedNamespace := ng.group, ng.namespace
 
 		// If a pagination token is provided, skip past groups until we reach the namespace+group that is
 		// greater than or equal to the namespace+group used to generate the token.
 		if req.NextToken != "" && !foundToken {
-			if !tokenGreaterThanOrEqual(getRuleGroupNextToken(decodedNamespace, group.Name()), req.NextToken) {
+			if decodedNamespace < tokenNamespace || (decodedNamespace == tokenNamespace && group.Name() < tokenGroup) {
 				continue
 			}
 			foundToken = true
@@ -1494,16 +1525,31 @@ func (r *Ruler) getLocalRules(ctx context.Context, userID string, req RulesReque
 	return groupDescs, nil
 }
 
-func getRuleGroupNextToken(file, group string) string {
-	return base64.URLEncoding.EncodeToString([]byte(file + "/" + group))
+// getRuleGroupNextToken returns the pagination token pointing at the given rule group, encoded as
+// base64("<namespace>/<group>"). The namespace has '%' and '/' escaped (as "%25" and "%2F") so that the first '/'
+// always separates the namespace from the group name, which can itself contain '/'. The token format is unchanged
+// for namespaces containing neither character.
+func getRuleGroupNextToken(namespace, group string) string {
+	escapedNamespace := strings.NewReplacer("%", "%25", "/", "%2F").Replace(namespace)
+	return base64.URLEncoding.EncodeToString([]byte(escapedNamespace + "/" + group))
 }
 
-// Returns true if tokenA >= tokenB
-func tokenGreaterThanOrEqual(tokenA string, tokenB string) bool {
-	decodedTokenA, _ := base64.URLEncoding.DecodeString(tokenA)
-	decodedTokenB, _ := base64.URLEncoding.DecodeString(tokenB)
+// parseRuleGroupNextToken returns the namespace and group name of a token created by getRuleGroupNextToken.
+// It returns false if the token is not valid base64 or has no namespace and group separator.
+func parseRuleGroupNextToken(token string) (namespace, group string, ok bool) {
+	decoded, err := base64.URLEncoding.DecodeString(token)
+	if err != nil {
+		return "", "", false
+	}
 
-	return string(decodedTokenA) >= string(decodedTokenB)
+	escapedNamespace, group, ok := strings.Cut(string(decoded), "/")
+	if !ok {
+		return "", "", false
+	}
+
+	// Only undo the escaping done by getRuleGroupNextToken: namespaces without '%' and '/' are not escaped.
+	namespace = strings.NewReplacer("%2F", "/", "%25", "%").Replace(escapedNamespace)
+	return namespace, group, true
 }
 
 // IsMaxRuleGroupsLimited returns true if there is a limit set for the max
