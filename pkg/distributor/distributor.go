@@ -77,6 +77,7 @@ var (
 	reasonDistributorMaxIngestionRate             = globalerror.DistributorMaxIngestionRate.LabelValue()
 	reasonDistributorMaxInflightPushRequests      = globalerror.DistributorMaxInflightPushRequests.LabelValue()
 	reasonDistributorMaxInflightPushRequestsBytes = globalerror.DistributorMaxInflightPushRequestsBytes.LabelValue()
+	reasonDistributorMaxPushProcessingWait        = globalerror.DistributorMaxPushProcessingWait.LabelValue()
 )
 
 const (
@@ -249,6 +250,9 @@ type Distributor struct {
 
 	reactiveLimiter reactivelimiter.ReactiveLimiter
 
+	// pushProcessingLimiter is nil if disabled.
+	pushProcessingLimiter *pushProcessingLimiter
+
 	// For testing functionality that relies on timing without having to sleep in unit tests.
 	sleep func(time.Duration)
 	now   func() time.Time
@@ -347,6 +351,8 @@ type Config struct {
 	UsageTrackerClient  usagetrackerclient.Config `yaml:"usage_tracker_client" doc:"hidden"`
 
 	ReactiveLimiter reactivelimiter.Config `yaml:"reactive_limiter"`
+
+	PushProcessingLimit PushProcessingLimitConfig `yaml:"push_processing_limit"`
 }
 
 // PushWrapper wraps around a push. It is similar to middleware.Interface.
@@ -380,6 +386,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	cfg.RetryConfig.RegisterFlagsWithPrefix("distributor.retry-after-header.", f, true, "429/5xx errors")
 	cfg.UsageTrackerClient.RegisterFlagsWithPrefix("distributor.usage-tracker-client.", f)
 	cfg.ReactiveLimiter.RegisterFlagsWithPrefixAndRejectionFactors("distributor.reactive-limiter.", f, 1.0, 2.0)
+	cfg.PushProcessingLimit.RegisterFlags(f)
 
 	f.IntVar(&cfg.MaxRecvMsgSize, "distributor.max-recv-msg-size", 100<<20, "Max message size in bytes that the distributors will accept for incoming push requests to the remote write API. If exceeded, the request will be rejected.")
 	f.IntVar(&cfg.MaxOTLPRequestSize, maxOTLPRequestSizeFlag, 100<<20, "Maximum OTLP request size in bytes that the distributors accept. Requests exceeding this limit are rejected.")
@@ -414,6 +421,10 @@ func (cfg *Config) Validate(limits validation.Limits, compartmentsCfg compartmen
 	}
 
 	if err := cfg.ReactiveLimiter.Validate(); err != nil {
+		return err
+	}
+
+	if err := cfg.PushProcessingLimit.Validate(); err != nil {
 		return err
 	}
 
@@ -717,6 +728,7 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 	d.rejectedRequests.WithLabelValues(reasonDistributorMaxIngestionRate)
 	d.rejectedRequests.WithLabelValues(reasonDistributorMaxInflightPushRequests)
 	d.rejectedRequests.WithLabelValues(reasonDistributorMaxInflightPushRequestsBytes)
+	d.rejectedRequests.WithLabelValues(reasonDistributorMaxPushProcessingWait)
 
 	promauto.With(reg).NewGaugeFunc(prometheus.GaugeOpts{
 		Name:        instanceLimitsMetric,
@@ -805,6 +817,12 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 	d.requestRateLimiter = limiter.NewRateLimiter(requestRateStrategy, 10*time.Second)
 	d.ingestionRateLimiter = limiter.NewRateLimiter(ingestionRateStrategy, 10*time.Second)
 	d.reactiveLimiter = newDistributorReactiveLimiter(d.cfg.ReactiveLimiter, log, reg)
+	if d.cfg.IngestStorageConfig.Enabled && !d.cfg.IngestStorageConfig.Migration.DistributorSendToIngestersEnabled {
+		d.pushProcessingLimiter = newPushProcessingLimiter(d.cfg.PushProcessingLimit, reg)
+	} else if d.cfg.PushProcessingLimit.Enabled {
+		// The decoded request is needed until the ingesters have responded, so the limit would cover that wait too.
+		level.Warn(log).Log("msg", "the push processing limit is ignored because the distributor writes to ingesters", "flag", pushProcessingLimitEnabledFlag)
+	}
 	d.distributorsLifecycler = distributorsLifecycler
 	d.distributorsRing = distributorsRing
 	d.HATracker = haTrackerImpl
@@ -2481,6 +2499,20 @@ func (d *Distributor) limitsMiddleware(next PushFunc) PushFunc {
 			d.discardedRequestsRateLimited.WithLabelValues(userID).Add(1)
 
 			return newRequestRateLimitedError(d.limits.RequestRate(userID), d.limits.RequestBurstSize(userID))
+		}
+
+		if d.pushProcessingLimiter != nil {
+			release, err := d.pushProcessingLimiter.acquire(ctx)
+			if err != nil {
+				if errors.Is(err, errPushProcessingMaxWaitReached) {
+					d.rejectedRequests.WithLabelValues(reasonDistributorMaxPushProcessingWait).Inc()
+				}
+				return err
+			}
+			// Ingest storage releases the decoded request before it waits for the backend. The cleanup covers
+			// requests that don't get that far.
+			pushReq.onRelease = release
+			pushReq.AddCleanup(release)
 		}
 
 		// Note that we don't enforce the per-user ingestion rate limit here since we need to apply validation

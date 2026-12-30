@@ -3061,6 +3061,23 @@ How to **fix** it:
 - Check the write requests latency through the `Mimir / Writes` dashboard and come back to investigate the root cause of the increased size of requests or the increased latency (the higher the latency, the higher the number of in-flight write requests, the higher their combined size).
 - Consider scaling out the distributors.
 
+### err-mimir-distributor-max-push-processing-wait
+
+This error occurs when a distributor rejects a write request because the request waited too long for its turn to be decoded and processed.
+
+How it **works**:
+
+- When `-distributor.push-processing-limit.enabled` is set, the distributor limits how many write requests it decodes and processes at the same time. By default, the limit is the number of CPUs that Go can use (`GOMAXPROCS`).
+- The limit protects the distributor from running out of memory, and from doing work that times out, when it receives more write requests than its CPU can process.
+- A write request over the limit waits for its turn, and is rejected after `-distributor.push-processing-limit.max-wait`. The client can retry it.
+- The time that a write request spends waiting for the backend doesn't count towards the limit, so high latency in Kafka doesn't trigger this error by itself.
+
+How to **fix** it:
+
+- Check the CPU utilization of the distributors. If it's high, scale out the distributors.
+- Check the `cortex_distributor_push_processing_wait_duration_seconds` and `cortex_distributor_push_processing_waiting_requests` metrics to see how long write requests wait, and whether all distributors are affected.
+- If the CPU utilization is low, write requests are waiting for something else while they're processed, for example for the usage-tracker. Consider increasing `-distributor.push-processing-limit.max-concurrency`.
+
 ### err-mimir-ingester-max-ingestion-rate
 
 This critical error occurs when the rate of received samples per second is exceeded in an ingester.

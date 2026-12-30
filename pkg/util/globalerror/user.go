@@ -43,6 +43,7 @@ const (
 	DistributorMaxIngestionRate             ID = "distributor-max-ingestion-rate"
 	DistributorMaxInflightPushRequests      ID = "distributor-max-inflight-push-requests"
 	DistributorMaxInflightPushRequestsBytes ID = "distributor-max-inflight-push-requests-bytes"
+	DistributorMaxPushProcessingWait        ID = "distributor-max-push-processing-wait"
 
 	IngesterMaxIngestionRate             ID = "ingester-max-ingestion-rate"
 	IngesterMaxTenants                   ID = "ingester-max-tenants"

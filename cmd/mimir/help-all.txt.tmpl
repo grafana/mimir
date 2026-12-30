@@ -1619,6 +1619,12 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Whether to promote OTel scope metadata (scope name, version, schema URL, attributes) to corresponding metric labels, prefixed with otel_scope_.
   -distributor.otel-translation-strategy value
     	[experimental] Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. If specified, it determines whether metric suffixes are added, and implies UTF-8 name validation if it doesn't escape names; -distributor.otel-metric-suffixes-enabled is then ignored. Supported values: "", UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.
+  -distributor.push-processing-limit.enabled
+    	[experimental] Limit how many write requests this distributor decodes and processes at the same time. The time spent writing to the backend doesn't count towards the limit. Requests over the limit wait for their turn before they're decoded. Only applies when ingest storage is enabled and is the only write backend.
+  -distributor.push-processing-limit.max-concurrency int
+    	[experimental] Maximum number of write requests that are decoded and processed at the same time. 0 to use GOMAXPROCS.
+  -distributor.push-processing-limit.max-wait duration
+    	[experimental] How long a write request can wait for its turn to be processed before it's rejected with a retryable error. (default 2s)
   -distributor.reactive-limiter.baseline-window-age uint
     	[experimental] The average age of baseline samples aggregated recent samples are added to (default 10)
   -distributor.reactive-limiter.correlation-window uint

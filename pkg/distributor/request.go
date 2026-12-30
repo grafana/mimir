@@ -30,6 +30,9 @@ type Request struct {
 	requestCleanup  func()
 	requestReleased bool
 
+	// onRelease is called once the decoded request has been released.
+	onRelease func()
+
 	// group is the value of the configured `group` label for the customer metrics.
 	group string
 
@@ -121,6 +124,9 @@ func (r *Request) releaseWriteRequest() {
 	}
 	r.request = nil
 	r.getRequest = nil
+	if r.onRelease != nil {
+		r.onRelease()
+	}
 }
 
 // UncompressedBodySize returns the uncompressed request body size (wire bytes before any conversion).
