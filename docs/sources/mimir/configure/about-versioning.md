@@ -70,6 +70,8 @@ The following features are currently experimental:
     - `-compactor.max-lookback`
   - Limit how many block indexes are validated for health concurrently during a compaction job.
     - `-compactor.block-health-validation-concurrency`
+  - Run blocks cleanup and the bucket index update for tenants that a compactor starts owning after a ring change, without waiting for the next cleanup interval.
+    - `-compactor.cleanup-on-ring-change`
   - The `cortex_bucket_index_size_bytes` metric, which reports the uncompressed size of each tenant's bucket index
 - Compactor scheduler
   - Coordinate compactors through a shared job queue and expose additional metrics about pending and active compaction work.

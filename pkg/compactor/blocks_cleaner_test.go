@@ -25,6 +25,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/concurrency"
+	"github.com/grafana/dskit/ring"
 	"github.com/grafana/dskit/services"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
@@ -1969,6 +1970,120 @@ func TestBlocksCleaner_ShouldRetryFailedInitialTenantDiscovery(t *testing.T) {
 
 		require.NoError(t, services.StopAndAwaitTerminated(t.Context(), cleaner))
 	})
+}
+
+func TestBlocksCleaner_ShouldCleanUpNewlyOwnedTenantsOnRingChange(t *testing.T) {
+	tests := map[string]struct {
+		ringCheckDisabled bool
+		ringUnchanged     bool
+		// setup prepares user-2 before this instance starts owning it.
+		setup         func(t *testing.T, bkt objstore.Bucket, cleanupInterval time.Duration)
+		expectCleaned bool
+	}{
+		"should clean up newly owned tenant without bucket index": {
+			expectCleaned: true,
+		},
+		"should clean up newly owned tenant with stale bucket index": {
+			setup: func(t *testing.T, bkt objstore.Bucket, cleanupInterval time.Duration) {
+				writeEmptyBucketIndex(t, bkt, "user-2", time.Now().Add(-cleanupInterval*3/4))
+			},
+			expectCleaned: true,
+		},
+		"should skip newly owned tenant with recently updated bucket index": {
+			setup: func(t *testing.T, bkt objstore.Bucket, cleanupInterval time.Duration) {
+				writeEmptyBucketIndex(t, bkt, "user-2", time.Now().Add(-cleanupInterval/4))
+			},
+		},
+		"should skip newly owned tenant marked for deletion": {
+			setup: func(t *testing.T, bkt objstore.Bucket, _ time.Duration) {
+				require.NoError(t, tsdb.WriteTenantDeletionMark(t.Context(), bkt, "user-2", nil, tsdb.NewTenantDeletionMark(time.Now())))
+			},
+		},
+		"should not clean up newly owned tenant if the ring did not change": {
+			ringUnchanged: true,
+		},
+		"should not clean up newly owned tenant if the ring check is disabled": {
+			ringCheckDisabled: true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			bkt, _ := newHookedBucketWithTenants(t, "user-1")
+			user2Block := createTSDBBlock(t, bkt, "user-2", 10, 20, 2, nil)
+
+			synctest.Test(t, func(t *testing.T) {
+				var user2Owned atomic.Bool
+				ownUser := func(userID string) (bool, error) {
+					return userID != "user-2" || user2Owned.Load(), nil
+				}
+
+				compactorsRing := &mockHealthyInstancesRing{}
+				compactorsRing.setInstances("compactor-1", "compactor-2")
+
+				cfg := BlocksCleanerConfig{
+					DeletionDelay:                 time.Hour,
+					CleanupInterval:               20 * time.Second,
+					CleanupConcurrency:            1,
+					DeleteBlocksConcurrency:       1,
+					GetDeletionMarkersConcurrency: 1,
+					RingCheckPeriod:               time.Second,
+				}
+				if !tc.ringCheckDisabled {
+					cfg.Ring = compactorsRing
+				}
+				cleaner := NewBlocksCleaner(cfg, bkt, ownUser, newMockConfigProvider(), log.NewNopLogger(), nil)
+				require.NoError(t, services.StartAndAwaitRunning(t.Context(), cleaner))
+				require.Equal(t, []string{"user-1"}, cleaner.lastOwnedUsers)
+
+				if tc.setup != nil {
+					tc.setup(t, bkt, cfg.CleanupInterval)
+				}
+				user2Owned.Store(true)
+				if !tc.ringUnchanged {
+					compactorsRing.setInstances("compactor-1")
+				}
+
+				time.Sleep(2 * cfg.RingCheckPeriod)
+				synctest.Wait()
+
+				idx, err := bucketindex.ReadIndex(t.Context(), bkt, "user-2", nil, log.NewNopLogger())
+				if tc.expectCleaned {
+					require.NoError(t, err)
+					assert.Equal(t, []ulid.ULID{user2Block}, idx.Blocks.GetULIDs())
+				} else if !errors.Is(err, bucketindex.ErrIndexNotFound) {
+					require.NoError(t, err)
+					assert.Empty(t, idx.Blocks)
+				}
+				assert.Equal(t, float64(1), testutil.ToFloat64(cleaner.runsStarted))
+
+				require.NoError(t, services.StopAndAwaitTerminated(t.Context(), cleaner))
+			})
+		})
+	}
+}
+
+func writeEmptyBucketIndex(t *testing.T, bkt objstore.Bucket, userID string, updatedAt time.Time) {
+	idx := &bucketindex.Index{Version: bucketindex.IndexVersion2, UpdatedAt: updatedAt.Unix()}
+	require.NoError(t, bucketindex.WriteIndex(t.Context(), bkt, userID, nil, idx))
+}
+
+type mockHealthyInstancesRing struct {
+	ring.ReadRing
+
+	instances atomic.Pointer[[]ring.InstanceDesc]
+}
+
+func (r *mockHealthyInstancesRing) setInstances(ids ...string) {
+	instances := make([]ring.InstanceDesc, 0, len(ids))
+	for _, id := range ids {
+		instances = append(instances, ring.InstanceDesc{Id: id, Addr: id, State: ring.ACTIVE})
+	}
+	r.instances.Store(&instances)
+}
+
+func (r *mockHealthyInstancesRing) GetAllHealthy(ring.Operation) (ring.ReplicationSet, error) {
+	return ring.ReplicationSet{Instances: slices.Clone(*r.instances.Load())}, nil
 }
 
 func assertLastTenantsListTimestamp(t *testing.T, reg prometheus.Gatherer, expected int64) {

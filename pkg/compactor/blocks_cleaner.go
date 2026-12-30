@@ -19,6 +19,7 @@ import (
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/concurrency"
+	"github.com/grafana/dskit/ring"
 	"github.com/grafana/dskit/services"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
@@ -40,7 +41,9 @@ const (
 	defaultUpdateBlocksConcurrency       = 1
 	cleanUsersServiceStarting            = "clean_up_users_during_startup"
 	cleanUsersServiceTick                = "clean_up_users"
+	cleanUsersServiceRingChange          = "clean_up_users_on_ring_change"
 	scanUsersMaxWait                     = 5 * time.Minute
+	cleanupRingCheckPeriod               = 10 * time.Second
 )
 
 type BlocksCleanerConfig struct {
@@ -53,6 +56,12 @@ type BlocksCleanerConfig struct {
 	UpdateBlocksConcurrency       int
 	CompactionBlockRanges         mimir_tsdb.DurationList // Used for estimating compaction jobs.
 	EstimateCompactionJobs        bool
+
+	// Ring is optional. When set, it's checked for changes every RingCheckPeriod, and tenants that this instance
+	// starts owning are cleaned up without waiting for the next cleanup interval, unless their bucket index
+	// has been updated within the last half of the cleanup interval.
+	Ring            ring.ReadRing
+	RingCheckPeriod time.Duration
 }
 
 type BlocksCleaner struct {
@@ -67,6 +76,10 @@ type BlocksCleaner struct {
 
 	// Keep track of the last owned users.
 	lastOwnedUsers []string
+
+	// Keep track of the ring state and the users owned at the last ring check.
+	ringLastState      ring.ReplicationSet
+	ringLastOwnedUsers map[string]bool
 
 	// Whether the bucket supports UpdatedAt iteration option.
 	supportsUpdatedAtIter bool
@@ -169,7 +182,7 @@ func NewBlocksCleaner(cfg BlocksCleanerConfig, bucketClient objstore.Bucket, own
 		})
 	}
 
-	c.Service = services.NewTimerService(cfg.CleanupInterval, c.starting, c.ticker, c.stopping)
+	c.Service = services.NewBasicService(c.starting, c.running, c.stopping)
 
 	return c
 }
@@ -186,6 +199,11 @@ type ownedUsers struct {
 }
 
 func (c *BlocksCleaner) starting(ctx context.Context) error {
+	if c.cfg.Ring != nil {
+		// Take the ring state before discovering the owned users, so that any change during the initial cleanup
+		// is detected by the first ring check.
+		c.ringLastState, _ = c.cfg.Ring.GetAllHealthy(RingOp) // nolint:errcheck
+	}
 
 	logger := log.With(c.logger, "task", cleanUsersServiceStarting)
 	c.instrumentStartedCleanupRun(logger)
@@ -206,8 +224,35 @@ func (c *BlocksCleaner) starting(ctx context.Context) error {
 	return nil
 }
 
-func (c *BlocksCleaner) ticker(ctx context.Context) error {
+func (c *BlocksCleaner) running(ctx context.Context) error {
+	cleanupTicker := time.NewTicker(c.cfg.CleanupInterval)
+	defer cleanupTicker.Stop()
 
+	var ringCheck <-chan time.Time
+	if c.cfg.Ring != nil {
+		ringTicker := time.NewTicker(c.cfg.RingCheckPeriod)
+		defer ringTicker.Stop()
+		ringCheck = ringTicker.C
+	}
+
+	for {
+		select {
+		case <-cleanupTicker.C:
+			c.ticker(ctx)
+		case <-ringCheck:
+			// Ownership can't be checked while the ring is erroring, so we wait until it recovers.
+			currRingState, err := c.cfg.Ring.GetAllHealthy(RingOp)
+			if err == nil && ring.HasReplicationSetChanged(c.ringLastState, currRingState) {
+				c.ringLastState = currRingState
+				c.cleanNewlyOwnedUsers(ctx)
+			}
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
+func (c *BlocksCleaner) ticker(ctx context.Context) {
 	// Wrap logger with some unique ID so if runCleanUp does run in parallel with itself, we can
 	// at least differentiate the logs in this function for each run.
 	logger := log.With(c.logger, "run_id", strconv.FormatInt(time.Now().Unix(), 10), "task", cleanUsersServiceTick)
@@ -217,10 +262,58 @@ func (c *BlocksCleaner) ticker(ctx context.Context) error {
 	if err != nil {
 		level.Error(c.logger).Log("msg", "failed to discover owned users", "err", err)
 		c.instrumentFinishedCleanupRun(err, logger)
-		return nil
+		return
 	}
 	c.runCleanup(ctx, users, logger, true)
-	return nil
+}
+
+// cleanNewlyOwnedUsers cleans up the users owned by this instance since the last ring check, using the
+// last listing of users. Users whose bucket index has been updated within the last half of the cleanup
+// interval, e.g. by their previous owner, and users marked for deletion are left to the periodic cleanup.
+func (c *BlocksCleaner) cleanNewlyOwnedUsers(ctx context.Context) {
+	owned := c.usersScanner.LastListedOwnedUsers()
+
+	var users []string
+	for _, userID := range owned {
+		if !c.ringLastOwnedUsers[userID] {
+			users = append(users, userID)
+		}
+	}
+	c.ringLastOwnedUsers = util.StringsMap(owned)
+	if len(users) == 0 {
+		return
+	}
+
+	logger := log.With(c.logger, "run_id", strconv.FormatInt(time.Now().Unix(), 10), "task", cleanUsersServiceRingChange)
+	level.Info(logger).Log("msg", "ring changed, cleaning up newly owned tenants", "tenants", len(users))
+
+	go func() {
+		err := c.singleFlight.ForEachNotInFlight(ctx, users, func(ctx context.Context, userID string) error {
+			userLogger := util_log.WithUserID(userID, logger)
+
+			deleted, err := mimir_tsdb.TenantDeletionMarkExists(ctx, c.bucketClient, userID)
+			if err != nil {
+				return fmt.Errorf("failed to check tenant deletion mark for user %s: %w", userID, err)
+			}
+			if deleted {
+				return nil
+			}
+
+			idx, err := bucketindex.ReadIndex(ctx, c.bucketClient, userID, c.cfgProvider, userLogger)
+			if err == nil && time.Since(idx.GetUpdatedAt()) < c.cfg.CleanupInterval/2 {
+				level.Debug(userLogger).Log("msg", "skipped blocks cleanup of newly owned tenant because its bucket index was updated recently", "updated_at", idx.GetUpdatedAt())
+				return nil
+			}
+
+			if err := c.cleanUser(ctx, userID, userLogger); err != nil {
+				return fmt.Errorf("failed to delete blocks for user %s: %w", userID, err)
+			}
+			return nil
+		})
+		if err != nil && ctx.Err() == nil {
+			level.Warn(logger).Log("msg", "failed to clean up newly owned tenants", "err", err)
+		}
+	}()
 }
 
 func (c *BlocksCleaner) runCleanup(ctx context.Context, users *ownedUsers, logger log.Logger, async bool) {
@@ -299,6 +392,7 @@ func (c *BlocksCleaner) refreshOwnedUsers(ctx context.Context) (*ownedUsers, err
 		}
 	}
 	c.lastOwnedUsers = allUsers
+	c.ringLastOwnedUsers = util.StringsMap(allUsers)
 	return &ownedUsers{all: allUsers, deleted: isDeleted}, nil
 }
 
