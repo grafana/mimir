@@ -111,8 +111,8 @@ func TestQuerySplitting_MemoryConsumptionEstimate(t *testing.T) {
 	}
 }
 
-// TestQuerySplitting_UncacheableResultsNotRetained checks that a query with caching disabled does not hold the results of
-// every range until it finishes. The series do not churn, so no results are buffered.
+// TestQuerySplitting_UncacheableResultsNotRetained checks that the estimate for a query with caching disabled does not
+// include the results of every range. The series do not churn, so no results are buffered.
 func TestQuerySplitting_UncacheableResultsNotRetained(t *testing.T) {
 	const (
 		splitInterval = 2 * time.Hour
@@ -252,6 +252,26 @@ func TestQuerySplitting_MemoryConsumptionReleasedOnPartialConsumption(t *testing
 	require.NotPanics(t, q.Close)
 }
 
+// TestQuerySplitting_ResultsReleasedAfterStoring checks that the results of each range are released once they are stored in
+// the cache, and not only when the query is closed.
+func TestQuerySplitting_ResultsReleasedAfterStoring(t *testing.T) {
+	promStorage := promqltest.LoadedStorage(t, `
+		load 10m
+			some_metric{env="1"} {{schema:0 sum:1 count:1 buckets:[1]}}x60
+			some_metric{env="2"} {{schema:0 sum:1 count:1 buckets:[1]}}x60
+	`)
+	t.Cleanup(func() { require.NoError(t, promStorage.Close()) })
+
+	backend := &trackerCapturingBackend{readOnlyBackend: readOnlyBackend{InMemoryCache: caching.NewInMemoryCache()}}
+	result, _ := runInstantQueryWithContext(t, t.Context(), newSplittingEngineWithLimit(t, backend, 0), promStorage, "sum_over_time(some_metric[8h])", timestamp.Time(0).Add(9*time.Hour))
+	require.NoError(t, result.Err)
+
+	require.Len(t, backend.resultsBytesWhenStoring, 3)
+	for i, resultsBytes := range backend.resultsBytesWhenStoring[1:] {
+		require.Less(t, resultsBytes, backend.resultsBytesWhenStoring[i], "results of the previous range should be released")
+	}
+}
+
 func newSplittingEngineWithLimit(t *testing.T, backend caching.Backend, limit uint64) promql.QueryEngine {
 	t.Helper()
 
@@ -271,7 +291,8 @@ func newSplittingEngineWithLimit(t *testing.T, backend caching.Backend, limit ui
 
 type trackerCapturingBackend struct {
 	readOnlyBackend
-	tracker *limiter.MemoryConsumptionTracker
+	tracker                 *limiter.MemoryConsumptionTracker
+	resultsBytesWhenStoring []uint64 // Memory consumption tracked for intermediate results at each call to SetAsync.
 }
 
 func (b *trackerCapturingBackend) GetMulti(ctx context.Context, keys []string, opts ...dskitcache.Option) (map[string][]byte, error) {
@@ -280,6 +301,11 @@ func (b *trackerCapturingBackend) GetMulti(ctx context.Context, keys []string, o
 		return nil, err
 	}
 	return b.readOnlyBackend.GetMulti(ctx, keys, opts...)
+}
+
+func (b *trackerCapturingBackend) SetAsync(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	b.resultsBytesWhenStoring = append(b.resultsBytesWhenStoring, b.tracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.RangeVectorSplittingIntermediateResults))
+	return b.readOnlyBackend.SetAsync(ctx, key, value, ttl)
 }
 
 type readOnlyBackend struct {
@@ -306,6 +332,9 @@ func storageWithSeries(t *testing.T, seriesPerRange, newSeriesPerRange, rangeCou
 	promStorage := promqltest.LoadedStorage(t, "", func(opts *tsdb.Options) {
 		opts.MinBlockDuration = rangeLength.Milliseconds()
 		opts.MaxBlockDuration = rangeLength.Milliseconds()
+		// The storage also writes head chunks to disk at this interval, which changes the live heap. On a slow machine, the
+		// default interval can end while a test measures the live heap.
+		opts.BlockReloadInterval = 24 * time.Hour
 	})
 	// Compaction runs in the background, so its memory consumption would be included in the measured live heap.
 	promStorage.DisableCompactions()

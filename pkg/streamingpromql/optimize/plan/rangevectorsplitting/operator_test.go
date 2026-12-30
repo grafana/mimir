@@ -79,14 +79,20 @@ func TestResultGetter_SequentialAccess(t *testing.T) {
 	require.Equal(t, 3, callCount)
 }
 
-func TestCachedSplit_AnnotationsMemoryConsumption(t *testing.T) {
+func TestCachedSplit_MemoryConsumption(t *testing.T) {
 	ctx := t.Context()
 	tracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
 	parent := &FunctionOverRangeVectorSplit[int]{MemoryConsumptionTracker: tracker}
 	steps := []int64{0}
 
+	// The cache tracks the results when it decodes them, and the split releases them.
+	const resultsSize = 2 * 8
+	require.NoError(t, tracker.IncreaseMemoryConsumption(resultsSize, limiter.RangeVectorSplittingIntermediateResults))
+
 	split, err := NewCachedSplit(ctx, cache.GetResult[int]{
-		Annotations: querierpb.Annotations{Warnings: []string{"warning"}, Infos: []string{"info 1", "info 2"}},
+		Results:            []int{1, 2},
+		ResultsMemoryBytes: resultsSize,
+		Annotations:        querierpb.Annotations{Warnings: []string{"warning"}, Infos: []string{"info 1", "info 2"}},
 		Stats: types.EncodedOperatorEvaluationStats{
 			TimeRange: types.EncodedQueryTimeRange{IntervalMilliseconds: 1},
 			AllSeries: types.EncodedSubsetStats{SamplesProcessedPerStep: steps, SamplesReadIfSubsequentStep: steps, SamplesReadIfFirstStep: steps},
@@ -96,10 +102,11 @@ func TestCachedSplit_AnnotationsMemoryConsumption(t *testing.T) {
 
 	// 16 bytes for each of the 3 strings, and 19 bytes for their contents.
 	const annotationsSize = 3*16 + 19
-	require.Equal(t, uint64(annotationsSize), tracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.RangeVectorSplittingIntermediateResults))
+	require.Equal(t, uint64(resultsSize+annotationsSize), tracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.RangeVectorSplittingIntermediateResults))
 
 	// Finalize reads the annotations after FinishedReading.
 	require.NoError(t, split.FinishedReading(ctx))
+	require.Nil(t, split.results)
 	require.Equal(t, uint64(annotationsSize), tracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.RangeVectorSplittingIntermediateResults))
 
 	split.Close()
@@ -157,6 +164,113 @@ func TestUncachedSplit_SeriesMetadataMemoryConsumption(t *testing.T) {
 	}
 }
 
+func TestUncachedSplit_UnreadResultsMemoryConsumption(t *testing.T) {
+	ctx := t.Context()
+	tracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+	trackedBytes := func() uint64 {
+		return tracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.RangeVectorSplittingIntermediateResults)
+	}
+
+	parent := &FunctionOverRangeVectorSplit[SumOverTimeIntermediate]{
+		MemoryConsumptionTracker: tracker,
+		codec:                    SumOverTimeCodec,
+		generateFunc:             sumOverTimeGenerate,
+	}
+	split := newTestUncachedSplit(parent, Range{Start: 0, End: 1})
+
+	metadata, err := split.SeriesMetadata(ctx, nil)
+	require.NoError(t, err)
+	types.SeriesMetadataSlicePool.Put(&metadata, tracker)
+
+	// The split buffers the first series, because the parent reads the second series first.
+	results, referencedBytes, err := split.AppendResultsAt(ctx, 1, nil)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	tracker.DecreaseMemoryConsumption(referencedBytes, limiter.RangeVectorSplittingIntermediateResults)
+	require.Equal(t, split.resultsBytesPerSeries()+SumOverTimeCodec.EstimateReferencedMemory(&results[0]), trackedBytes())
+
+	require.NoError(t, split.FinishedReading(ctx))
+	require.Zero(t, trackedBytes(), "results that the parent did not read should be released")
+
+	split.Close()
+	require.Zero(t, tracker.CurrentEstimatedMemoryConsumptionBytes())
+}
+
+func TestFunctionOverRangeVectorSplit_SeriesMetadataMemoryConsumption(t *testing.T) {
+	ctx := t.Context()
+	tracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+	trackedBytes := func() uint64 {
+		return tracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.RangeVectorSplittingSeriesMetadata)
+	}
+
+	parent := &FunctionOverRangeVectorSplit[int]{MemoryConsumptionTracker: tracker}
+	newSplit := func(series ...labels.Labels) *UncachedSplit[int] {
+		return &UncachedSplit[int]{
+			ranges:   []Range{{Start: 0, End: 1}},
+			operator: operators.NewTestRangeOperator(series, nil, nil, time.Millisecond, tracker),
+			parent:   parent,
+		}
+	}
+
+	series := []labels.Labels{labels.FromStrings("series", "1"), labels.FromStrings("series", "2"), labels.FromStrings("series", "3", "env", "test")}
+	// The last split has no series, so it only observes the memory consumption after the other splits are merged.
+	lastSplit := &metadataObservingSplit{Split: newSplit(), trackedBytes: trackedBytes}
+	parent.splits = []Split[int]{newSplit(series[0], series[1]), newSplit(series[1], series[2]), lastSplit}
+
+	metadata, err := parent.SeriesMetadata(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, metadata, len(series))
+	types.SeriesMetadataSlicePool.Put(&metadata, tracker)
+
+	require.Equal(t, [][]SplitSeries{{{0, 0}}, {{0, 1}, {1, 0}}, {{1, 1}}}, parent.seriesToSplits)
+	// 8 bytes for each series index of the first two splits.
+	expectedBytes := 4*8 + types.SliceSize(parent.seriesToSplits)
+	for _, splits := range parent.seriesToSplits {
+		expectedBytes += types.SliceSize(splits)
+	}
+	require.Equal(t, expectedBytes, trackedBytes())
+
+	// The map of merged series is only needed during the merge. It has a 16 byte key header, the key and an 8 byte value for
+	// each series.
+	expectedMapBytes := uint64(0)
+	for _, s := range series {
+		expectedMapBytes += 16 + 8 + uint64(len(s.Bytes(nil)))
+	}
+	require.Equal(t, expectedBytes+expectedMapBytes, lastSplit.trackedBytesBefore)
+
+	parent.Close()
+	require.Zero(t, tracker.CurrentEstimatedMemoryConsumptionBytes())
+}
+
+// metadataObservingSplit records the tracked memory consumption when SeriesMetadata is called.
+type metadataObservingSplit struct {
+	Split[int]
+	trackedBytes       func() uint64
+	trackedBytesBefore uint64
+}
+
+func (s *metadataObservingSplit) SeriesMetadata(ctx context.Context, matchers types.Matchers) ([]types.SeriesMetadata, error) {
+	s.trackedBytesBefore = s.trackedBytes()
+	return s.Split.SeriesMetadata(ctx, matchers)
+}
+
+// newTestUncachedSplit returns a split for one range and two series. Each series has one histogram.
+func newTestUncachedSplit(parent *FunctionOverRangeVectorSplit[SumOverTimeIntermediate], r Range) *UncachedSplit[SumOverTimeIntermediate] {
+	series := []labels.Labels{labels.FromStrings("series", "1"), labels.FromStrings("series", "2")}
+	h := &histogram.FloatHistogram{Count: 1, Sum: 1, PositiveSpans: []histogram.Span{{Length: 1}}, PositiveBuckets: []float64{1}}
+	data := []types.InstantVectorSeriesData{{Histograms: []promql.HPoint{{T: 1, H: h}}}, {Histograms: []promql.HPoint{{T: 1, H: h}}}}
+
+	return &UncachedSplit[SumOverTimeIntermediate]{
+		ranges:              []Range{r},
+		operator:            operators.NewTestRangeOperator(series, nil, data, time.Millisecond, parent.MemoryConsumptionTracker),
+		parent:              parent,
+		rangeResults:        make([][]SumOverTimeIntermediate, 1),
+		rangeAnnotations:    []*annotations.Annotations{annotations.New()},
+		rangeSeriesMetadata: make([][]int, 1),
+		rangeBytes:          make([]uint64, 1),
+	}
+}
+
 func TestFunctionOverRangeVectorSplit_ResultsMemoryConsumption(t *testing.T) {
 	ctx := t.Context()
 	tracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
@@ -171,19 +285,8 @@ func TestFunctionOverRangeVectorSplit_ResultsMemoryConsumption(t *testing.T) {
 		splitRanges:              []Range{{Start: 0, End: 1}, {Start: 1, End: 2, Cacheable: true}, {Start: 2, End: 3}},
 	}
 
-	series := []labels.Labels{labels.FromStrings("series", "1"), labels.FromStrings("series", "2")}
-	h := &histogram.FloatHistogram{Count: 1, Sum: 1, PositiveSpans: []histogram.Span{{Length: 1}}, PositiveBuckets: []float64{1}}
-	data := []types.InstantVectorSeriesData{{Histograms: []promql.HPoint{{T: 1, H: h}}}, {Histograms: []promql.HPoint{{T: 1, H: h}}}}
 	for _, r := range parent.splitRanges {
-		parent.splits = append(parent.splits, &UncachedSplit[SumOverTimeIntermediate]{
-			ranges:              []Range{r},
-			operator:            operators.NewTestRangeOperator(series, nil, data, time.Millisecond, tracker),
-			parent:              parent,
-			rangeResults:        make([][]SumOverTimeIntermediate, 1),
-			rangeAnnotations:    []*annotations.Annotations{annotations.New()},
-			rangeSeriesMetadata: make([][]int, 1),
-			rangeBytes:          make([]uint64, 1),
-		})
+		parent.splits = append(parent.splits, newTestUncachedSplit(parent, r))
 	}
 	// The cacheable range keeps its results after the parent reads them.
 	cacheableBytes := func() uint64 { return parent.splits[1].(*UncachedSplit[SumOverTimeIntermediate]).rangeBytes[0] }
@@ -198,12 +301,16 @@ func TestFunctionOverRangeVectorSplit_ResultsMemoryConsumption(t *testing.T) {
 
 	metadata, err := parent.SeriesMetadata(ctx, nil)
 	require.NoError(t, err)
+	seriesCount := len(metadata)
+	require.Equal(t, 2, seriesCount)
 	types.SeriesMetadataSlicePool.Put(&metadata, tracker)
 
-	for range series {
+	for range seriesCount {
 		_, err := parent.NextSeries(ctx)
 		require.NoError(t, err)
 		require.Equal(t, types.SliceSize(parent.pieces)+cacheableBytes(), trackedBytes(), "results of ranges that are not cacheable should be released after each series")
+		require.Equal(t, make([]SumOverTimeIntermediate, 3), parent.pieces[:cap(parent.pieces)], "released results should not be kept in memory")
+		require.Empty(t, parent.splits[0].(*UncachedSplit[SumOverTimeIntermediate]).rangeResults[0], "results of ranges that are not cacheable should not be kept in memory")
 	}
 
 	require.NoError(t, parent.FinishedReading(ctx))

@@ -441,7 +441,8 @@ func (m *FunctionOverRangeVectorSplit[T]) NextSeries(ctx context.Context) (types
 	pieces := m.pieces
 	piecesReferencedBytes := uint64(0)
 	defer func() {
-		clear(m.pieces[:cap(m.pieces)])
+		// Do not clear all of m.pieces, because a series can have results for only a few of many ranges.
+		clear(pieces)
 		m.MemoryConsumptionTracker.DecreaseMemoryConsumption(piecesReferencedBytes, limiter.RangeVectorSplittingIntermediateResults)
 	}()
 	for _, splitSeries := range splitSeriesList {
@@ -839,8 +840,9 @@ type UncachedSplit[T any] struct {
 	parent *FunctionOverRangeVectorSplit[T]
 
 	// Data to cache
-	// rangeResults and rangeSeriesMetadata are empty for ranges that won't be cached.
-	// seriesMetadata is nil if none of the ranges will be cached.
+	// rangeResults and rangeSeriesMetadata are empty for ranges that were not cacheable when the series were read.
+	// seriesMetadata is nil if none of the ranges were cacheable.
+	// Finalize can still make the ranges not cacheable. Their data then stays here until Close.
 	rangeResults        [][]T
 	rangeAnnotations    []*annotations.Annotations
 	seriesMetadata      []querierpb.SeriesMetadata
