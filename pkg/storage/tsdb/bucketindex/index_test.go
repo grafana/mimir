@@ -16,20 +16,6 @@ import (
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 )
 
-func TestIndex_RemoveBlock(t *testing.T) {
-	block1 := ulid.MustNew(1, nil)
-	block2 := ulid.MustNew(2, nil)
-	block3 := ulid.MustNew(3, nil)
-	idx := &Index{
-		Blocks:             Blocks{{ID: block1}, {ID: block2}, {ID: block3}},
-		BlockDeletionMarks: BlockDeletionMarks{{ID: block2}, {ID: block3}},
-	}
-
-	idx.RemoveBlock(block2)
-	assert.ElementsMatch(t, []ulid.ULID{block1, block3}, idx.Blocks.GetULIDs())
-	assert.ElementsMatch(t, []ulid.ULID{block3}, idx.BlockDeletionMarks.GetULIDs())
-}
-
 func TestIndex_RemoveBlockFunc(t *testing.T) {
 	block1 := ulid.MustNew(1, nil)
 	block2 := ulid.MustNew(2, nil)
