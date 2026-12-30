@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/querier/querierpb"
 	"github.com/grafana/mimir/pkg/streamingpromql/operators"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/plan/rangevectorsplitting/cache"
@@ -103,6 +104,57 @@ func TestCachedSplit_AnnotationsMemoryConsumption(t *testing.T) {
 
 	split.Close()
 	require.Zero(t, tracker.CurrentEstimatedMemoryConsumptionBytes())
+}
+
+func TestUncachedSplit_SeriesMetadataMemoryConsumption(t *testing.T) {
+	series := []labels.Labels{labels.FromStrings("series", "1"), labels.FromStrings("series", "2", "env", "test")}
+
+	// 8 bytes for each series index.
+	const indexSize = 2 * 8
+	// 32 bytes for each of the 2 SeriesMetadata, and 32 bytes for each of the 3 labels.
+	encodedMetadataSize := 2*32 + 3*32 + series[0].ByteSize() + series[1].ByteSize()
+
+	testCases := map[string]struct {
+		ranges               []Range
+		expectedMetadata     []querierpb.SeriesMetadata
+		expectedTrackedBytes uint64
+	}{
+		"no cacheable ranges": {
+			ranges:               []Range{{Start: 0, End: 1}, {Start: 1, End: 2}},
+			expectedTrackedBytes: indexSize,
+		},
+		"some cacheable ranges": {
+			ranges: []Range{{Start: 0, End: 1}, {Start: 1, End: 2, Cacheable: true}},
+			expectedMetadata: []querierpb.SeriesMetadata{
+				{Labels: mimirpb.FromLabelsToLabelAdapters(series[0])},
+				{Labels: mimirpb.FromLabelsToLabelAdapters(series[1])},
+			},
+			expectedTrackedBytes: indexSize + encodedMetadataSize,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			tracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+			split := &UncachedSplit[int]{
+				ranges:   tc.ranges,
+				operator: operators.NewTestRangeOperator(series, nil, nil, time.Millisecond, tracker),
+				parent:   &FunctionOverRangeVectorSplit[int]{MemoryConsumptionTracker: tracker},
+			}
+
+			metadata, err := split.SeriesMetadata(ctx, nil)
+			require.NoError(t, err)
+			require.Len(t, metadata, len(series))
+			types.SeriesMetadataSlicePool.Put(&metadata, tracker)
+
+			require.Equal(t, tc.expectedMetadata, split.seriesMetadata)
+			require.Equal(t, tc.expectedTrackedBytes, tracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.RangeVectorSplittingSeriesMetadata))
+
+			split.Close()
+			require.Zero(t, tracker.CurrentEstimatedMemoryConsumptionBytes())
+		})
+	}
 }
 
 func TestFunctionOverRangeVectorSplit_ResultsMemoryConsumption(t *testing.T) {

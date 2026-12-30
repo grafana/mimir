@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -839,6 +840,7 @@ type UncachedSplit[T any] struct {
 
 	// Data to cache
 	// rangeResults and rangeSeriesMetadata are empty for ranges that won't be cached.
+	// seriesMetadata is nil if none of the ranges will be cached.
 	rangeResults        [][]T
 	rangeAnnotations    []*annotations.Annotations
 	seriesMetadata      []querierpb.SeriesMetadata
@@ -917,18 +919,24 @@ func (p *UncachedSplit[T]) SeriesMetadata(ctx context.Context, _ types.Matchers)
 		return nil, err
 	}
 
-	// p.seriesMetadata keeps the label names and values in memory after the returned metadata is released, so include
-	// their size.
-	size := uint64(len(seriesMetadata)) * (uint64(unsafe.Sizeof(querierpb.SeriesMetadata{})) + types.IntSize) // #nosec G103 -- nosemgrep: use-of-unsafe-block
-	for _, s := range seriesMetadata {
-		size += s.Labels.ByteSize() + uint64(s.Labels.Len())*uint64(unsafe.Sizeof(mimirpb.LabelAdapter{})) // #nosec G103 -- nosemgrep: use-of-unsafe-block
+	hasCacheableRange := slices.ContainsFunc(p.ranges, func(r Range) bool { return r.Cacheable })
+	size := uint64(len(seriesMetadata)) * types.IntSize
+	if hasCacheableRange {
+		// p.seriesMetadata keeps the label names and values in memory after the returned metadata is released, so include
+		// their size. Until then, the estimate includes them twice.
+		size += uint64(len(seriesMetadata)) * uint64(unsafe.Sizeof(querierpb.SeriesMetadata{})) // #nosec G103 -- nosemgrep: use-of-unsafe-block
+		for _, s := range seriesMetadata {
+			size += s.Labels.ByteSize() + uint64(s.Labels.Len())*uint64(unsafe.Sizeof(mimirpb.LabelAdapter{})) // #nosec G103 -- nosemgrep: use-of-unsafe-block
+		}
 	}
 	if err := p.parent.MemoryConsumptionTracker.IncreaseMemoryConsumption(size, limiter.RangeVectorSplittingSeriesMetadata); err != nil {
 		return nil, err
 	}
 	p.seriesMetadataBytes = size
 
-	p.seriesMetadata = querierpb.EncodeSeriesMetadataSlice(seriesMetadata)
+	if hasCacheableRange {
+		p.seriesMetadata = querierpb.EncodeSeriesMetadataSlice(seriesMetadata)
+	}
 	p.localToMergedIdx = make([]int, len(seriesMetadata))
 
 	p.resultGetter = NewResultGetter(p.NextSeries)

@@ -90,7 +90,11 @@ func TestQuerySplitting_MemoryConsumptionEstimate(t *testing.T) {
 				require.InEpsilon(t, peakHeap, estimate, 0.25, "%s: estimated peak should be close to the peak live heap", name)
 			}
 
-			run("caching disabled", requestoptions.Options{CacheDisabled: true}, 0)
+			// Without series churn or caching, splitting holds little memory. Most of the live heap is then chunk metadata held
+			// by the storage, which the estimate does not include, whether or not the query is split.
+			if tc.newSeriesPerRange > 0 {
+				run("caching disabled", requestoptions.Options{CacheDisabled: true}, 0)
+			}
 			run("nothing cached", requestoptions.Options{}, 0)
 
 			backend.allowWrites = true
