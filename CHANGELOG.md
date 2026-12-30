@@ -44,6 +44,7 @@
 * [BUGFIX] Ingester: Fix `cortex_ingester_oldest_unshipped_block_timestamp_seconds` reading 0 when some tenants have shipped all of their blocks while other tenants still have unshipped blocks. #17360
 * [BUGFIX] Ingester: If a crash interrupts deletion of an idle TSDB, the ingester retries cleanup at startup and skips the TSDB if cleanup fails. #17843
 * [BUGFIX] Usage-tracker: Fix the client's asynchronous batched tracking sometimes not sending a batch when it reaches the maximum batch size. If the flush worker wasn't waiting at that moment, the flush signal was dropped, and the batch was only sent at the next batch delay tick. #17049
+* [BUGFIX] Store-gateway: Fix store-gateways loading blocks they no longer own when the ring changes during the initial blocks sync, for example when many store-gateways start at different times. This could fill the disk. The store-gateway now restarts the sync of a tenant's blocks if the ring changes while loading them, and syncs all tenants again once it's running if the ring has changed since the initial sync started. Previously, the blocks were only corrected at the next ring change or periodic sync. #17908
 
 ### Mixin
 

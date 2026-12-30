@@ -20,6 +20,7 @@ import (
 	"github.com/grafana/dskit/gate"
 	"github.com/grafana/dskit/multierror"
 	"github.com/grafana/dskit/services"
+	"github.com/oklog/ulid/v2"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -255,6 +256,20 @@ func (u *BucketStores) SyncBlocks(ctx context.Context) error {
 	return u.syncUsersBlocksWithRetries(ctx, func(ctx context.Context, store *BucketStore) error {
 		return store.SyncBlocks(ctx)
 	})
+}
+
+// ownersChanged returns whether the owners of any tenant's blocks have changed since the tenant was last synced.
+// This function must not be called while syncing blocks.
+func (u *BucketStores) ownersChanged() bool {
+	u.storesMu.RLock()
+	defer u.storesMu.RUnlock()
+
+	for _, store := range u.stores {
+		if store.ownersChanged() {
+			return true
+		}
+	}
+	return false
 }
 
 func (u *BucketStores) syncUsersBlocksWithRetries(ctx context.Context, f func(context.Context, *BucketStore) error) error {
@@ -595,9 +610,14 @@ func (u *BucketStores) getOrCreateStore(ctx context.Context, userID string) (*Bu
 	fetcherReg := prometheus.NewRegistry()
 	fetcherMetrics := NewBucketIndexBlockMetadataFetcherMetrics(fetcherReg, u.bucketStoreMetrics)
 
+	// The bucket store is created below, before the filter gets used.
+	shardingFilter := newShardingMetadataFilterAdapter(userID, u.shardingStrategy, func() []ulid.ULID {
+		return bs.blockSet.openBlocksULIDs()
+	})
+
 	// The sharding strategy filter MUST be before the ones we create here (order matters).
 	filters := []block.MetadataFilter{
-		NewShardingMetadataFilterAdapter(userID, u.shardingStrategy),
+		shardingFilter,
 		newMinTimeMetaFilter(u.cfg.BucketStore.IgnoreBlocksWithin),
 		// Use our own custom implementation.
 		NewIgnoreDeletionMarkFilter(userLogger, userBkt, u.cfg.BucketStore.IgnoreDeletionMarksInStoreGatewayDelay, u.cfg.BucketStore.MetaSyncConcurrency),
@@ -613,6 +633,7 @@ func (u *BucketStores) getOrCreateStore(ctx context.Context, userID string) (*Bu
 		WithIndexCache(u.indexCache),
 		WithQueryGate(u.queryGate),
 		WithLazyLoadingGate(u.lazyLoadingGate),
+		WithOwnersChanged(shardingFilter.OwnersChanged),
 	}
 
 	bs, err := NewBucketStore(

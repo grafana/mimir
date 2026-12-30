@@ -134,6 +134,10 @@ type StoreGateway struct {
 	ringLifecycler *ring.BasicLifecycler
 	ring           *ring.Ring
 
+	// Ring state right after the initial blocks sync, and whether the ring has changed during it.
+	ringAfterInitialSync         ring.ReplicationSet
+	ringChangedDuringInitialSync bool
+
 	// Subservices manager (ring, lifecycler)
 	subservices        *services.Manager
 	subservicesWatcher *services.FailureWatcher
@@ -317,6 +321,10 @@ func (g *StoreGateway) starting(ctx context.Context) (err error) {
 		}
 	}
 
+	// We ignore the error because in case of error it will return an empty
+	// replication set which we use to compare with the state after the initial sync.
+	ringBeforeInitialSync, _ := g.ring.GetAllHealthy(BlocksOwnerSync) // nolint:errcheck
+
 	// At this point, the instance is registered with some tokens
 	// and we can start the bucket stores.
 	g.bucketSync.WithLabelValues(syncReasonInitial).Inc()
@@ -341,6 +349,13 @@ func (g *StoreGateway) starting(ctx context.Context) (err error) {
 	}
 	level.Info(g.logger).Log("msg", "store-gateway is ACTIVE in the ring")
 
+	// The ring may have changed after some tenants have been synced by the initial sync. Comparing the ring before and
+	// after the initial sync also detects new tenants owned by this instance, while checking each synced tenant also
+	// detects a change which has been reverted in the meanwhile.
+	// We ignore the instances state because this instance has switched from JOINING to ACTIVE in the meanwhile.
+	g.ringAfterInitialSync, _ = g.ring.GetAllHealthy(BlocksOwnerSync) // nolint:errcheck
+	g.ringChangedDuringInitialSync = ring.HasReplicationSetChangedWithoutState(ringBeforeInitialSync, g.ringAfterInitialSync) || g.stores.ownersChanged()
+
 	return nil
 }
 
@@ -350,9 +365,13 @@ func (g *StoreGateway) running(ctx context.Context) error {
 	syncTicker := time.NewTicker(util.DurationWithJitter(g.storageCfg.BucketStore.SyncInterval, 0.2))
 	defer syncTicker.Stop()
 
-	ringLastState, _ := g.ring.GetAllHealthy(BlocksOwnerSync) // nolint:errcheck
+	ringLastState := g.ringAfterInitialSync
 	ringTicker := time.NewTicker(util.DurationWithJitter(g.gatewayCfg.ShardingRing.RingCheckPeriod, 0.2))
 	defer ringTicker.Stop()
+
+	if g.ringChangedDuringInitialSync {
+		g.syncStores(ctx, syncReasonRingChange)
+	}
 
 	for {
 		select {

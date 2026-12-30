@@ -22,6 +22,7 @@ import (
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/cache"
 	"github.com/grafana/dskit/flagext"
+	"github.com/grafana/dskit/ring"
 	"github.com/grafana/dskit/services"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
@@ -866,6 +867,10 @@ func (u *userShardingStrategy) FilterBlocks(_ context.Context, userID string, me
 		delete(metas, k)
 	}
 	return nil
+}
+
+func (u *userShardingStrategy) Owners(string) (ring.ReplicationSet, error) {
+	return ring.ReplicationSet{}, nil
 }
 
 // failFirstGetBucket is an objstore.Bucket wrapper which fails the first Get() request with a mocked error.

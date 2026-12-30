@@ -102,6 +102,8 @@ If a cluster cold starts or scales up to two or more store-gateway instances sim
 
 For example, in the event of a cold start, the first store-gateway that joins the ring might load all blocks because the sharding logic runs based on the current state of the ring, which contains one single store-gateway.
 
+If the ring topology changes while a store-gateway is loading the blocks of a tenant, the store-gateway stops loading them and restarts the synchronization of that tenant based on the current state of the ring.
+
 To reduce the likelihood of store-gateways starting at different times, you can configure the store-gateway to wait for a stable ring at startup. A ring is considered stable when no instance is added or removed from the ring for the minimum duration specified in the `-store-gateway.sharding-ring.wait-stability-min-duration` flag. If the ring continues to change after reaching the maximum duration specified in the `-store-gateway.sharding-ring.wait-stability-max-duration` flag, the store-gateway stops waiting for a stable ring and proceeds starting up.
 
 To enable waiting for the ring to be stable at startup, start the store-gateway with `-store-gateway.sharding-ring.wait-stability-min-duration=1m`, which is the recommended value for production systems.
