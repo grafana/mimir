@@ -114,6 +114,7 @@ type Config struct {
 	CompactionSkipFutureMaxTime      bool                    `yaml:"first_level_compaction_skip_future_max_time"`
 	CleanupInterval                  time.Duration           `yaml:"cleanup_interval" category:"advanced"`
 	CleanupConcurrency               int                     `yaml:"cleanup_concurrency" category:"advanced"`
+	CleanupShutdownGracePeriod       time.Duration           `yaml:"cleanup_shutdown_grace_period" category:"experimental"`
 	DeletionDelay                    time.Duration           `yaml:"deletion_delay" category:"advanced"`
 	TenantCleanupDelay               time.Duration           `yaml:"tenant_cleanup_delay" category:"advanced"`
 	MaxCompactionTime                time.Duration           `yaml:"max_compaction_time" category:"advanced"`
@@ -185,6 +186,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	f.BoolVar(&cfg.CompactionSkipFutureMaxTime, "compactor.first-level-compaction-skip-future-max-time", true, "When enabled, the compactor skips first-level compaction jobs if any source block has a MaxTime more recent than the wait period threshold. This prevents premature compaction of blocks that may still receive late-arriving data.")
 	f.DurationVar(&cfg.CleanupInterval, "compactor.cleanup-interval", 15*time.Minute, "How frequently the compactor should run blocks cleanup and maintenance, as well as update the bucket index.")
 	f.IntVar(&cfg.CleanupConcurrency, "compactor.cleanup-concurrency", 20, "Max number of tenants for which blocks cleanup and maintenance should run concurrently.")
+	f.DurationVar(&cfg.CleanupShutdownGracePeriod, "compactor.cleanup-shutdown-grace-period", 0, "How long the compactor waits on shutdown for in-progress blocks cleanup and maintenance to complete, before it cancels them. 0 = cancel immediately.")
 	f.StringVar(&cfg.CompactionJobsOrder, "compactor.compaction-jobs-order", CompactionOrderOldestFirst, fmt.Sprintf("The sorting to use when deciding which compaction jobs should run first for a given tenant. Supported values are: %s.", strings.Join(CompactionOrders, ", ")))
 	f.DurationVar(&cfg.DeletionDelay, "compactor.deletion-delay", 12*time.Hour, "Time before a block marked for deletion is deleted from bucket. "+
 		"If not 0, blocks will be marked for deletion and the compactor component will permanently delete blocks marked for deletion from the bucket. "+
@@ -613,6 +615,7 @@ func (c *MultitenantCompactor) starting(ctx context.Context) error {
 			DeletionDelay:                 c.compactorCfg.DeletionDelay,
 			CleanupInterval:               util.DurationWithJitter(c.compactorCfg.CleanupInterval, 0.1),
 			CleanupConcurrency:            c.compactorCfg.CleanupConcurrency,
+			ShutdownGracePeriod:           c.compactorCfg.CleanupShutdownGracePeriod,
 			TenantCleanupDelay:            c.compactorCfg.TenantCleanupDelay,
 			DeleteBlocksConcurrency:       defaultDeleteBlocksConcurrency,
 			GetDeletionMarkersConcurrency: defaultGetDeletionMarkersConcurrency,
@@ -638,7 +641,6 @@ func (c *MultitenantCompactor) starting(ctx context.Context) error {
 // and builds the ring-backed sharding strategy.
 func (c *MultitenantCompactor) startRing(ctx context.Context) error {
 	var err error
-
 	// With compartments enabled the compactor registers into its read compartment's own ring.
 	name, key := ringName, ringKey
 	if c.compactorCfg.Compartments.Enabled {
