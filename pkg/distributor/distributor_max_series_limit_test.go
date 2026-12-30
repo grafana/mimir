@@ -23,11 +23,16 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kfake"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	"google.golang.org/grpc/codes"
 
 	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/storage/ingest"
 	"github.com/grafana/mimir/pkg/usagetracker/usagetrackerclient"
+	"github.com/grafana/mimir/pkg/util/testkafka"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
@@ -211,6 +216,9 @@ func TestDistributor_Push_ShouldEnforceMaxSeriesLimits(t *testing.T) {
 				require.Equal(t, map[int32][]string{0: testData.expectedAcceptedSeries}, actualSeriesByPartition)
 			}
 
+			// The received bytes include the requests that the max series limit rejects.
+			require.Equal(t, float64(createWriteRequest().Size()), testutil.ToFloat64(distributors[0].receivedBytes.WithLabelValues(metricUserID)))
+
 			// Ensure the number of discarded samples has been correctly tracked.
 			if testData.expectedResourceExhaustedErrorCode {
 				require.NoError(t, testutil.GatherAndCompare(regs[0], strings.NewReader(fmt.Sprintf(`
@@ -284,7 +292,6 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 		expectedErrorMessage     string
 		expectedAcceptedMetricsA []string
 		expectedAcceptedMetricsC []string
-		expectAsync              bool
 	}{
 		"series rejected in one compartment": {
 			rejectedHashesC:          []uint64{hashC3},
@@ -302,11 +309,10 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 		"async when every compartment is far from its limit": {
 			canTrackAsyncA:           true,
 			canTrackAsyncC:           true,
-			expectAsync:              true,
 			expectedAcceptedMetricsA: []string{metricA, metricA},
 			expectedAcceptedMetricsC: []string{metricC, metricC, metricC},
 		},
-		"sync when one compartment is close to its limit": {
+		"sync only in the compartment that is close to its limit": {
 			canTrackAsyncA:           true,
 			canTrackAsyncC:           false,
 			rejectedHashesC:          []uint64{hashC3},
@@ -326,28 +332,11 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 			defaults.MaxActiveSeriesPerUser = userLimit
 			d.limits = validation.NewOverrides(*defaults, nil)
 
-			var (
-				expectedUsers    []usagetrackerclient.UserSeries
-				expectedRejected [][]uint64
-			)
-			if compartmentA < compartmentC {
-				expectedUsers = []usagetrackerclient.UserSeries{
-					{UserID: userA, Series: hashesA},
-					{UserID: userC, Series: hashesC},
-				}
-				expectedRejected = [][]uint64{testData.rejectedHashesA, testData.rejectedHashesC}
-			} else {
-				expectedUsers = []usagetrackerclient.UserSeries{
-					{UserID: userC, Series: hashesC},
-					{UserID: userA, Series: hashesA},
-				}
-				expectedRejected = [][]uint64{testData.rejectedHashesC, testData.rejectedHashesA}
-			}
-
 			usageTracker := &usageTrackerClientMock{}
 			usageTracker.On("CanTrackAsync", userA).Return(testData.canTrackAsyncA)
 			usageTracker.On("CanTrackAsync", userC).Return(testData.canTrackAsyncC)
-			usageTracker.On("TrackSeriesMulti", mock.Anything, expectedUsers).Return(expectedRejected, nil)
+			usageTracker.On("TrackSeries", mock.Anything, userA, hashesA).Return(testData.rejectedHashesA, nil)
+			usageTracker.On("TrackSeries", mock.Anything, userC, hashesC).Return(testData.rejectedHashesC, nil)
 			usageTracker.On("TrackSeriesAsync", mock.Anything, userA, mock.Anything).Return(nil)
 			usageTracker.On("TrackSeriesAsync", mock.Anything, userC, mock.Anything).Return(nil)
 
@@ -363,15 +352,22 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 				require.NotNil(t, res)
 			}
 
-			if testData.expectAsync {
-				usageTracker.AssertNumberOfCalls(t, "TrackSeriesAsync", 2)
-				usageTracker.AssertCalled(t, "TrackSeriesAsync", mock.Anything, userA, hashesA)
-				usageTracker.AssertCalled(t, "TrackSeriesAsync", mock.Anything, userC, hashesC)
-				usageTracker.AssertNumberOfCalls(t, "TrackSeriesMulti", 0)
-			} else {
-				usageTracker.AssertNumberOfCalls(t, "TrackSeriesMulti", 1)
-				usageTracker.AssertCalled(t, "TrackSeriesMulti", mock.Anything, expectedUsers)
-				usageTracker.AssertNumberOfCalls(t, "TrackSeriesAsync", 0)
+			// Each compartment decides on its own whether it tracks its series asynchronously.
+			for _, compartment := range []struct {
+				user          string
+				hashes        []uint64
+				canTrackAsync bool
+			}{
+				{user: userA, hashes: hashesA, canTrackAsync: testData.canTrackAsyncA},
+				{user: userC, hashes: hashesC, canTrackAsync: testData.canTrackAsyncC},
+			} {
+				if compartment.canTrackAsync {
+					usageTracker.AssertCalled(t, "TrackSeriesAsync", mock.Anything, compartment.user, compartment.hashes)
+					usageTracker.AssertNotCalled(t, "TrackSeries", mock.Anything, compartment.user, mock.Anything)
+				} else {
+					usageTracker.AssertCalled(t, "TrackSeries", mock.Anything, compartment.user, compartment.hashes)
+					usageTracker.AssertNotCalled(t, "TrackSeriesAsync", mock.Anything, compartment.user, mock.Anything)
+				}
 			}
 
 			recordsA := readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{compartmentTopics[compartmentA]}, numCompartments, time.Second)
@@ -379,6 +375,82 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 			require.Equal(t, testData.expectedAcceptedMetricsA, metricNamesFromRecords(t, recordsA))
 			require.Equal(t, testData.expectedAcceptedMetricsC, metricNamesFromRecords(t, recordsC))
 		})
+	}
+}
+
+func TestDistributor_Push_ShouldWriteMetadataWhenAllSeriesAreRejected(t *testing.T) {
+	const (
+		userID          = "user"
+		metricName      = "metric_a"
+		numCompartments = 3
+	)
+
+	for _, compartmentsEnabled := range []bool{false, true} {
+		for _, writeFails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("compartments enabled: %t, write fails: %t", compartmentsEnabled, writeFails), func(t *testing.T) {
+				t.Parallel()
+
+				var (
+					d             *Distributor
+					kafkaCluster  *kfake.Cluster
+					topics        = []string{kafkaTopic}
+					numPartitions = int32(1)
+				)
+				if compartmentsEnabled {
+					d, kafkaCluster, topics = prepareCompartmentsTestDistributor(t, numCompartments)
+					numPartitions = numCompartments
+				} else {
+					var distributors []*Distributor
+					distributors, _, _, kafkaCluster = prepare(t, prepConfig{
+						numDistributors:         1,
+						ingestStorageEnabled:    true,
+						ingestStoragePartitions: numPartitions,
+						limits:                  prepareDefaultLimits(),
+					})
+					d = distributors[0]
+				}
+
+				if writeFails {
+					kafkaCluster.ControlKey(int16(kmsg.Produce), func(req kmsg.Request) (kmsg.Response, error, bool) {
+						kafkaCluster.KeepControl()
+						topic := req.(*kmsg.ProduceRequest).Topics[0]
+						return testkafka.CreateProduceResponseError(req.GetVersion(), topic.Topic, topic.Partitions[0].Partition, kerr.TopicAuthorizationFailed), nil, true
+					})
+				}
+
+				series := makeTimeseries([]string{model.MetricNameLabel, metricName}, makeSamples(time.Now().UnixMilli(), 1), nil, nil)
+				seriesHash := labels.StableHash(mimirpb.FromLabelAdaptersToLabels(series.Labels))
+				usageTracker := &usageTrackerClientMock{}
+				usageTracker.On("CanTrackAsync", mock.Anything).Return(false)
+				usageTracker.On("TrackSeries", mock.Anything, mock.Anything, mock.Anything).Return([]uint64{seriesHash}, nil)
+				d.cfg.UsageTrackerEnabled = true
+				d.usageTrackerClient = usageTracker
+
+				_, err := d.Push(user.InjectOrgID(context.Background(), userID), &mimirpb.WriteRequest{
+					Timeseries: []mimirpb.PreallocTimeseries{series},
+					Metadata:   []*mimirpb.MetricMetadata{{MetricFamilyName: metricName, Type: mimirpb.COUNTER, Help: "help"}},
+				})
+				if writeFails {
+					// The client must retry, so the write error takes precedence over the rejection of the series.
+					requirePushErrorWithCause(t, err, codes.Internal, mimirpb.ERROR_CAUSE_UNKNOWN)
+					return
+				}
+				requirePushErrorWithCause(t, err, codes.ResourceExhausted, mimirpb.ERROR_CAUSE_ACTIVE_SERIES_LIMITED)
+
+				var writtenMetadata []string
+				for _, record := range readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), topics, numPartitions, time.Second) {
+					var written mimirpb.PreallocWriteRequest
+					require.NoError(t, ingest.DeserializeRecordContent(record.Value, &written, ingest.ParseRecordVersion(record)))
+					for _, metadata := range written.Metadata {
+						writtenMetadata = append(writtenMetadata, metadata.MetricFamilyName)
+					}
+					for _, ts := range written.Timeseries {
+						require.Empty(t, ts.Samples)
+					}
+				}
+				require.Equal(t, []string{metricName}, writtenMetadata)
+			})
+		}
 	}
 }
 

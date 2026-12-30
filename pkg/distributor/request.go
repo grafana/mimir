@@ -55,6 +55,11 @@ type Request struct {
 	// scheme for this request. This is used by the OTLP handler to auto-upgrade the
 	// validation scheme to UTF-8 when translation headers produce UTF-8 names.
 	nameValidationSchemeOverride *model.ValidationScheme
+
+	// readCompartment is the read compartment of all the series and metadata of the request. It is set
+	// by prePushSplitByReadCompartmentMiddleware, also when the client request is not split because all
+	// its data is in one read compartment. It should not be read when compartments are disabled.
+	readCompartment int
 }
 
 func newRequest(p supplierFunc) *Request {
