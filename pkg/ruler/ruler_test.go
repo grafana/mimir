@@ -3520,6 +3520,8 @@ func TestRuleGroupNextToken(t *testing.T) {
 			base64.URLEncoding.EncodeToString([]byte("noseparator")),
 			// Valid base64 prefix with the padding stripped.
 			strings.TrimRight(validToken, "="),
+			// The namespace is not a valid path escaped string.
+			base64.URLEncoding.EncodeToString([]byte("100%/g")),
 		} {
 			_, _, ok := parseRuleGroupNextToken(token)
 			require.False(t, ok, "token %q", token)

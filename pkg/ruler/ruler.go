@@ -1526,15 +1526,15 @@ func (r *Ruler) getLocalRules(ctx context.Context, userID string, req RulesReque
 }
 
 // getRuleGroupNextToken returns the pagination token pointing at the given rule group, encoded as
-// base64("<namespace>/<group>"). The namespace has '%' and '/' escaped (as "%25" and "%2F") so that the first '/'
-// always separates the namespace from the group name, which can itself contain '/'.
+// base64("<namespace>/<group>"). The namespace is path escaped so that the first '/' always separates the namespace
+// from the group name, which can itself contain '/'.
 func getRuleGroupNextToken(namespace, group string) string {
-	escapedNamespace := strings.NewReplacer("%", "%25", "/", "%2F").Replace(namespace)
-	return base64.URLEncoding.EncodeToString([]byte(escapedNamespace + "/" + group))
+	return base64.URLEncoding.EncodeToString([]byte(url.PathEscape(namespace) + "/" + group))
 }
 
 // parseRuleGroupNextToken returns the namespace and group name of a token created by getRuleGroupNextToken.
-// It returns false if the token is not valid base64 or has no namespace and group separator.
+// It returns false if the token is not valid base64, has no namespace and group separator, or has an invalid
+// escaped namespace.
 func parseRuleGroupNextToken(token string) (namespace, group string, ok bool) {
 	decoded, err := base64.URLEncoding.DecodeString(token)
 	if err != nil {
@@ -1546,8 +1546,10 @@ func parseRuleGroupNextToken(token string) (namespace, group string, ok bool) {
 		return "", "", false
 	}
 
-	// Only undo the escaping done by getRuleGroupNextToken: namespaces without '%' and '/' are not escaped.
-	namespace = strings.NewReplacer("%2F", "/", "%25", "%").Replace(escapedNamespace)
+	namespace, err = url.PathUnescape(escapedNamespace)
+	if err != nil {
+		return "", "", false
+	}
 	return namespace, group, true
 }
 
