@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -63,17 +64,22 @@ func testQuerierTenantIsolation(t *testing.T, fromBlocks bool) {
 		c, err := e2emimir.NewClient(mimir.HTTPEndpoint(), mimir.HTTPEndpoint(), "", "", tenant)
 		require.NoError(t, err)
 
-		series := make([]prompb.TimeSeries, 0, len(samples))
+		req := &prompb.WriteRequest{}
 		for _, sample := range samples {
-			series = append(series, prompb.TimeSeries{
+			req.Timeseries = append(req.Timeseries, prompb.TimeSeries{
 				Labels: metricToPrompbLabels(sample.Metric),
 				Samples: []prompb.Sample{
 					{Timestamp: start.UnixMilli(), Value: float64(sample.Value) - 1},
 					{Timestamp: end.UnixMilli(), Value: float64(sample.Value)},
 				},
 			})
+			req.Metadata = append(req.Metadata, prompb.MetricMetadata{
+				MetricFamilyName: string(sample.Metric[model.MetricNameLabel]),
+				Type:             prompb.MetricMetadata_GAUGE,
+				Help:             "Help for " + tenant,
+			})
 		}
-		res, err := c.Push(series)
+		res, err := c.PushRW1(req)
 		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, res.StatusCode)
 		return c
@@ -86,6 +92,26 @@ func testQuerierTenantIsolation(t *testing.T, fromBlocks bool) {
 		flushIngesterBlocks(t, mimir)
 		require.NoError(t, mimir.WaitSumMetrics(e2e.GreaterOrEqual(2), "cortex_ingester_shipper_uploads_total"))
 		require.NoError(t, mimir.WaitSumMetrics(e2e.GreaterOrEqual(2), "cortex_bucket_store_blocks_loaded"))
+	} else {
+		// Only ingesters serve metric metadata.
+		t.Run("metric metadata", func(t *testing.T) {
+			check := func(c *e2emimir.Client, private, help string) {
+				t.Helper()
+				res, err := c.GetPrometheusMetadata("")
+				require.NoError(t, err)
+				defer res.Body.Close()
+				require.Equal(t, http.StatusOK, res.StatusCode)
+				var got metadataResponse
+				require.NoError(t, json.NewDecoder(res.Body).Decode(&got))
+				require.Equal(t, "success", got.Status)
+				require.Equal(t, map[string][]metadataResponseItem{
+					private:         {{Type: "gauge", Help: help}},
+					"shared_metric": {{Type: "gauge", Help: help}},
+				}, got.Data)
+			}
+			check(a, "tenant_a_only", "Help for tenant-a")
+			check(b, "tenant_b_only", "Help for tenant-b")
+		})
 	}
 
 	t.Run("instant queries", func(t *testing.T) {
