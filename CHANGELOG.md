@@ -6,6 +6,7 @@
 
 * [BUGFIX] Alertmanager: Fix tenants without a configuration getting no Alertmanager when the fallback configuration (`-alertmanager.configs.fallback`) fails validation. For example, the fallback loads files or has an SNS receiver without explicit credentials. The load-time validation added in #17317 now checks tenant configuration only. #17437
 * [BUGFIX] Update to Go v1.26.12 to address [CVE-2026-97044](https://pkg.go.dev/vuln/GO-2026-7051), [CVE-2026-97047](https://pkg.go.dev/vuln/GO-2026-7052), [CVE-2026-97048](https://pkg.go.dev/vuln/GO-2026-7037), [CVE-2026-97049](https://pkg.go.dev/vuln/GO-2026-7039), [CVE-2026-97053](https://pkg.go.dev/vuln/GO-2026-7049), and [CVE-2026-97054](https://pkg.go.dev/vuln/GO-2026-6859). #17900
+* [ENHANCEMENT] Upgrade Go to 1.27.5.
 
 ## 2.17.12
 
