@@ -4,6 +4,7 @@ package compartments
 
 import (
 	"fmt"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -63,6 +64,55 @@ func TestRouter_CompartmentForMetric(t *testing.T) {
 			assert.Equal(t, r.TopicForCompartment(r.CompartmentForMetric("user-1", name)), r.TopicForMetric("user-1", name))
 		}
 	})
+}
+
+func TestRouter_ClassicHistogramSuffixes(t *testing.T) {
+	const userID = "user-1"
+	r := NewRouter(16)
+
+	t.Run("classic histogram suffixes route to the same compartment as the base name", func(t *testing.T) {
+		for i := 0; i < 1000; i++ {
+			base := "http_request_duration_seconds_" + strconv.Itoa(i)
+			want := r.CompartmentForMetric(userID, base)
+			for _, suffix := range []string{"_bucket", "_sum", "_count"} {
+				name := base + suffix
+				require.Equal(t, want, r.CompartmentForMetric(userID, name), "metric %s", name)
+				series := mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(model.MetricNameLabel, name, "le", "0.5"))
+				require.Equal(t, want, r.CompartmentForSeries(userID, name, series), "series %s", name)
+				exact := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, name)}
+				require.Equal(t, []int{want}, r.CompartmentsForMatchers(userID, exact), "matcher %s", name)
+			}
+			re := []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, model.MetricNameLabel, base+"_(bucket|sum|count)")}
+			require.Equal(t, []int{want}, r.CompartmentsForMatchers(userID, re), "regexp for %s", base)
+		}
+	})
+
+	t.Run("routingMetricName edge cases", func(t *testing.T) {
+		cases := map[string]string{
+			"foo_bucket":     "foo",
+			"foo_sum":        "foo",
+			"foo_count":      "foo",
+			"foo_sum_bucket": "foo_sum",
+			"_bucket":        "_bucket",
+			"_sum":           "_sum",
+			"_count":         "_count",
+			"foo_total":      "foo_total",
+			"foo_buckets":    "foo_buckets",
+			"foo_summary":    "foo_summary",
+			"foo_counter":    "foo_counter",
+			"bucket":         "bucket",
+			"":               "",
+		}
+		for in, want := range cases {
+			assert.Equal(t, want, routingMetricName(in), "input %q", in)
+		}
+	})
+}
+
+func TestRoutingMetricName_Inlined(t *testing.T) {
+	out, err := exec.Command("go", "build", "-gcflags=-m", ".").CombinedOutput()
+	require.NoError(t, err, string(out))
+	assert.Contains(t, string(out), "inlining call to routingMetricName", "routingMetricName is on the hot write path and must stay within Go's inline budget")
 }
 
 func TestRouter_CompartmentsForMatchers(t *testing.T) {
@@ -177,6 +227,54 @@ func TestNewRouter(t *testing.T) {
 		none := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "test")}
 		assert.ElementsMatch(t, []int{0, 1, 2, 3}, r.CompartmentsForMatchers("user-1", none))
 	})
+}
+
+func BenchmarkRoutingMetricName(b *testing.B) {
+	workloads := map[string][]string{
+		"non_histogram": {
+			"http_requests_total",
+			"node_cpu_seconds_total",
+			"process_resident_memory_bytes",
+			"up",
+			"go_goroutines",
+			"kube_pod_status_phase",
+			"container_memory_limit",
+			"grpc_server_started_total",
+		},
+		"bucket": {
+			"http_request_duration_seconds_bucket",
+			"grpc_server_handling_seconds_bucket",
+			"db_query_duration_seconds_bucket",
+			"request_size_bytes_bucket",
+		},
+		"sum_and_count": {
+			"http_request_duration_seconds_sum",
+			"http_request_duration_seconds_count",
+			"grpc_server_handling_seconds_sum",
+			"grpc_server_handling_seconds_count",
+		},
+		"mixed": {
+			"http_requests_total",
+			"http_request_duration_seconds_bucket",
+			"http_request_duration_seconds_bucket",
+			"http_request_duration_seconds_bucket",
+			"http_request_duration_seconds_sum",
+			"http_request_duration_seconds_count",
+			"node_cpu_seconds_total",
+			"process_resident_memory_bytes",
+			"up",
+			"container_memory_limit",
+		},
+	}
+	var sink string
+	for name, inputs := range workloads {
+		b.Run(name, func(b *testing.B) {
+			for i := 0; b.Loop(); i++ {
+				sink = routingMetricName(inputs[i%len(inputs)])
+			}
+		})
+	}
+	_ = sink
 }
 
 func BenchmarkRouter_CompartmentForMetric(b *testing.B) {

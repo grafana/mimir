@@ -236,13 +236,21 @@ func (r *MultiClusterPartitionReader) EnforceReadMaxDelay(maxDelay time.Duration
 }
 
 // WaitReadConsistencyUntilOffsets waits, for every Kafka cluster in parallel, until that cluster's reader
-// has consumed up to its own offset. The offsets must cover exactly one offset per Kafka cluster; a
-// mismatch is an invariant violation by the caller. Each per-cluster offset is forwarded to that cluster's
-// reader as-is, so a negative offset is handled identically to the single-cluster reader (an empty
-// partition returns immediately).
+// has consumed up to its own offset. Each per-cluster offset is forwarded to that cluster's reader as-is,
+// so a negative offset is handled identically to the single-cluster reader (an empty partition returns
+// immediately).
+//
+// The caller and the reader can disagree on the number of Kafka clusters while the number of write
+// compartments increases, because the components don't all restart at the same time:
+//   - A reader that got no offset waits for the last produced offset of its Kafka cluster.
+//   - An offset of a Kafka cluster that this reader doesn't consume is ignored when it is negative,
+//     because nothing was produced there. Otherwise it is an error: that Kafka cluster holds records
+//     that this reader can't see.
 func (r *MultiClusterPartitionReader) WaitReadConsistencyUntilOffsets(ctx context.Context, offsets kmeta.PartitionOffsets) error {
-	if offsets.NumKafkaClusters() != len(r.readers) {
-		return fmt.Errorf("the multi-cluster partition reader consumes from %d Kafka clusters but was given read consistency offsets for %d", len(r.readers), offsets.NumKafkaClusters())
+	for kafkaClusterID := len(r.readers); kafkaClusterID < offsets.NumKafkaClusters(); kafkaClusterID++ {
+		if offset := offsets.ForKafkaCluster(kafkaClusterID); offset >= 0 {
+			return fmt.Errorf("the multi-cluster partition reader consumes from %d Kafka clusters but was given the read consistency offset %d for write compartment %d", len(r.readers), offset, kafkaClusterID)
+		}
 	}
 
 	// errgroup.WithContext cancels gctx on the first error, and each per-cluster wait honors gctx, so a
@@ -251,6 +259,9 @@ func (r *MultiClusterPartitionReader) WaitReadConsistencyUntilOffsets(ctx contex
 	g, gctx := errgroup.WithContext(ctx)
 	for kafkaClusterID, reader := range r.readers {
 		g.Go(func() error {
+			if kafkaClusterID >= offsets.NumKafkaClusters() {
+				return errors.Wrapf(reader.WaitReadConsistencyUntilLastProducedOffset(gctx), "write compartment %d", kafkaClusterID)
+			}
 			offset := offsets.ForKafkaCluster(kafkaClusterID)
 			err := reader.WaitReadConsistencyUntilOffsets(gctx, kmeta.NewSingleClusterPartitionOffsets(offset))
 			return errors.Wrapf(err, "write compartment %d", kafkaClusterID)

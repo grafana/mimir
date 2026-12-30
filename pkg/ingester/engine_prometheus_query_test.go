@@ -41,7 +41,7 @@ func TestPrometheusEngineQueryStreamFailures(t *testing.T) {
 	engine := &prometheusEngine{db: db}
 	hints := initSelectHints(0, 200)
 	matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "__name__", "requests")}
-	_, err = engine.queryStream(hints, matchers, false, 1, &mockQueryStreamServer{ctx: t.Context()})
+	_, err = engine.queryStream(hints, matchers, nil, false, 1, &mockQueryStreamServer{ctx: t.Context()})
 	require.ErrorIs(t, err, openErr)
 	openErr = nil
 
@@ -58,7 +58,7 @@ func TestPrometheusEngineQueryStreamFailures(t *testing.T) {
 				}
 				return sendErr
 			}
-			_, err := engine.queryStream(hints, matchers, false, 1, stream)
+			_, err := engine.queryStream(hints, matchers, nil, false, 1, stream)
 			require.ErrorIs(t, err, sendErr)
 			require.Equal(t, 1, querier.closes)
 		})

@@ -2737,12 +2737,6 @@ The `query_scheduler` block configures the query-scheduler.
 # CLI flag: -query-scheduler.querier-forget-delay
 [querier_forget_delay: <duration> | default = 0s]
 
-# (experimental) Enable the cortex_query_scheduler_queue_max_wait_seconds
-# metric, which reports how long the oldest request still waiting in the queue
-# has been waiting. Disabling it skips the per-tick scan over inflight requests.
-# CLI flag: -query-scheduler.queue-max-wait-metric-enabled
-[queue_max_wait_metric_enabled: <boolean> | default = true]
-
 # (experimental) Enable the cortex_query_scheduler_max_queue_length metric,
 # which reports the per-tenant peak queue length observed since the last scrape.
 # Disabling it skips per-tenant peak tracking on enqueue and dequeue.
@@ -5195,6 +5189,13 @@ The `limits` block configures default and per-tenant limits imposed by component
 # longer than the configured number of bytes. 0 to disable the limit.
 # CLI flag: -query-frontend.query-sharding-max-regexp-size-bytes
 [query_sharding_max_regexp_size_bytes: <int> | default = 4096]
+
+# (experimental) Enable sharding eligible queries by a subset of labels, such as
+# the grouping labels of an aggregation, instead of by all labels of each
+# series. Only applies when query sharding is performed inside the Mimir query
+# engine (MQE).
+# CLI flag: -query-frontend.query-sharding-subset-labels-enabled
+[query_sharding_subset_labels_enabled: <boolean> | default = false]
 
 # (experimental) The max number of sharded queries that can be run for a
 # cardinality (active series and active native histogram metrics) request. 0 to

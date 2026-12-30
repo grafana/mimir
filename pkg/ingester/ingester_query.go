@@ -532,7 +532,7 @@ func (i *Ingester) QueryStream(req *client.QueryRequest, stream client.Ingester_
 	selectHints = configSelectHintsWithDisabledTrimming(selectHints)
 
 	unordered := i.limits.OutOfOrderTimeWindow(db.userID) > 0
-	stats, err := db.engine().queryStream(selectHints, matchers, unordered, req.StreamingChunksBatchSize, stream)
+	stats, err := db.engine().queryStream(selectHints, matchers, shard, unordered, req.StreamingChunksBatchSize, stream)
 	if err != nil {
 		return err
 	}
@@ -575,7 +575,7 @@ func putChunkSeriesNode(sn *chunkSeriesNode) {
 	chunkSeriesNodePool.Put(sn)
 }
 
-func sendStreamingQuerySeries(ctx context.Context, q storage.ChunkQuerier, hints *storage.SelectHints, matchers []*labels.Matcher, stream client.Ingester_QueryStreamServer) (*chunkSeriesNode, int, error) {
+func sendStreamingQuerySeries(ctx context.Context, q storage.ChunkQuerier, hints *storage.SelectHints, matchers []*labels.Matcher, shard *sharding.ShardSelector, stream client.Ingester_QueryStreamServer) (*chunkSeriesNode, int, error) {
 	// Series must be sorted so that they can be read by the querier in the order the PromQL engine expects.
 	ss := q.Select(ctx, true, hints, matchers...)
 	if ss.Err() != nil {
@@ -595,9 +595,19 @@ func sendStreamingQuerySeries(ctx context.Context, q storage.ChunkQuerier, hints
 	allSeriesList := getChunkSeriesNode()
 	lastSeriesNode := allSeriesList
 	seriesCount := 0
+	isShardedByLabels := shard != nil && len(shard.ByLabels) > 0
+	var shardHashBuffer []byte
 
 	for ss.Next() {
 		cs := ss.At()
+		lbls := cs.Labels()
+		if isShardedByLabels {
+			var hash uint64
+			hash, shardHashBuffer = lbls.HashForLabels(shardHashBuffer, shard.ByLabels...)
+			if hash%shard.ShardCount != shard.ShardIndex {
+				continue
+			}
+		}
 
 		if len(lastSeriesNode.series) == chunkSeriesNodeSize {
 			newNode := getChunkSeriesNode()
@@ -612,7 +622,6 @@ func sendStreamingQuerySeries(ctx context.Context, q storage.ChunkQuerier, hints
 			return nil, 0, errors.Wrap(err, "getting ChunkSeries chunk count")
 		}
 
-		lbls := cs.Labels()
 		seriesInBatch = append(seriesInBatch, client.QueryStreamSeries{
 			Labels:     mimirpb.FromLabelsToLabelAdapters(lbls),
 			ChunkCount: int64(chunkCount),
@@ -768,8 +777,8 @@ func initSelectHints(start, end int64) *storage.SelectHints {
 }
 
 func configSelectHintsWithShard(hints *storage.SelectHints, shard *sharding.ShardSelector) *storage.SelectHints {
-	if shard != nil {
-		// If query sharding is enabled, we need to pass it along with hints.
+	if shard != nil && len(shard.ByLabels) == 0 {
+		// If query sharding by block (i.e. when ByLabels is empty) is enabled, we need to pass it along with hints.
 		hints.ShardIndex = shard.ShardIndex
 		hints.ShardCount = shard.ShardCount
 	}
@@ -843,9 +852,9 @@ func (i *Ingester) enforceReadConsistency(ctx context.Context, tenantID string) 
 		// Check if request already contains the minimum offset we have to guarantee being queried
 		// for our partition.
 		//
-		// WaitReadConsistencyUntilOffsets validates that the offsets cover exactly the Kafka clusters the
-		// reader consumes from, returning an error on mismatch: that is an invariant violation (e.g. a
-		// query-frontend and ingester disagreeing on the number of write compartments) we want surfaced.
+		// The query-frontend and the ingester can disagree on the number of write compartments while it
+		// increases. WaitReadConsistencyUntilOffsets handles that, and only returns an error when the
+		// offsets show records in a Kafka cluster that the reader doesn't consume.
 		if encoded, ok := api.ReadConsistencyEncodedOffsetsFromContext(ctx); ok {
 			if offsets, ok := encoded.Lookup(i.cfg.ReadCompartmentID, i.ingestPartitionID); ok {
 				spanLog.DebugLog("msg", "enforcing strong read consistency", "offsets", offsets)

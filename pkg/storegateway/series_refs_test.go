@@ -2029,6 +2029,202 @@ func TestMetasToChunkRefs(t *testing.T) {
 	}
 }
 
+func TestOpenBlockSeriesChunkRefsSetsIterator_SubsetLabelSharding(t *testing.T) {
+	series := []labels.Labels{
+		labels.FromStrings("__name__", "test", "group", "a", "other", "x"),
+		labels.FromStrings("__name__", "test", "group", "a", "other", "y"),
+		labels.FromStrings("__name__", "test", "group", "b", "other", "x"),
+		labels.FromStrings("__name__", "test", "group", "b"),
+		labels.FromStrings("__name__", "test", "other", "x"),
+		labels.FromStrings("__name__", "test", "other", "y"),
+	}
+	slices.SortFunc(series, labels.Compare)
+	testBlock := fixtures.SetupTestBlock(test.NewTB(t), func(tb testing.TB, appenderFactory func() storage.AppenderV2) {
+		appender := appenderFactory()
+		for _, lset := range series {
+			_, err := appender.Append(0, lset, 0, 0, 0, nil, nil, storage.AOptions{})
+			require.NoError(tb, err)
+		}
+		require.NoError(tb, appender.Commit())
+	})
+	b := testBlockToBucketBlock(t, testBlock)()
+	indexr := b.indexReader(selectAllStrategy{})
+	matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "__name__", "test")}
+	postings, _, err := indexr.ExpandedPostings(t.Context(), matchers, newSafeQueryStats())
+	require.NoError(t, err)
+
+	const shardCount = 3
+
+	// Every row asserts that, for each shard, the iterator returns the series owning that shard's
+	// subset-label hash, that every series is returned by exactly one shard, and that the series hash cache
+	// is neither read nor written.
+	testCases := []struct {
+		name      string
+		byLabels  []string
+		batchSize int
+		strategy  seriesIteratorStrategy
+		// poisonHashCache stores hash 0 for every series: if the iterator used the cache, shard 0 would own everything.
+		poisonHashCache bool
+		// runs is how many times all shards are queried against the same index cache.
+		runs int
+	}{
+		{name: "one label, batch of 1", byLabels: []string{"group"}, batchSize: 1, strategy: defaultStrategy, runs: 1},
+		{name: "one label, batch of 4", byLabels: []string{"group"}, batchSize: 4, strategy: defaultStrategy, runs: 1},
+		{name: "two labels", byLabels: []string{"group", "other"}, batchSize: 4, strategy: defaultStrategy, runs: 1},
+		{name: "label that no series has", byLabels: []string{"missing"}, batchSize: 4, strategy: defaultStrategy, runs: 1},
+		{name: "no chunk refs", byLabels: []string{"group"}, batchSize: 4, strategy: noChunkRefs, runs: 1},
+		{name: "no chunk refs, overlapping min/max time", byLabels: []string{"group"}, batchSize: 4, strategy: noChunkRefs | overlapMintMaxt, runs: 1},
+		{name: "poisoned hash cache", byLabels: []string{"group"}, batchSize: 4, strategy: defaultStrategy, poisonHashCache: true, runs: 1},
+		{name: "poisoned hash cache, no chunk refs", byLabels: []string{"group"}, batchSize: 4, strategy: noChunkRefs, poisonHashCache: true, runs: 1},
+		{name: "second run hits the series-for-postings cache", byLabels: []string{"group"}, batchSize: 4, strategy: noChunkRefs, runs: 2},
+		{name: "second run hits the series-for-postings cache, overlapping min/max time", byLabels: []string{"group"}, batchSize: 4, strategy: noChunkRefs | overlapMintMaxt, runs: 2},
+		{name: "second run, default strategy", byLabels: []string{"group"}, batchSize: 4, strategy: defaultStrategy, runs: 2},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			hashCache := hashcache.NewSeriesHashCache(1024 * 1024).GetBlockCache(b.meta.ULID.String())
+			if tc.poisonHashCache {
+				for _, id := range postings {
+					hashCache.Store(id, 0)
+				}
+			}
+			indexCache := newInMemoryIndexCache(t)
+
+			for run := range tc.runs {
+				var allSeries []labels.Labels
+				for shardIndex := range uint64(shardCount) {
+					shard := &sharding.ShardSelector{ShardIndex: shardIndex, ShardCount: shardCount, ByLabels: tc.byLabels}
+
+					// Ownership is computed independently of the code under test, from the labels in the selector only.
+					var expected []labels.Labels
+					for _, lset := range series {
+						if hash, _ := lset.HashForLabels(nil, tc.byLabels...); hash%shardCount == shardIndex {
+							expected = append(expected, lset)
+						}
+					}
+
+					stats := newSafeQueryStats()
+					it, err := openBlockSeriesChunkRefsSetsIterator(t.Context(), tc.batchSize, "tenant", indexr, indexCache, b.meta, matchers, shard, cachedSeriesHasher{hashCache}, tc.strategy, b.meta.MinTime, b.meta.MaxTime, stats, log.NewNopLogger(), nil)
+					require.NoError(t, err)
+					sets := readAllSeriesChunkRefsSet(it)
+					require.NoError(t, it.Err())
+
+					actual := extractLabelsFromSeriesChunkRefsSets(sets)
+					assert.Equal(t, expected, actual, "run=%d shard=%s", run, shard.LabelValue())
+					assert.Zero(t, stats.export().seriesHashCacheRequests)
+					if run > 0 && tc.strategy.isNoChunkRefsOnEntireBlock() && len(expected) > 0 {
+						assert.Less(t, stats.export().seriesFetched, len(series), "run=%d shard=%s: cached series must not be loaded again", run, shard.LabelValue())
+					}
+					for _, set := range sets {
+						for _, s := range set.series {
+							if tc.strategy.isNoChunkRefs() {
+								assert.Empty(t, s.refs)
+							} else {
+								assert.NotEmpty(t, s.refs)
+							}
+						}
+					}
+					allSeries = append(allSeries, actual...)
+				}
+				assert.ElementsMatch(t, series, allSeries, "run=%d: shards must partition the series", run)
+			}
+
+			for _, id := range postings {
+				hash, cached := hashCache.Fetch(id)
+				assert.Equal(t, tc.poisonHashCache, cached)
+				assert.Zero(t, hash)
+			}
+		})
+	}
+}
+
+func TestOpenBlockSeriesChunkRefsSetsIterator_SubsetLabelPostingsFiltering(t *testing.T) {
+	testBlock := fixtures.SetupTestBlock(test.NewTB(t), func(tb testing.TB, appenderFactory func() storage.AppenderV2) {
+		appender := appenderFactory()
+		for _, s := range []labels.Labels{
+			labels.FromStrings("a", "1", "b", "1"),
+			labels.FromStrings("a", "1", "b", "2"),
+			labels.FromStrings("a", "2", "b", "1"),
+			labels.FromStrings("a", "3", "b", "1"),
+			labels.FromStrings("b", "1"),
+		} {
+			_, err := appender.Append(0, s, 0, 0, 0, nil, nil, storage.AppendV2Options{})
+			require.NoError(tb, err)
+		}
+		require.NoError(tb, appender.Commit())
+	})
+	newTestBlock := testBlockToBucketBlock(test.NewTB(t), testBlock)
+
+	// With 4 shards, hashing only label "a" puts a="1", a="2" and the series without "a" on shard 1, and a="3" on shard 3.
+	// The matcher b="1" excludes {a="1", b="2"}.
+	// If the hashing function changes, these tests may fail and need to be regenerated.
+	testCases := map[string]struct {
+		shardIndex            uint64
+		expectedSeries        []labels.Labels
+		expectedSeriesFetched int
+	}{
+		"shard 0 owns no series matching b=1": {
+			shardIndex:            0,
+			expectedSeries:        nil,
+			expectedSeriesFetched: 0,
+		},
+		"shard 1 owns series with a=1, a=2, and without a": {
+			shardIndex: 1,
+			expectedSeries: []labels.Labels{
+				labels.FromStrings("a", "1", "b", "1"),
+				labels.FromStrings("a", "2", "b", "1"),
+				labels.FromStrings("b", "1"),
+			},
+			expectedSeriesFetched: 3,
+		},
+		"shard 2 owns no series matching b=1": {
+			shardIndex:            2,
+			expectedSeries:        nil,
+			expectedSeriesFetched: 0,
+		},
+		"shard 3 owns the series with a=3": {
+			shardIndex: 3,
+			expectedSeries: []labels.Labels{
+				labels.FromStrings("a", "3", "b", "1"),
+			},
+			expectedSeriesFetched: 1,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			b := newTestBlock()
+			shard := &sharding.ShardSelector{ShardIndex: tc.shardIndex, ShardCount: 4, ByLabels: []string{"a"}}
+			stats := newSafeQueryStats()
+			it, err := openBlockSeriesChunkRefsSetsIterator(
+				t.Context(),
+				10,
+				"",
+				b.indexReader(selectAllStrategy{}),
+				b.indexCache,
+				b.meta,
+				[]*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "b", "1")},
+				shard,
+				mockSeriesHasher{},
+				noChunkRefs,
+				b.meta.MinTime,
+				b.meta.MaxTime,
+				stats,
+				log.NewNopLogger(),
+				nil,
+			)
+			require.NoError(t, err)
+
+			actual := extractLabelsFromSeriesChunkRefsSets(readAllSeriesChunkRefsSet(it))
+			require.NoError(t, it.Err())
+
+			testutil.RequireEqual(t, tc.expectedSeries, actual)
+			assert.Equal(t, tc.expectedSeriesFetched, stats.export().seriesFetched)
+		})
+	}
+}
+
 // TestOpenBlockSeriesChunkRefsSetsIterator_SeriesCaching currently tests logic in loadingSeriesChunkRefsSetIterator.
 // If openBlockSeriesChunkRefsSetsIterator becomes more complex, consider making this a test for loadingSeriesChunkRefsSetIterator only.
 func TestOpenBlockSeriesChunkRefsSetsIterator_SeriesCaching(t *testing.T) {

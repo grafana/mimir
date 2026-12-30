@@ -33,6 +33,14 @@ the other files is implemented today; this page tracks the gap.
   query path and send generated series through a zonal distributor endpoint pool that spans all write
   compartments. The selected distributor then applies the normal read-compartment sharding (see
   [Ruler](./ruler.md)).
+- **Adding write compartments**: the consumers of the write compartments' Kafka clusters can be
+  configured with more write compartments than there are distributor pools, and strong read consistency
+  tolerates components that run with a different number of write compartments (see
+  [Add write compartments](./add-write-compartments.md)).
+- **Converting a cell without compartments**: compartment 0 can keep the names that a cell without
+  compartments uses, so a cell can enable compartments with 1 read and 1 write compartment and continue
+  to use its existing Kafka cluster, topic, rings, bucket, and offsets (see
+  [Convert a cell to compartments](./convert-classic-cell.md)).
 - A local development environment (`development/mimir-compartments`).
 - The compartment epochs configuration: every component loads and validates the compartment epochs
   from the runtime configuration, and exports a hash of them.

@@ -968,6 +968,7 @@ func (p *UncachedSplit[T]) StoreResultsInCache(ctx context.Context) error {
 			p.parent.innerCacheKey,
 			splitRange.Start,
 			splitRange.End,
+			splitRange.CacheTTL,
 			seriesMetadata,
 			querierpb.EncodeAnnotations(rangeAnnotations, ""),
 			p.rangeResults[rangeIdx],

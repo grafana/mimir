@@ -3,6 +3,8 @@
 package rangevectorsplitting
 
 import (
+	"time"
+
 	"github.com/go-kit/log"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/promql/parser/posrange"
@@ -19,10 +21,13 @@ import (
 // For matrix selectors, Start and End are in storage time after applying the selector's offset/@ modifier.
 // For subqueries, they are in the subquery's split time. Modifiers in nested expressions can produce a different storage
 // time range.
+// CacheTTL is how long later evaluations can reuse a cache entry for this range. Zero means the tenant's results cache
+// TTL is used.
 type Range struct {
 	Start     int64
 	End       int64
 	Cacheable bool
+	CacheTTL  time.Duration
 }
 
 // SplitGenerateFunc generates an intermediate result for a single split range.

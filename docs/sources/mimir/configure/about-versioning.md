@@ -290,6 +290,7 @@ The following features are currently experimental:
   - Remote execution of queries in queriers: `-query-frontend.enable-remote-execution=true`
   - Waiting for the querier ring to be populated during startup before reporting the query-frontend as ready: `-query-frontend.wait-for-querier-ring-on-startup` (enabled by default, and only used when remote execution is enabled)
   - Performing query sharding within MQE: `-query-frontend.use-mimir-query-engine-for-sharding=true`
+  - Sharding eligible queries by a subset of labels, such as the grouping labels of an aggregation, instead of by all labels of each series (`-query-frontend.query-sharding-subset-labels-enabled` and the `query_sharding_subset_labels_enabled` per-tenant limit). Requires query sharding within MQE.
   - Computing multiple aggregations over the same data without buffering: `-querier.mimir-query-engine.enable-multi-aggregation=true`
   - Subset selector elimination: `-querier.mimir-query-engine.enable-subset-selector-elimination=true`
   - Range query range vector common subexpression elimination: `-querier.mimir-query-engine.enable-range-query-range-vector-common-subexpression-elimination=true`
@@ -312,7 +313,6 @@ The following features are currently experimental:
   - Separate query-scheduler queue for strong read consistency requests: `-query-frontend.strong-read-consistency-queue-enabled`
 - Query-scheduler
   - `-query-scheduler.querier-forget-delay`
-  - `-query-scheduler.queue-max-wait-metric-enabled`
   - `-query-scheduler.max-queue-length-metric-enabled`
   - `-query-scheduler.queue-reservation-enabled`
   - `-query-scheduler.queue-reservation-timeout`

@@ -6465,6 +6465,17 @@
         },
         {
           "kind": "field",
+          "name": "query_sharding_subset_labels_enabled",
+          "required": false,
+          "desc": "Enable sharding eligible queries by a subset of labels, such as the grouping labels of an aggregation, instead of by all labels of each series. Only applies when query sharding is performed inside the Mimir query engine (MQE).",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "query-frontend.query-sharding-subset-labels-enabled",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "cardinality_sharding_max_sharded_queries",
           "required": false,
           "desc": "The max number of sharded queries that can be run for a cardinality (active series and active native histogram metrics) request. 0 to fall back to -query-frontend.query-sharding-max-sharded-queries.",
@@ -23191,17 +23202,6 @@
           "fieldDefaultValue": 0,
           "fieldFlag": "query-scheduler.querier-forget-delay",
           "fieldType": "duration",
-          "fieldCategory": "experimental"
-        },
-        {
-          "kind": "field",
-          "name": "queue_max_wait_metric_enabled",
-          "required": false,
-          "desc": "Enable the cortex_query_scheduler_queue_max_wait_seconds metric, which reports how long the oldest request still waiting in the queue has been waiting. Disabling it skips the per-tick scan over inflight requests.",
-          "fieldValue": null,
-          "fieldDefaultValue": true,
-          "fieldFlag": "query-scheduler.queue-max-wait-metric-enabled",
-          "fieldType": "boolean",
           "fieldCategory": "experimental"
         },
         {
