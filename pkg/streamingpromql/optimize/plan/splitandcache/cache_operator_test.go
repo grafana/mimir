@@ -62,12 +62,20 @@ func TestCacheOperator(t *testing.T) {
 		// OOO TTL and window are only set for test cases where enableOOO is true.
 	}
 
+	extentWithSubsetStats := func(oldestEvaluationTime time.Time, newestEvaluationTraceID string) CachedExtent {
+		e := extentFor(defaultTimeRange, oldestEvaluationTime, newestEvaluationTraceID)
+		e.Stats.Subsets = []types.EncodedSubsetStats{e.Stats.AllSeries}
+		return e
+	}
+
 	testCases := map[string]struct {
 		timeRange                   types.QueryTimeRange // If not set, uses defaultTimeRange.
 		expectedAnnotationTimeRange types.QueryTimeRange // If not set, uses timeRange. This is necessary because we don't have a way to determine what timestamp an annotation applies to, so we have to return all annotations associated with an extent if any samples from that extent are used.
 		existingCacheEntry          *CacheEntry          // nil if no cache entry should be populated before running the test. If non-nil, and CacheKey is nil, CacheKey will be set to the expected value in the test.
 		enableOOO                   bool
 		minCacheExtent              time.Duration // Small extent avoidance threshold. If zero (the default for most cases), small extent avoidance is disabled so these cases exercise extent partitioning and merging in isolation.
+		requireNoSubsets            bool
+		withSubsetStats             bool
 
 		expectedFreshlyEvaluatedRanges   []types.QueryTimeRange
 		expectedWrittenCacheEntry        *CacheEntry   // nil if no cache entry should be written. If non-nil, CacheKey will be set to the expected value in the test.
@@ -83,6 +91,40 @@ func TestCacheOperator(t *testing.T) {
 				Extents: []CachedExtent{
 					extentFor(defaultTimeRange, timeNow, newTraceID),
 				},
+			},
+		},
+
+		"guarded cache ignores entries with subset statistics": {
+			requireNoSubsets: true,
+			existingCacheEntry: &CacheEntry{
+				Extents: []CachedExtent{extentWithSubsetStats(withinTTL, existingTraceID)},
+			},
+			expectedFreshlyEvaluatedRanges: []types.QueryTimeRange{defaultTimeRange},
+			expectedWrittenCacheEntry: &CacheEntry{
+				Extents: []CachedExtent{extentFor(defaultTimeRange, timeNow, newTraceID)},
+			},
+		},
+
+		"guarded cache does not write subset statistics": {
+			requireNoSubsets:               true,
+			withSubsetStats:                true,
+			expectedFreshlyEvaluatedRanges: []types.QueryTimeRange{defaultTimeRange},
+		},
+
+		"plan-keyed cache still uses entries with subset statistics": {
+			withSubsetStats: true,
+			existingCacheEntry: &CacheEntry{
+				Extents: []CachedExtent{extentWithSubsetStats(withinTTL, existingTraceID)},
+			},
+			expectedAnyCachedExtentsRetained: true,
+			expectedCachedExtentsUsed:        1,
+		},
+
+		"plan-keyed cache still writes subset statistics": {
+			withSubsetStats:                true,
+			expectedFreshlyEvaluatedRanges: []types.QueryTimeRange{defaultTimeRange},
+			expectedWrittenCacheEntry: &CacheEntry{
+				Extents: []CachedExtent{extentWithSubsetStats(timeNow, newTraceID)},
 			},
 		},
 
@@ -104,6 +146,7 @@ func TestCacheOperator(t *testing.T) {
 		},
 
 		"cache hit with single extent that matches desired time range exactly": {
+			requireNoSubsets: true,
 			existingCacheEntry: &CacheEntry{
 				Extents: []CachedExtent{
 					extentFor(defaultTimeRange, withinTTL, existingTraceID),
@@ -666,12 +709,14 @@ func TestCacheOperator(t *testing.T) {
 				t:                        t,
 				ctx:                      ctx,
 				memoryConsumptionTracker: memoryConsumptionTracker,
+				withSubsetStats:          testCase.withSubsetStats,
 			}
 			params := &planning.QueryParameters{OriginalExpression: "the_original_expression{}"}
 			reg := prometheus.NewPedanticRegistry()
 			metrics := NewResultsCacheMetrics("query_range", reg)
 
 			o := newCacheOperator(cache, caching.NewCacheKeyGenerator(nil, caching.TenantPrefixGenerator, false), materializer, createTestNode(), testCase.timeRange, memoryConsumptionTracker, posrange.PositionRange{}, params, limits, log.NewNopLogger(), cacheEntryInterval, testCase.minCacheExtent, metrics, true)
+			o.requireNoSubsets = testCase.requireNoSubsets
 			o.timeNow = func() time.Time { return timeNow }
 			o.getCurrentTraceID = func(context.Context) (string, bool) { return newTraceID, true }
 
@@ -739,7 +784,11 @@ func TestCacheOperator(t *testing.T) {
 
 			operatorStats, actualAnnos, err := o.Finalize(ctx)
 			require.NoError(t, err)
-			require.Equal(t, statsForTimeRange(testCase.timeRange), operatorStats.Encode(), "expected stats to match expected")
+			expectedStats := statsForTimeRange(testCase.timeRange)
+			if testCase.withSubsetStats {
+				expectedStats.Subsets = []types.EncodedSubsetStats{expectedStats.AllSeries}
+			}
+			require.Equal(t, expectedStats, operatorStats.Encode(), "expected stats to match expected")
 
 			actualWarnings, actualInfos := actualAnnos.AsStrings("some_expression", 0, 0)
 			expectedWarnings, expectedInfos := annotationsForTimeRange(testCase.expectedAnnotationTimeRange).AsStrings("some_expression", 0, 0)
@@ -1153,6 +1202,7 @@ type testMaterializer struct {
 	materializedTimeRanges   []types.QueryTimeRange
 	materializedOperators    []*operators.TestOperator
 	returnNoSeries           bool
+	withSubsetStats          bool
 }
 
 func (m *testMaterializer) ConvertNodeToInstantVectorOperator(ctx context.Context, node planning.Node, timeRange types.QueryTimeRange) (types.InstantVectorOperator, error) {
@@ -1164,6 +1214,9 @@ func (m *testMaterializer) ConvertNodeToInstantVectorOperator(ctx context.Contex
 	}
 
 	stats := statsForTimeRange(timeRange)
+	if m.withSubsetStats {
+		stats.Subsets = []types.EncodedSubsetStats{stats.AllSeries}
+	}
 	decodedStats, err := stats.Decode(m.ctx, m.memoryConsumptionTracker)
 	require.NoError(m.t, err)
 

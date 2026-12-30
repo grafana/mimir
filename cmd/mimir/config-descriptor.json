@@ -23195,17 +23195,6 @@
         },
         {
           "kind": "field",
-          "name": "queue_max_wait_metric_enabled",
-          "required": false,
-          "desc": "Enable the cortex_query_scheduler_queue_max_wait_seconds metric, which reports how long the oldest request still waiting in the queue has been waiting. Disabling it skips the per-tick scan over inflight requests.",
-          "fieldValue": null,
-          "fieldDefaultValue": true,
-          "fieldFlag": "query-scheduler.queue-max-wait-metric-enabled",
-          "fieldType": "boolean",
-          "fieldCategory": "experimental"
-        },
-        {
-          "kind": "field",
           "name": "max_queue_length_metric_enabled",
           "required": false,
           "desc": "Enable the cortex_query_scheduler_max_queue_length metric, which reports the per-tenant peak queue length observed since the last scrape. Disabling it skips per-tenant peak tracking on enqueue and dequeue.",
