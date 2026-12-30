@@ -966,8 +966,11 @@ func (p *UncachedSplit[T]) NextSeries(ctx context.Context) ([]T, error) {
 			p.rangeSeriesMetadata[rangeIdx] = append(p.rangeSeriesMetadata[rangeIdx], localSeriesIdx)
 
 			growth := p.rangeSlicesSize(rangeIdx) - oldSize + p.parent.codec.EstimateReferencedMemory(&results[rangeIdx])
+			if err := p.parent.MemoryConsumptionTracker.IncreaseMemoryConsumption(growth, limiter.RangeVectorSplittingIntermediateResults); err != nil {
+				return nil, err
+			}
 			p.rangeBytes[rangeIdx] += growth
-			newBytes += growth
+			p.resultsBytes += growth
 		}
 	}
 
