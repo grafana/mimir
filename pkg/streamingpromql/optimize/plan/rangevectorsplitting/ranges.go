@@ -11,6 +11,10 @@ import (
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 )
 
+// cacheTTLGracePeriod is added to the time a cached range stays usable. It covers repeated evaluations at the same time,
+// and keeps the TTL above zero, which Memcached treats as "never expires".
+const cacheTTLGracePeriod = 10 * time.Minute
+
 // queryTimeRangeForSplit returns the query time range and range parameter override used to materialize one or more
 // adjacent split ranges. A single range is evaluated as an instant query, multiple ranges are evaluated as a range
 // query with one step per split range.
@@ -137,6 +141,22 @@ func computeSplitRanges(startTs, endTs int64, splitInterval time.Duration, isCac
 	}
 
 	return ranges, nil
+}
+
+// computeCacheTTL returns how long later evaluations can reuse a cache entry for r, or zero if there is no limit.
+func computeCacheTTL(r Range, windowStart int64, timeParams planning.RangeParams) time.Duration {
+	// With a fixed @ timestamp the window never moves.
+	if timeParams.HasTimestamp {
+		return 0
+	}
+
+	// The window moves forward with each evaluation. A block is last used when both start at the same time:
+	//   this evaluation:  |--------- window ---------|
+	//                          |-- block --|
+	//   last use:              |--------- window ---------|
+	//                     <--->
+	//                      TTL
+	return time.Duration(r.Start-windowStart)*time.Millisecond + cacheTTLGracePeriod
 }
 
 func computeBlockAlignedStart(startTs int64, splitInterval time.Duration) int64 {

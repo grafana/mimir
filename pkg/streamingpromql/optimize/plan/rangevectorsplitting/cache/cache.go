@@ -243,6 +243,7 @@ func (c *Cache[T]) Set(
 	function functions.Function,
 	innerKey []byte,
 	start, end int64,
+	ttl time.Duration,
 	seriesMetadata []querierpb.SeriesMetadata,
 	annotations querierpb.Annotations,
 	results []T,
@@ -250,10 +251,15 @@ func (c *Cache[T]) Set(
 	totalSeriesCount int,
 	stats *CacheStats,
 ) error {
-	ttl, err := c.ttlProvider.GetMinResultsCacheTTL(ctx)
+	maxTTL, err := c.ttlProvider.GetMinResultsCacheTTL(ctx)
 	if err != nil {
 		return fmt.Errorf("getting results cache TTL: %w", err)
 	}
+	// No TTL for this range, use the tenant's.
+	if ttl <= 0 {
+		ttl = maxTTL
+	}
+	ttl = min(ttl, maxTTL)
 
 	cacheKey, hashedKey, err := c.cacheKeys(ctx, function, innerKey, start, end)
 	if err != nil {
@@ -285,7 +291,7 @@ func (c *Cache[T]) Set(
 	}
 
 	seriesCount := len(seriesMetadata)
-	level.Debug(c.logger).Log("msg", "cache entry written", "hashed_cache_key", hashedKey, "series_count", seriesCount, "entry_size", len(data))
+	level.Debug(c.logger).Log("msg", "cache entry written", "hashed_cache_key", hashedKey, "series_count", seriesCount, "entry_size", len(data), "ttl", ttl)
 
 	stats.AddWriteEntryStat(seriesCount, totalSeriesCount, len(data))
 

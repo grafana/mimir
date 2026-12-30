@@ -272,11 +272,12 @@ func (m Materializer) computeRanges(ctx context.Context, inner planning.SplitNod
 	}
 
 	hasCacheable := false
-	for _, r := range ranges {
-		if r.Cacheable {
-			hasCacheable = true
-			break
+	for i := range ranges {
+		if !ranges[i].Cacheable {
+			continue
 		}
+		hasCacheable = true
+		ranges[i].CacheTTL = computeCacheTTL(ranges[i], startTs, timeParams)
 	}
 	if !hasCacheable {
 		if innerIsSubquery {
