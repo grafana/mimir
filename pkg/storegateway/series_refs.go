@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
+	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	"github.com/grafana/mimir/pkg/storage/sharding"
 	"github.com/grafana/mimir/pkg/storage/tsdb"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
@@ -743,6 +744,7 @@ type loadingSeriesChunkRefsSetIterator struct {
 	logger              log.Logger
 
 	chunkMetasBuffer []chunks.Meta
+	shardHashBuffer  []byte
 
 	err        error
 	currentSet seriesChunkRefsSet
@@ -773,6 +775,13 @@ func openBlockSeriesChunkRefsSetsIterator(
 		return nil, errors.Wrap(err, "expanded matching postings")
 	}
 
+	if shard != nil && len(shard.ByLabels) == 1 {
+		ps, err = filterPostingsBySubsetLabelShard(ctx, indexr, ps, shard, stats)
+		if err != nil {
+			return nil, errors.Wrap(err, "filter postings by subset label shard")
+		}
+	}
+
 	iteratorFactory := func(strategy seriesIteratorStrategy, psi *postingsSetsIterator) iterator[seriesChunkRefsSet] {
 		return openBlockSeriesChunkRefsSetsIteratorFromPostings(ctx, tenantID, indexr, indexCache, blockMeta, shard, seriesHasher, strategy, minTime, maxTime, stats, psi, pendingMatchers, logger)
 	}
@@ -783,6 +792,46 @@ func openBlockSeriesChunkRefsSetsIterator(
 	}
 
 	return streamingIterators.wrapIterator(strategy, ps, batchSize, iteratorFactory), nil
+}
+
+// filterPostingsBySubsetLabelShard uses the label-value postings index to discard unowned series before loading them.
+func filterPostingsBySubsetLabelShard(ctx context.Context, indexr *bucketIndexReader, candidates []storage.SeriesRef, shard *sharding.ShardSelector, stats *safeQueryStats) ([]storage.SeriesRef, error) {
+	labelName := shard.ByLabels[0]
+	offsets, err := indexr.indexHeaderReader.LabelValuesOffsets(ctx, labelName, "", nil)
+	if err != nil {
+		return nil, errors.Wrap(err, "get label values")
+	}
+
+	var hashBuffer []byte
+	missingHash, hashBuffer := labels.EmptyLabels().HashForLabels(hashBuffer, labelName)
+	ownsMissing := missingHash%shard.ShardCount == shard.ShardIndex
+
+	toFetch := make([]streamindex.PostingListOffset, 0, len(offsets)/int(shard.ShardCount)+1)
+	if ownsMissing {
+		toFetch = make([]streamindex.PostingListOffset, 0, len(offsets))
+	}
+	for _, offset := range offsets {
+		hash, buffer := labels.FromStrings(labelName, offset.LabelValue).HashForLabels(hashBuffer, labelName)
+		hashBuffer = buffer
+		if ownsValue := hash%shard.ShardCount == shard.ShardIndex; ownsValue != ownsMissing {
+			toFetch = append(toFetch, offset)
+		}
+	}
+
+	keys := make([]labelPostingOffset, len(toFetch))
+	for i, offset := range toFetch {
+		keys[i] = labelPostingOffset{Label: labels.Label{Name: labelName, Value: offset.LabelValue}, off: offset.Off}
+	}
+	postings, err := indexr.FetchPostingsIndexV2(ctx, keys, stats)
+	if err != nil {
+		return nil, errors.Wrap(err, "fetch label value postings")
+	}
+	values := index.Merge(ctx, postings...)
+
+	if ownsMissing {
+		return index.ExpandPostings(index.Without(index.NewListPostings(candidates), values))
+	}
+	return index.ExpandPostings(index.Intersect(index.NewListPostings(candidates), values))
 }
 
 func openBlockSeriesChunkRefsSetsIteratorFromPostings(
@@ -955,9 +1004,9 @@ func (s *loadingSeriesChunkRefsSetIterator) Next() bool {
 	defer s.stats.merge(loadStats)
 
 	// We can't compute the series hash yet because we're still missing the series labels.
-	// However, if the hash is already in the cache, then we can remove all postings for series
-	// not belonging to the shard.
-	if s.shard != nil {
+	// However, if the full-label hash is already in the cache, then we can remove all postings for series
+	// not belonging to a full-label shard. These hashes cannot determine subset-label ownership.
+	if s.shard != nil && len(s.shard.ByLabels) == 0 {
 		nextPostings = filterPostingsByCachedShardHash(nextPostings, s.shard, s.seriesHasher, loadStats)
 	}
 
@@ -1095,7 +1144,9 @@ func (s *loadingSeriesChunkRefsSetIterator) filterSeries(set seriesChunkRefsSet,
 			continue
 		}
 		// 3. The series doesn't belong to this shard.
-		if !shardOwned(s.shard, s.seriesHasher, postings[sIdx], series.lset, stats) {
+		var owned bool
+		owned, s.shardHashBuffer = shardOwned(s.shard, s.seriesHasher, postings[sIdx], series.lset, stats, s.shardHashBuffer)
+		if !owned {
 			continue
 		}
 		set.series[writeIdx] = set.series[sIdx]
@@ -1419,13 +1470,19 @@ func (b cachedSeriesHasher) Hash(id storage.SeriesRef, lset labels.Labels, stats
 	return hash
 }
 
-func shardOwned(shard *sharding.ShardSelector, hasher seriesHasher, id storage.SeriesRef, lset labels.Labels, stats *queryStats) bool {
+func shardOwned(shard *sharding.ShardSelector, hasher seriesHasher, id storage.SeriesRef, lset labels.Labels, stats *queryStats, hashBuffer []byte) (bool, []byte) {
 	if shard == nil {
-		return true
+		return true, hashBuffer
 	}
-	hash := hasher.Hash(id, lset, stats)
 
-	return hash%shard.ShardCount == shard.ShardIndex
+	var hash uint64
+	if len(shard.ByLabels) > 0 {
+		hash, hashBuffer = lset.HashForLabels(hashBuffer, shard.ByLabels...)
+	} else {
+		hash = hasher.Hash(id, lset, stats)
+	}
+
+	return hash%shard.ShardCount == shard.ShardIndex, hashBuffer
 }
 
 // postingsSetsIterator splits the provided postings into sets, while retaining their original order.

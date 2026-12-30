@@ -1626,6 +1626,74 @@ func TestBucketStore_Series(t *testing.T) {
 	})
 }
 
+func TestBucketStore_Series_SubsetLabelSharding(t *testing.T) {
+	// The store has 4 series with the same "foo" label and a different "i" label.
+	_, store, _, _, _, _, cleanup := setupStoreForHintsTest(t, 1)
+	defer cleanup()
+	srv := newStoreGatewayTestServer(t, store)
+
+	// Test cases share the store, and so its caches: full-label shards run both before and after subset-label shards
+	// to verify that neither reads hashes cached by the other.
+	// If the hashing function changes, the expected series may need to be regenerated.
+	testCases := []struct {
+		shard      string
+		skipChunks bool
+		expected   []string // Values of the "i" label, without labelLongSuffix.
+	}{
+		{shard: "1_of_3", expected: []string{"0000001"}},
+		{shard: "2_of_3", expected: []string{"0000002"}},
+		{shard: "3_of_3", expected: []string{"0000000", "0000003"}},
+
+		{shard: "1_of_3_by_foo", expected: []string{"0000000", "0000001", "0000002", "0000003"}},
+		{shard: "2_of_3_by_foo", expected: nil},
+		{shard: "3_of_3_by_foo", expected: nil},
+
+		{shard: "1_of_3_by_i", expected: []string{"0000000", "0000001"}},
+		{shard: "2_of_3_by_i", expected: []string{"0000002"}},
+		{shard: "3_of_3_by_i", expected: []string{"0000003"}},
+
+		{shard: "1_of_3_by_i", skipChunks: true, expected: []string{"0000000", "0000001"}},
+		{shard: "2_of_3_by_i", skipChunks: true, expected: []string{"0000002"}},
+		{shard: "3_of_3_by_i", skipChunks: true, expected: []string{"0000003"}},
+
+		{shard: "1_of_3_by_foo,i", expected: []string{"0000002", "0000003"}},
+		{shard: "2_of_3_by_foo,i", expected: []string{"0000000", "0000001"}},
+		{shard: "3_of_3_by_foo,i", expected: nil},
+
+		{shard: "1_of_3_by_missing", expected: []string{"0000000", "0000001", "0000002", "0000003"}},
+		{shard: "2_of_3_by_missing", expected: nil},
+		{shard: "3_of_3_by_missing", expected: nil},
+
+		{shard: "1_of_3", expected: []string{"0000001"}},
+		{shard: "2_of_3", expected: []string{"0000002"}},
+		{shard: "3_of_3", expected: []string{"0000000", "0000003"}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(fmt.Sprintf("%s/skipChunks=%t", tc.shard, tc.skipChunks), func(t *testing.T) {
+			series, warnings, _, _, err := srv.Series(t.Context(), &storepb.SeriesRequest{
+				MinTime: math.MinInt64,
+				MaxTime: math.MaxInt64,
+				Matchers: []storepb.LabelMatcher{
+					{Type: storepb.LabelMatcher_EQ, Name: "foo", Value: "bar"},
+					{Type: storepb.LabelMatcher_EQ, Name: sharding.ShardLabel, Value: tc.shard},
+				},
+				SkipChunks:               tc.skipChunks,
+				StreamingChunksBatchSize: 1,
+			})
+			require.NoError(t, err)
+			require.Empty(t, warnings)
+
+			var actual []string
+			for _, s := range series {
+				actual = append(actual, strings.TrimSuffix(mimirpb.FromLabelAdaptersToLabels(s.Labels).Get("i"), labelLongSuffix))
+				assert.Equal(t, tc.skipChunks, len(s.Chunks) == 0)
+			}
+			assert.Equal(t, tc.expected, actual)
+		})
+	}
+}
+
 func TestBucketStore_Series_WithSkipChunks(t *testing.T) {
 	tb := test.NewTB(t)
 	runSeriesInterestingCases(tb, 10000, 10000, func(t test.TB, samplesPerSeries, series int) {
