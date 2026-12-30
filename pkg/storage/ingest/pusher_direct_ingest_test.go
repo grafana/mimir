@@ -125,7 +125,7 @@ func TestPusherConsumer_DirectIngestCountsSkippedRecords(t *testing.T) {
 	c := NewPusherConsumer(pusher, KafkaConfig{}, NewPusherConsumerMetrics(reg), log.NewNopLogger(), WithRecordIngester(pusher))
 	require.NoError(t, c.Consume(t.Context(), kafkaRecordsAll(t, records)))
 	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
-		# HELP cortex_ingest_storage_reader_records_skipped_total Number of records fetched from Kafka that were skipped without being ingested, so their samples are lost. The reason is 'unsupported_version' when the record was written in a version newer than this build can read, and 'invalid' when its content couldn't be parsed.
+		# HELP cortex_ingest_storage_reader_records_skipped_total Number of records fetched from Kafka that were skipped without being ingested, so their samples are lost. The reason is 'unsupported_version' when the record was written in a version newer than this build can read, and 'invalid' when its content couldn't be parsed. In block-builders, records are counted again when a job is retried.
 		# TYPE cortex_ingest_storage_reader_records_skipped_total counter
 		cortex_ingest_storage_reader_records_skipped_total{reason="invalid"} 1
 		cortex_ingest_storage_reader_records_skipped_total{reason="unsupported_version"} 1

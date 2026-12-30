@@ -89,6 +89,7 @@ func (c PusherConsumer) Consume(ctx context.Context, records iter.Seq[*kgo.Recor
 	}(time.Now())
 
 	// A failed batch is consumed again, so its skipped records are counted only once the batch succeeds.
+	// A block-builder job can still fail after that. Retrying the job counts the same records again.
 	skipped := &skippedRecordCounts{}
 	defer func() {
 		if returnErr == nil {

@@ -495,8 +495,9 @@ func runAlertmanagerDowngradeTest(t *testing.T, previousImage string, oldFlagsMa
 
 // runIngestStorageDowngradeTest rolls the ingester and the querier back to previousImage while the distributor
 // of the image under test keeps writing to Kafka. The distributor is the last component a rollback reaches, so the
-// older ingester has to consume records written with the newer distributor's default record version. It skips a
-// record whose version it doesn't support and still becomes ready, so only the queried samples show the loss.
+// older ingester has to consume records written with the newer distributor's default record version. previousImage
+// supports that version, so nothing is skipped and every sample has to stay queryable. If a new default outgrows it,
+// the older ingester skips those records and still becomes ready, so only the queries can catch the loss.
 func runIngestStorageDowngradeTest(t *testing.T, previousImage string, oldFlagsMapper e2emimir.FlagMapper) {
 	s, err := e2e.NewScenario(networkName)
 	require.NoError(t, err)

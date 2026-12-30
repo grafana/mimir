@@ -42,7 +42,7 @@ type PusherConsumerMetrics struct {
 func NewPusherConsumerMetrics(reg prometheus.Registerer) *PusherConsumerMetrics {
 	skippedRecords := promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 		Name: "cortex_ingest_storage_reader_records_skipped_total",
-		Help: "Number of records fetched from Kafka that were skipped without being ingested, so their samples are lost. The reason is 'unsupported_version' when the record was written in a version newer than this build can read, and 'invalid' when its content couldn't be parsed.",
+		Help: "Number of records fetched from Kafka that were skipped without being ingested, so their samples are lost. The reason is 'unsupported_version' when the record was written in a version newer than this build can read, and 'invalid' when its content couldn't be parsed. In block-builders, records are counted again when a job is retried.",
 	}, []string{"reason"})
 	for _, reason := range []string{skippedRecordReasonUnsupportedVersion, skippedRecordReasonInvalid} {
 		skippedRecords.WithLabelValues(reason)

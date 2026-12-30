@@ -45,6 +45,21 @@ func TestIngester_IngestRecord(t *testing.T) {
 		require.Nil(t, i.getTSDB(tenant))
 	})
 
+	t.Run("unsupported record version", func(t *testing.T) {
+		const tenant = "unsupported"
+		ctx := user.InjectOrgID(t.Context(), tenant)
+		req := mockWriteRequest(t, labels.FromStrings("__name__", "unsupported"), 1, time.Now().UnixMilli())
+		defer mimirpb.ReuseSlice(req.Timeseries)
+		content, err := req.Marshal()
+		require.NoError(t, err)
+
+		// The consumer skips a record on the first error and picks the skip reason from the second.
+		err = i.IngestRecord(ctx, content, 99)
+		require.ErrorIs(t, err, ingest.ErrMalformedRecord)
+		require.ErrorAs(t, err, &ingest.UnsupportedRecordVersionError{})
+		require.Nil(t, i.getTSDB(tenant))
+	})
+
 	t.Run("direct ingest and fallback for an existing tenant", func(t *testing.T) {
 		const tenant = "direct"
 		ctx := user.InjectOrgID(t.Context(), tenant)

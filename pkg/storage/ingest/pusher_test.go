@@ -278,7 +278,7 @@ func TestPusherConsumer(t *testing.T) {
 			}
 
 			assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(fmt.Sprintf(`
-				# HELP cortex_ingest_storage_reader_records_skipped_total Number of records fetched from Kafka that were skipped without being ingested, so their samples are lost. The reason is 'unsupported_version' when the record was written in a version newer than this build can read, and 'invalid' when its content couldn't be parsed.
+				# HELP cortex_ingest_storage_reader_records_skipped_total Number of records fetched from Kafka that were skipped without being ingested, so their samples are lost. The reason is 'unsupported_version' when the record was written in a version newer than this build can read, and 'invalid' when its content couldn't be parsed. In block-builders, records are counted again when a job is retried.
 				# TYPE cortex_ingest_storage_reader_records_skipped_total counter
 				cortex_ingest_storage_reader_records_skipped_total{reason="invalid"} %d
 				cortex_ingest_storage_reader_records_skipped_total{reason="unsupported_version"} %d
