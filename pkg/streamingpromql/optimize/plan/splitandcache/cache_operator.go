@@ -36,6 +36,8 @@ import (
 // cache entries should be invalidated, this version number should be incremented.
 const cacheVersion = 1
 
+const planCacheKeyKind = "plan"
+
 var tracer = otel.Tracer("pkg/streamingpromql/optimize/plan/splitandcache")
 
 // CacheOperator is an operator that uses a cache to avoid recomputing previously computed results.
@@ -54,6 +56,7 @@ type CacheOperator struct {
 	logger             log.Logger
 	cacheEntryInterval time.Duration
 	metrics            *ResultsCacheMetrics
+	cacheKeyKind       string
 
 	// cacheUnconsumedResults controls whether results that were not consumed by the consuming operator are
 	// read and buffered when FinishedReading is called. If this is disabled and not all series are read by
@@ -132,6 +135,7 @@ func newCacheOperator(
 		timeNow:                  time.Now,
 		getCurrentTraceID:        tracing.ExtractTraceID,
 		metrics:                  metrics,
+		cacheKeyKind:             planCacheKeyKind,
 		cacheUnconsumedResults:   cacheUnconsumedResults,
 	}
 }
@@ -1040,6 +1044,7 @@ func (c *CacheOperator) writeCacheEntry(ctx context.Context, stats *types.Operat
 	if err := c.Backend.SetAsync(ctx, c.hashedKey, value, ttl); err != nil {
 		return fmt.Errorf("storing cached results with key %q: %w", c.hashedKey, err)
 	}
+	c.metrics.mqeWriteSize.WithLabelValues(c.cacheKeyKind).Observe(float64(len(value)))
 
 	return nil
 }
@@ -1515,6 +1520,11 @@ func PrepareCacheOperators(ctx context.Context, params *types.PrepareParams, ope
 
 	for key, o := range operatorMap {
 		cacheHit := cacheHits[key]
+		result := "miss"
+		if cacheHit != nil {
+			result = "hit"
+		}
+		o.metrics.mqeLookups.WithLabelValues(o.cacheKeyKind, result).Inc()
 
 		if err := o.prepareFrom(ctx, cacheHit, params); err != nil {
 			return err
