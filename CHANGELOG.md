@@ -44,6 +44,7 @@
 * [BUGFIX] Ingester: Fix `cortex_ingester_oldest_unshipped_block_timestamp_seconds` reading 0 when some tenants have shipped all of their blocks while other tenants still have unshipped blocks. #17360
 * [BUGFIX] Ingester: If a crash interrupts deletion of an idle TSDB, the ingester retries cleanup at startup and skips the TSDB if cleanup fails. #17843
 * [BUGFIX] Usage-tracker: Fix the client's asynchronous batched tracking sometimes not sending a batch when it reaches the maximum batch size. If the flush worker wasn't waiting at that moment, the flush signal was dropped, and the batch was only sent at the next batch delay tick. #17049
+* [BUGFIX] Querier: Return HTTP 400 instead of HTTP 500 from the remote read endpoint when a store-gateway rejects the query because of a limit, such as `-querier.max-fetched-chunks-per-query`. #17404
 
 ### Mixin
 
