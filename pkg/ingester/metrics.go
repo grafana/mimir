@@ -33,6 +33,7 @@ type ingesterMetrics struct {
 	queriedSamples       prometheus.Histogram
 	queriedExemplars     prometheus.Histogram
 	queriedSeries        *prometheus.HistogramVec
+	emptyQueryStreams    *prometheus.CounterVec
 	queriedBlocks        *prometheus.CounterVec
 	discardedSeriesRatio prometheus.Histogram
 
@@ -194,6 +195,10 @@ func newIngesterMetrics(
 			Buckets:                     prometheus.ExponentialBuckets(10, 8, 6),
 			NativeHistogramBucketFactor: 1.1,
 		}, []string{"stage"}),
+		emptyQueryStreams: promauto.With(r).NewCounterVec(prometheus.CounterOpts{
+			Name: "cortex_ingester_query_stream_empty_total",
+			Help: "The total number of QueryStream requests that returned no series, by the first reason found.",
+		}, []string{"reason"}),
 		queriedBlocks: promauto.With(r).NewCounterVec(prometheus.CounterOpts{
 			Name: "cortex_ingester_queried_blocks_total",
 			Help: "Number of times blocks were queried by generation. Generation 0 is the head block; higher generations count persisted blocks back from the head (1 = most recent).",

@@ -16,9 +16,11 @@ import (
 	"github.com/grafana/dskit/tenant"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/prometheus/prometheus/util/zeropool"
 
 	"github.com/grafana/mimir/pkg/ingester/client"
@@ -522,6 +524,8 @@ func (i *Ingester) QueryStream(req *client.QueryRequest, stream client.Ingester_
 
 	db := i.getTSDB(userID)
 	if db == nil {
+		i.metrics.emptyQueryStreams.WithLabelValues(emptyQueryStreamNoTenantDB).Inc()
+		spanlog.SetTag("empty_reason", emptyQueryStreamNoTenantDB)
 		return nil
 	}
 
@@ -539,7 +543,109 @@ func (i *Ingester) QueryStream(req *client.QueryRequest, stream client.Ingester_
 	i.metrics.queriedSeries.WithLabelValues("merged_blocks").Observe(float64(stats.Series))
 	i.metrics.queriedSamples.Observe(float64(stats.Samples))
 	spanlog.DebugLog("series", stats.Series, "samples", stats.Samples, "chunks", stats.Chunks, "batches", stats.Batches)
+
+	if stats.Series == 0 {
+		reason, err := emptyQueryStreamReason(ctx, db.Head(), matchers, shard)
+		if err != nil {
+			spanlog.DebugLog("msg", "failed to find why the query returned no series", "err", err)
+			reason = emptyQueryStreamClassificationFailed
+		}
+		i.metrics.emptyQueryStreams.WithLabelValues(reason).Inc()
+		spanlog.SetTag("empty_reason", reason)
+	}
 	return nil
+}
+
+// Reasons why a QueryStream request returned no series. They show which partition pruning could have skipped the request:
+// a metric-name index removes no_metric_name, and a label-term index with query-shard masks also removes
+// part of no_series_match and no_shard_match.
+const (
+	// The ingester has no TSDB for the tenant.
+	emptyQueryStreamNoTenantDB = "no_tenant_db"
+	// No head series has the metric name of an equal matcher or of a regexp matcher with a finite set of names.
+	emptyQueryStreamNoMetricName = "no_metric_name"
+	// No head series matches all the matchers.
+	emptyQueryStreamNoSeriesMatch = "no_series_match"
+	// Head series match all the matchers, but none of them is in the query shard.
+	emptyQueryStreamNoShardMatch = "no_shard_match"
+	// Head series match the matchers and the shard, but none of them has samples in the time range.
+	emptyQueryStreamNoSamplesInRange = "no_samples_in_range"
+	// An index lookup failed, so the reason is not known.
+	emptyQueryStreamClassificationFailed = "classification_failed"
+)
+
+// emptyQueryStreamReason returns the first reason why a query returned no series.
+// Call it only after the query returned no series. It reads only the head index,
+// so it reports no_metric_name for a series that exists only in a compacted block.
+func emptyQueryStreamReason(ctx context.Context, head engineHead, matchers []*labels.Matcher, shard *sharding.ShardSelector) (string, error) {
+	idx, err := head.Index()
+	if err != nil {
+		return "", err
+	}
+	defer idx.Close()
+
+	for _, m := range matchers {
+		if m.Name != model.MetricNameLabel {
+			continue
+		}
+		var names []string
+		switch m.Type {
+		case labels.MatchEqual:
+			if m.Value != "" {
+				names = []string{m.Value}
+			}
+		case labels.MatchRegexp:
+			names = m.SetMatches()
+		}
+		if len(names) == 0 {
+			continue
+		}
+		found, err := hasPostings(idx.Postings(ctx, m.Name, names...))
+		if err != nil {
+			return "", err
+		}
+		if !found {
+			return emptyQueryStreamNoMetricName, nil
+		}
+	}
+
+	// Set concurrent for sharded queries, as the head querier does for them, so that the postings-for-matchers cache can serve these lookups.
+	sharded := shard != nil
+	found, err := hasPostings(idx.PostingsForMatchers(ctx, sharded, matchers...))
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return emptyQueryStreamNoSeriesMatch, nil
+	}
+
+	if sharded {
+		// The lookup above consumed the first posting, so look up the postings again.
+		p, err := idx.PostingsForMatchers(ctx, sharded, matchers...)
+		if err != nil {
+			return "", err
+		}
+		found, err := hasPostings(idx.ShardedPostings(ctx, p, shard.ShardIndex, shard.ShardCount), nil)
+		if err != nil {
+			return "", err
+		}
+		if !found {
+			return emptyQueryStreamNoShardMatch, nil
+		}
+	}
+
+	return emptyQueryStreamNoSamplesInRange, nil
+}
+
+// hasPostings reports whether p has at least one series.
+func hasPostings(p index.Postings, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	if p.Next() {
+		return true, nil
+	}
+	return false, p.Err()
 }
 
 // chunkSeriesNode is used a build a linked list of slices of series.
