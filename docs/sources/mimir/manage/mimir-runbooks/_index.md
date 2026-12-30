@@ -654,10 +654,12 @@ If a store-gateway falls behind, it might serve only a subset of the blocks a qu
 The querier retries missing blocks on other store-gateways.
 If it still can't fetch all required blocks, [the query fails the consistency check](#err-mimir-store-consistency-check-failed) rather than returning partial results.
 
-Both severity levels require the condition to hold for 5 minutes:
+The alert has two severities:
 
-- `warning`: More than 30 minutes have passed since the last successful sync.
-- `critical`: More than 35 minutes have passed since the last successful sync.
+- `warning`: the store-gateway hasn't successfully synced the bucket for approximately 35 minutes.
+- `critical`: the store-gateway hasn't successfully synced the bucket for approximately 40 minutes.
+
+The additional 5 minutes between the warning and critical alerts give a slow bucket sync time to complete before paging.
 
 How to **investigate**:
 
