@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grafana/e2e"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/require"
@@ -15,15 +16,35 @@ import (
 )
 
 func TestQuerierTenantIsolation(t *testing.T) {
-	s, mimir := newMimirSingleBinaryWithLocalFilesytemBucket(t, "mimir", map[string]string{
-		"-auth.multitenancy-enabled": "true",
-	})
+	t.Run("ingester", func(t *testing.T) { testQuerierTenantIsolation(t, false) })
+	t.Run("store-gateway", func(t *testing.T) { testQuerierTenantIsolation(t, true) })
+}
+
+func testQuerierTenantIsolation(t *testing.T, fromBlocks bool) {
+	flags := map[string]string{"-auth.multitenancy-enabled": "true"}
+	if fromBlocks {
+		// Query only shipped blocks, even while the ingester retains a local copy.
+		flags["-querier.query-store-after"] = "0"
+		flags["-querier.query-ingesters-within"] = "1ms"
+		flags["-blocks-storage.bucket-store.ignore-blocks-within"] = "0"
+		flags["-blocks-storage.bucket-store.sync-interval"] = "1s"
+		flags["-blocks-storage.tsdb.ship-interval"] = "1s"
+		flags["-compactor.cleanup-interval"] = "2s"
+	}
+	s, mimir := newMimirSingleBinaryWithLocalFilesytemBucket(t, "mimir", flags)
 	defer s.Close()
 	require.NoError(t, s.StartAndWaitReady(mimir))
+	// The single-binary readiness endpoint does not check scheduler connections.
+	require.NoError(t, mimir.WaitSumMetrics(e2e.Greater(0), "cortex_query_scheduler_connected_frontend_clients"))
+	require.NoError(t, mimir.WaitSumMetrics(e2e.Greater(0), "cortex_query_scheduler_connected_querier_clients"))
 
 	const allSeries = `{__name__=~".+"}`
 	const step = time.Minute
 	end := time.Now().Truncate(time.Second)
+	if fromBlocks {
+		// Keep the entire query range outside the ingester lookback window.
+		end = end.Add(-time.Minute)
+	}
 	start := end.Add(-step)
 	sample := func(name string, value model.SampleValue) *model.Sample {
 		return &model.Sample{
@@ -60,6 +81,12 @@ func TestQuerierTenantIsolation(t *testing.T) {
 
 	a := push("tenant-a", privateA, sharedA)
 	b := push("tenant-b", privateB, sharedB)
+
+	if fromBlocks {
+		flushIngesterBlocks(t, mimir)
+		require.NoError(t, mimir.WaitSumMetrics(e2e.GreaterOrEqual(2), "cortex_ingester_shipper_uploads_total"))
+		require.NoError(t, mimir.WaitSumMetrics(e2e.GreaterOrEqual(2), "cortex_bucket_store_blocks_loaded"))
+	}
 
 	t.Run("instant queries", func(t *testing.T) {
 		check := func(c *e2emimir.Client, query string, expected ...*model.Sample) {
@@ -135,4 +162,10 @@ func TestQuerierTenantIsolation(t *testing.T) {
 		require.NoError(t, err)
 		require.ElementsMatch(t, model.LabelValues{"tenant_b_only", "shared_metric"}, values)
 	})
+
+	if fromBlocks {
+		require.Positive(t, storeGatewaySeriesRequests(t, mimir))
+	} else {
+		require.Zero(t, storeGatewaySeriesRequests(t, mimir))
+	}
 }
