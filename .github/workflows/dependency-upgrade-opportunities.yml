@@ -29,6 +29,8 @@ env:
   CLAUDE_MODEL: claude-opus-5-5
   CLAUDE_EFFORT: high
   REPORT_MARKER: "<!-- dependency-upgrade-opportunities -->"
+  # Ask Claude Code to strip Anthropic, cloud and GitHub Actions secrets from the environment of the commands it runs.
+  CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
   # The Slack channel that gets the notification. The ID goes here rather than the name, as the other Slack steps do.
   SLACK_CHANNEL_ID: "C0D0Q333ZHV"
 
