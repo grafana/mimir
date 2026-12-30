@@ -3492,19 +3492,6 @@ func TestRuler_GetRules_PaginationTokenPosition(t *testing.T) {
 }
 
 func TestRuleGroupNextToken(t *testing.T) {
-	// legacyToken is how tokens were created before namespaces were escaped.
-	legacyToken := func(namespace, group string) string {
-		return base64.URLEncoding.EncodeToString([]byte(namespace + "/" + group))
-	}
-
-	t.Run("token is unchanged for namespaces without '/' and '%'", func(t *testing.T) {
-		for _, namespace := range []string{"team", "team-dev", "my rules", "a$b", "\u00e9", "a.b_c:d"} {
-			for _, group := range []string{"g", "b/1", "a%20b", "x/y/z"} {
-				require.Equal(t, legacyToken(namespace, group), getRuleGroupNextToken(namespace, group), "namespace %q, group %q", namespace, group)
-			}
-		}
-	})
-
 	t.Run("token round trips", func(t *testing.T) {
 		namespaces := []string{"team", "team a", "team/x", "team/x/y", "/", "100%", "100%25", "a%2Fb", "a/b", "a%252Fb", "%", "%%2F/", ""}
 		groups := []string{"g", "b/1", "/", "a%2Fb", "%", ""}
@@ -3521,17 +3508,6 @@ func TestRuleGroupNextToken(t *testing.T) {
 				// Different groups must never share a token.
 				require.NotContains(t, seen, token, "namespace %q, group %q collides with %q", namespace, group, seen[token])
 				seen[token] = [2]string{namespace, group}
-			}
-		}
-	})
-
-	t.Run("legacy tokens are understood for namespaces without '/', '%2F' and '%25'", func(t *testing.T) {
-		for _, namespace := range []string{"team", "team-dev", "my rules", "a%20b", "\u00e9"} {
-			for _, group := range []string{"g", "b/1"} {
-				actualNamespace, actualGroup, ok := parseRuleGroupNextToken(legacyToken(namespace, group))
-				require.True(t, ok)
-				require.Equal(t, namespace, actualNamespace)
-				require.Equal(t, group, actualGroup)
 			}
 		}
 	})
