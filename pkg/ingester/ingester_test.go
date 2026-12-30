@@ -13778,9 +13778,9 @@ func testIngesterXOR2Encoding(t *testing.T, xor2Enabled bool) {
 	verifyChunkSample(t, expectedChunkEnc, chunks[0].Data, ts, 42)
 }
 
-// TestIngester_PushCreatedTimestampXOR2Encoding covers how each start timestamp strategy writes a created timestamp
-// to XOR2 chunks. Only the store strategy stores start timestamps: ingesting a created timestamp as a zero sample
-// mustn't, because that would switch the chunks to the costlier per-sample start timestamp encoding.
+// TestIngester_PushCreatedTimestampXOR2Encoding covers how each start timestamp strategy writes series and per-sample
+// start timestamps to XOR2 chunks. Only the store strategy stores start timestamps: ingesting a start timestamp as a
+// zero sample mustn't, because that would switch the chunks to the costlier per-sample start timestamp encoding.
 func TestIngester_PushCreatedTimestampXOR2Encoding(t *testing.T) {
 	const (
 		metricName       = "testmetric_xor2_created_timestamp"
@@ -13792,21 +13792,63 @@ func TestIngester_PushCreatedTimestampXOR2Encoding(t *testing.T) {
 		v     float64
 	}
 
+	// The start timestamp changes between the second and third samples.
+	perSampleStartTimestamps := []mimirpb.Sample{
+		{StartTimestamp: 500, TimestampMs: 1000, Value: 1},
+		{StartTimestamp: 500, TimestampMs: 2000, Value: 2},
+		{StartTimestamp: 2500, TimestampMs: 3000, Value: 3},
+	}
+
 	tests := map[string]struct {
 		startTimestampStrategy validation.StartTimestampStrategy
+		createdTimestamp       int64
+		samples                []mimirpb.Sample
 		expectedSamples        []expectedSample
 	}{
 		"zero_sample": {
 			startTimestampStrategy: validation.StartTimestampStrategyZeroSample,
+			createdTimestamp:       createdTimestamp,
+			samples:                []mimirpb.Sample{{TimestampMs: ts, Value: 42}},
 			expectedSamples:        []expectedSample{{t: createdTimestamp, v: 0}, {t: ts, v: 42}},
 		},
 		"ignore": {
 			startTimestampStrategy: validation.StartTimestampStrategyIgnore,
+			createdTimestamp:       createdTimestamp,
+			samples:                []mimirpb.Sample{{TimestampMs: ts, Value: 42}},
 			expectedSamples:        []expectedSample{{t: ts, v: 42}},
 		},
 		"store": {
 			startTimestampStrategy: validation.StartTimestampStrategyStore,
+			createdTimestamp:       createdTimestamp,
+			samples:                []mimirpb.Sample{{TimestampMs: ts, Value: 42}},
 			expectedSamples:        []expectedSample{{st: createdTimestamp, t: ts, v: 42}},
+		},
+		"zero_sample with per-sample start timestamps": {
+			startTimestampStrategy: validation.StartTimestampStrategyZeroSample,
+			samples:                perSampleStartTimestamps,
+			expectedSamples: []expectedSample{
+				{t: 500, v: 0}, {t: 1000, v: 1}, {t: 2000, v: 2}, {t: 2500, v: 0}, {t: 3000, v: 3},
+			},
+		},
+		"ignore with per-sample start timestamps": {
+			startTimestampStrategy: validation.StartTimestampStrategyIgnore,
+			samples:                perSampleStartTimestamps,
+			expectedSamples:        []expectedSample{{t: 1000, v: 1}, {t: 2000, v: 2}, {t: 3000, v: 3}},
+		},
+		"store with per-sample start timestamps": {
+			startTimestampStrategy: validation.StartTimestampStrategyStore,
+			samples:                perSampleStartTimestamps,
+			expectedSamples: []expectedSample{
+				{st: 500, t: 1000, v: 1}, {st: 500, t: 2000, v: 2}, {st: 2500, t: 3000, v: 3},
+			},
+		},
+		"store with per-sample start timestamps taking precedence over series start timestamp": {
+			startTimestampStrategy: validation.StartTimestampStrategyStore,
+			createdTimestamp:       100,
+			samples:                perSampleStartTimestamps,
+			expectedSamples: []expectedSample{
+				{st: 500, t: 1000, v: 1}, {st: 500, t: 2000, v: 2}, {st: 2500, t: 3000, v: 3},
+			},
 		},
 	}
 
@@ -13826,12 +13868,12 @@ func TestIngester_PushCreatedTimestampXOR2Encoding(t *testing.T) {
 
 			ctx := user.InjectOrgID(t.Context(), "user1")
 
-			req := mimirpb.ToWriteRequest(
-				[][]mimirpb.LabelAdapter{{{Name: model.MetricNameLabel, Value: metricName}}},
-				[]mimirpb.Sample{{TimestampMs: ts, Value: 42}},
-				nil, nil, mimirpb.API,
-			)
-			req.Timeseries[0].CreatedTimestamp = createdTimestamp
+			req := mimirpb.NewWriteRequest(nil, mimirpb.API)
+			req.Timeseries = append(req.Timeseries, mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
+				Labels:           []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: metricName}},
+				Samples:          slices.Clone(testData.samples),
+				CreatedTimestamp: testData.createdTimestamp,
+			}})
 			_, err = i.Push(ctx, req)
 			require.NoError(t, err)
 
@@ -13928,6 +13970,7 @@ func TestIngesterHistogramSTEncoding(t *testing.T) {
 		encoding               string
 		startTimestampStrategy validation.StartTimestampStrategy
 		createdTimestamp       int64
+		sampleStartTimestamp   int64
 		floatEncoding          string
 		expectedChunkEnc       chunkenc.Encoding
 		expectedClientEnc      chunk.Encoding
@@ -13959,6 +14002,40 @@ func TestIngesterHistogramSTEncoding(t *testing.T) {
 			expectedFloatChunkEnc:  chunkenc.EncFloatHistogramST,
 			expectedFloatClientEnc: chunk.PrometheusFloatHistogramSTChunk,
 			expectedST:             500,
+		},
+		"histogram_st with store start timestamp strategy and per-sample start timestamp": {
+			encoding:               "histogram_st",
+			startTimestampStrategy: validation.StartTimestampStrategyStore,
+			sampleStartTimestamp:   600,
+			floatEncoding:          "xor2",
+			expectedChunkEnc:       chunkenc.EncHistogramST,
+			expectedClientEnc:      chunk.PrometheusHistogramSTChunk,
+			expectedFloatChunkEnc:  chunkenc.EncFloatHistogramST,
+			expectedFloatClientEnc: chunk.PrometheusFloatHistogramSTChunk,
+			expectedST:             600,
+		},
+		"histogram_st with store start timestamp strategy and per-sample start timestamp taking precedence": {
+			encoding:               "histogram_st",
+			startTimestampStrategy: validation.StartTimestampStrategyStore,
+			createdTimestamp:       500,
+			sampleStartTimestamp:   600,
+			floatEncoding:          "xor2",
+			expectedChunkEnc:       chunkenc.EncHistogramST,
+			expectedClientEnc:      chunk.PrometheusHistogramSTChunk,
+			expectedFloatChunkEnc:  chunkenc.EncFloatHistogramST,
+			expectedFloatClientEnc: chunk.PrometheusFloatHistogramSTChunk,
+			expectedST:             600,
+		},
+		"histogram_st with ignore start timestamp strategy": {
+			encoding:               "histogram_st",
+			startTimestampStrategy: validation.StartTimestampStrategyIgnore,
+			createdTimestamp:       500,
+			sampleStartTimestamp:   600,
+			floatEncoding:          "xor2",
+			expectedChunkEnc:       chunkenc.EncHistogramST,
+			expectedClientEnc:      chunk.PrometheusHistogramSTChunk,
+			expectedFloatChunkEnc:  chunkenc.EncFloatHistogramST,
+			expectedFloatClientEnc: chunk.PrometheusFloatHistogramSTChunk,
 		},
 	}
 
@@ -13993,6 +14070,7 @@ func TestIngesterHistogramSTEncoding(t *testing.T) {
 			)
 			for _, series := range req.Timeseries {
 				series.CreatedTimestamp = testData.createdTimestamp
+				series.Histograms[0].StartTimestamp = testData.sampleStartTimestamp
 			}
 			_, err = i.Push(ctx, req)
 			require.NoError(t, err)
