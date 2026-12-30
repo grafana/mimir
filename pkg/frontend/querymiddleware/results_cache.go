@@ -233,7 +233,15 @@ func (g DefaultCacheKeyGenerator) QueryRequestError(_ context.Context, tenantID 
 		start = 0
 		end = 0
 	}
-	return fmt.Sprintf("EC:%s:%s:%d:%d:%d", tenantID, r.GetQuery(), start, end, r.GetStep())
+	key := fmt.Sprintf("EC:%s:%s:%d:%d:%d", tenantID, r.GetQuery(), start, end, r.GetStep())
+
+	// A query can fail with start timestamps and succeed without them, or the other way around, so they must not
+	// share a cached error. Keep the original key if the request doesn't set the override.
+	if useStartTimestamps := r.GetUseStartTimestamps(); useStartTimestamps != nil {
+		key += fmt.Sprintf(":st=%t", *useStartTimestamps)
+	}
+
+	return key
 }
 
 func (g DefaultCacheKeyGenerator) QueryRequestLimiter(_ context.Context, tenantID string, r MetricsQueryRequest) string {

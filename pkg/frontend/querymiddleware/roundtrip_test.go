@@ -914,6 +914,7 @@ func TestMiddlewaresConsistency(t *testing.T) {
 				"spinOffSubqueriesMiddleware",      // This middleware is only for instant queries.
 				"queryLimiterMiddleware",           // This middleware is only for instant queries.
 				"blockInternalFunctionsMiddleware", // Not relevant for remote read requests.
+				"startTimestampsMiddleware",        // Not applicable because remote read requests don't evaluate PromQL expressions.
 			},
 		},
 	}

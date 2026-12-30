@@ -607,6 +607,26 @@ func TestDefaultSplitter_QueryRequest(t *testing.T) {
 	}
 }
 
+func TestDefaultCacheKeyGenerator_QueryRequestError(t *testing.T) {
+	tests := map[string]struct {
+		r    MetricsQueryRequest
+		want string
+	}{
+		"range query": {&PrometheusRangeQueryRequest{start: 100, end: 200, step: 10, queryExpr: parseQuery(t, "foo")}, "EC:fake:foo:100:200:10"},
+		"range query with start timestamps enabled":  {&PrometheusRangeQueryRequest{start: 100, end: 200, step: 10, queryExpr: parseQuery(t, "foo"), useStartTimestamps: new(true)}, "EC:fake:foo:100:200:10:st=true"},
+		"range query with start timestamps disabled": {&PrometheusRangeQueryRequest{start: 100, end: 200, step: 10, queryExpr: parseQuery(t, "foo"), useStartTimestamps: new(false)}, "EC:fake:foo:100:200:10:st=false"},
+		"instant query": {&PrometheusInstantQueryRequest{time: 100, queryExpr: parseQuery(t, "foo")}, "EC:fake:foo:0:0:0"},
+		"instant query with start timestamps enabled":  {&PrometheusInstantQueryRequest{time: 100, queryExpr: parseQuery(t, "foo"), useStartTimestamps: new(true)}, "EC:fake:foo:0:0:0:st=true"},
+		"instant query with start timestamps disabled": {&PrometheusInstantQueryRequest{time: 100, queryExpr: parseQuery(t, "foo"), useStartTimestamps: new(false)}, "EC:fake:foo:0:0:0:st=false"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cacheKeyGenerator := NewDefaultCacheKeyGenerator(newTestCodec(), time.Minute)
+			require.Equal(t, tt.want, cacheKeyGenerator.QueryRequestError(t.Context(), "fake", tt.r))
+		})
+	}
+}
+
 func TestMergeCacheExtentsForRequest(t *testing.T) {
 	ctx := context.Background()
 	merger := &Codec{}

@@ -5209,6 +5209,13 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -querier.enable-delayed-name-removal
 [enable_delayed_name_removal: <boolean> | default = false]
 
+# (experimental) Use the start timestamps of samples in PromQL functions,
+# equivalent to the Prometheus use-start-timestamps feature flag. A query over
+# multiple tenants only uses start timestamps by default if all of them enable
+# it. The X-Prometheus-Use-Start-Timestamps header overrides it per query.
+# CLI flag: -querier.use-start-timestamps
+[use_start_timestamps: <boolean> | default = false]
+
 # Limit the total query time range (end - start time). This limit is enforced in
 # the query-frontend on the received instant, range or remote read query.
 # CLI flag: -query-frontend.max-total-query-length

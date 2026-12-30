@@ -61,6 +61,7 @@ import (
 	"github.com/grafana/mimir/pkg/storegateway"
 	"github.com/grafana/mimir/pkg/storegateway/storegatewaypb"
 	"github.com/grafana/mimir/pkg/storegateway/storepb"
+	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/globalerror"
@@ -3849,7 +3850,7 @@ func TestQuery_StartTimestamps_StoreGateway(t *testing.T) {
 		encoding        chunkenc.Encoding
 		header          string
 		expectedSamples int
-		engineDefault   bool
+		tenantDefault   bool
 	}{
 		{
 			name:            "float absent",
@@ -3903,65 +3904,65 @@ func TestQuery_StartTimestamps_StoreGateway(t *testing.T) {
 			expectedSamples: 1,
 		},
 		{
-			name:            "float true default absent",
+			name:            "float tenant default absent",
 			encoding:        chunkenc.EncXOR2,
-			engineDefault:   true,
+			tenantDefault:   true,
 			header:          "",
 			expectedSamples: 1,
 		},
 		{
-			name:            "float true default disabled",
+			name:            "float tenant default disabled",
 			encoding:        chunkenc.EncXOR2,
-			engineDefault:   true,
+			tenantDefault:   true,
 			header:          "false",
 			expectedSamples: 0,
 		},
 		{
-			name:            "float true default enabled",
+			name:            "float tenant default enabled",
 			encoding:        chunkenc.EncXOR2,
-			engineDefault:   true,
+			tenantDefault:   true,
 			header:          "true",
 			expectedSamples: 1,
 		},
 		{
-			name:            "histogram true default absent",
+			name:            "histogram tenant default absent",
 			encoding:        chunkenc.EncHistogramST,
-			engineDefault:   true,
+			tenantDefault:   true,
 			header:          "",
 			expectedSamples: 1,
 		},
 		{
-			name:            "histogram true default disabled",
+			name:            "histogram tenant default disabled",
 			encoding:        chunkenc.EncHistogramST,
-			engineDefault:   true,
+			tenantDefault:   true,
 			header:          "false",
 			expectedSamples: 0,
 		},
 		{
-			name:            "histogram true default enabled",
+			name:            "histogram tenant default enabled",
 			encoding:        chunkenc.EncHistogramST,
-			engineDefault:   true,
+			tenantDefault:   true,
 			header:          "true",
 			expectedSamples: 1,
 		},
 		{
-			name:            "float histogram true default absent",
+			name:            "float histogram tenant default absent",
 			encoding:        chunkenc.EncFloatHistogramST,
-			engineDefault:   true,
+			tenantDefault:   true,
 			header:          "",
 			expectedSamples: 1,
 		},
 		{
-			name:            "float histogram true default disabled",
+			name:            "float histogram tenant default disabled",
 			encoding:        chunkenc.EncFloatHistogramST,
-			engineDefault:   true,
+			tenantDefault:   true,
 			header:          "false",
 			expectedSamples: 0,
 		},
 		{
-			name:            "float histogram true default enabled",
+			name:            "float histogram tenant default enabled",
 			encoding:        chunkenc.EncFloatHistogramST,
-			engineDefault:   true,
+			tenantDefault:   true,
 			header:          "true",
 			expectedSamples: 1,
 		},
@@ -3977,15 +3978,19 @@ func TestQuery_StartTimestamps_StoreGateway(t *testing.T) {
 			useST, err := requestoptions.ParseUseStartTimestamps(tc.header)
 			require.NoError(t, err)
 
-			engine := engine.NewPrometheusEngine(promql.EngineOpts{
+			opts := streamingpromql.NewTestEngineOpts()
+			opts.CommonOpts = promql.EngineOpts{
 				Reg:                  prometheus.NewRegistry(),
 				MaxSamples:           1000,
-				UseStartTimestamps:   tc.engineDefault,
 				Timeout:              time.Minute,
 				EnableAtModifier:     true,
 				EnableNegativeOffset: true,
 				Parser:               promqlext.NewPromQLParser(),
-			})
+			}
+			limits := streamingpromql.NewStaticQueryLimitsProvider()
+			limits.UseStartTimestamps = tc.tenantDefault
+			opts.Limits = limits
+			engine := engine.NewPrometheusEngine(opts)
 			query, err := engine.NewInstantQuery(ctx, queryable, promql.NewPrometheusQueryOpts(false, 0, useST), "start_timestamp(counter)", time.Unix(200, 0))
 			require.NoError(t, err)
 			defer query.Close()
@@ -4215,14 +4220,16 @@ func TestQueryHTTP_StartTimestamps_StoreGateway(t *testing.T) {
 			// Each request gets a fresh stream because query evaluation consumes it.
 			encoded := newStartTimestampTestChunk(t, tc.encoding)
 			ctx, queryable := newStoreGatewayStartTimestampTestQueryable(t, encoded)
-			engine := engine.NewPrometheusEngine(promql.EngineOpts{
+			opts := streamingpromql.NewTestEngineOpts()
+			opts.CommonOpts = promql.EngineOpts{
 				Reg:                  prometheus.NewRegistry(),
 				MaxSamples:           1000,
 				Timeout:              time.Minute,
 				EnableAtModifier:     true,
 				EnableNegativeOffset: true,
 				Parser:               promqlext.NewPromQLParser(),
-			})
+			}
+			engine := engine.NewPrometheusEngine(opts)
 			handler := createPrometheusAPIWithEngine(sampleOnlyTestQueryable{Queryable: queryable}, engine)
 
 			// Exercise header parsing and storage selection through the HTTP API.

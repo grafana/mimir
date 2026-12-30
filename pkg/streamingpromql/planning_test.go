@@ -1837,7 +1837,7 @@ func TestPlanEncoding_CacheDisabledPropagatesToQuerier(t *testing.T) {
 
 func TestPlanEncoding_UseStartTimestampsPropagatesToQuerier(t *testing.T) {
 	// nil, true and false must stay distinct across encoding and the wire round-trip, so an explicit
-	// false can still override an engine-wide default.
+	// false can still override a tenant default.
 	opts := NewTestEngineOpts()
 	planner, err := NewQueryPlannerWithoutOptimizationPasses(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
 	require.NoError(t, err)

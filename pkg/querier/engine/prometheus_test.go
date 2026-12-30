@@ -14,127 +14,127 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/storage/series"                 //lint:ignore faillint series is fine
+	"github.com/grafana/mimir/pkg/streamingpromql"                //lint:ignore faillint streamingpromql is fine
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions" //lint:ignore faillint requestoptions is fine
 	"github.com/grafana/mimir/pkg/util/limiter"                   //lint:ignore faillint limiter is fine
-	"github.com/grafana/mimir/pkg/util/promqlext"                 //lint:ignore faillint promqlext is fine
 )
 
 func TestPrometheusEngine_StartTimestamps(t *testing.T) {
 	tests := []struct {
 		name            string
-		engineDefault   bool
+		tenantDefault   bool
 		opts            promql.QueryOpts
 		rangeQuery      bool
 		expectedEnabled bool
 	}{
 		{
-			name:            "instant default false absent",
-			engineDefault:   false,
+			name:            "instant tenant default false absent",
+			tenantDefault:   false,
 			opts:            promql.NewPrometheusQueryOpts(false, 0, nil),
 			rangeQuery:      false,
 			expectedEnabled: false,
 		},
 		{
-			name:            "instant default false disabled",
-			engineDefault:   false,
+			name:            "instant tenant default false disabled",
+			tenantDefault:   false,
 			opts:            promql.NewPrometheusQueryOpts(false, 0, new(false)),
 			rangeQuery:      false,
 			expectedEnabled: false,
 		},
 		{
-			name:            "instant default false enabled",
-			engineDefault:   false,
+			name:            "instant tenant default false enabled",
+			tenantDefault:   false,
 			opts:            promql.NewPrometheusQueryOpts(false, 0, new(true)),
 			rangeQuery:      false,
 			expectedEnabled: true,
 		},
 		{
-			name:            "instant default false nil options",
-			engineDefault:   false,
+			name:            "instant tenant default false nil options",
+			tenantDefault:   false,
 			opts:            nil,
 			rangeQuery:      false,
 			expectedEnabled: false,
 		},
 		{
-			name:            "instant default true absent",
-			engineDefault:   true,
+			name:            "instant tenant default true absent",
+			tenantDefault:   true,
 			opts:            promql.NewPrometheusQueryOpts(false, 0, nil),
 			rangeQuery:      false,
 			expectedEnabled: true,
 		},
 		{
-			name:            "instant default true disabled",
-			engineDefault:   true,
+			name:            "instant tenant default true disabled",
+			tenantDefault:   true,
 			opts:            promql.NewPrometheusQueryOpts(false, 0, new(false)),
 			rangeQuery:      false,
 			expectedEnabled: false,
 		},
 		{
-			name:            "instant default true enabled",
-			engineDefault:   true,
+			name:            "instant tenant default true enabled",
+			tenantDefault:   true,
 			opts:            promql.NewPrometheusQueryOpts(false, 0, new(true)),
 			rangeQuery:      false,
 			expectedEnabled: true,
 		},
 		{
-			name:            "instant default true nil options",
-			engineDefault:   true,
+			name:            "instant tenant default true nil options",
+			tenantDefault:   true,
 			opts:            nil,
 			rangeQuery:      false,
 			expectedEnabled: true,
 		},
 		{
-			name:            "range default false absent",
-			engineDefault:   false,
+			name:            "range tenant default false absent",
+			tenantDefault:   false,
 			opts:            promql.NewPrometheusQueryOpts(false, 0, nil),
 			rangeQuery:      true,
 			expectedEnabled: false,
 		},
 		{
-			name:            "range default false disabled",
-			engineDefault:   false,
+			name:            "range tenant default false disabled",
+			tenantDefault:   false,
 			opts:            promql.NewPrometheusQueryOpts(false, 0, new(false)),
 			rangeQuery:      true,
 			expectedEnabled: false,
 		},
 		{
-			name:            "range default false enabled",
-			engineDefault:   false,
+			name:            "range tenant default false enabled",
+			tenantDefault:   false,
 			opts:            promql.NewPrometheusQueryOpts(false, 0, new(true)),
 			rangeQuery:      true,
 			expectedEnabled: true,
 		},
 		{
-			name:            "range default false nil options",
-			engineDefault:   false,
+			name:            "range tenant default false nil options",
+			tenantDefault:   false,
 			opts:            nil,
 			rangeQuery:      true,
 			expectedEnabled: false,
 		},
 		{
-			name:            "range default true absent",
-			engineDefault:   true,
+			name:            "range tenant default true absent",
+			tenantDefault:   true,
 			opts:            promql.NewPrometheusQueryOpts(false, 0, nil),
 			rangeQuery:      true,
 			expectedEnabled: true,
 		},
 		{
-			name:            "range default true disabled",
-			engineDefault:   true,
+			name:            "range tenant default true disabled",
+			tenantDefault:   true,
 			opts:            promql.NewPrometheusQueryOpts(false, 0, new(false)),
 			rangeQuery:      true,
 			expectedEnabled: false,
 		},
 		{
-			name:            "range default true enabled",
-			engineDefault:   true,
+			name:            "range tenant default true enabled",
+			tenantDefault:   true,
 			opts:            promql.NewPrometheusQueryOpts(false, 0, new(true)),
 			rangeQuery:      true,
 			expectedEnabled: true,
 		},
 		{
-			name:            "range default true nil options",
-			engineDefault:   true,
+			name:            "range tenant default true nil options",
+			tenantDefault:   true,
 			opts:            nil,
 			rangeQuery:      true,
 			expectedEnabled: true,
@@ -142,12 +142,11 @@ func TestPrometheusEngine_StartTimestamps(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			engine := NewPrometheusEngine(promql.EngineOpts{
-				MaxSamples:         1000,
-				Timeout:            time.Minute,
-				UseStartTimestamps: tc.engineDefault,
-				Parser:             promqlext.NewPromQLParser(),
-			})
+			opts := streamingpromql.NewTestEngineOpts()
+			limits := streamingpromql.NewStaticQueryLimitsProvider()
+			limits.UseStartTimestamps = tc.tenantDefault
+			opts.Limits = limits
+			engine := NewPrometheusEngine(opts)
 
 			encoded, err := chunkenc.NewEmptyChunk(chunkenc.EncXOR2)
 			require.NoError(t, err)
@@ -223,7 +222,7 @@ func (q *startTimestampQuerier) Select(ctx context.Context, _ bool, _ *storage.S
 }
 
 func TestPrometheusEngine_QueryCreationError(t *testing.T) {
-	engine := NewPrometheusEngine(promql.EngineOpts{Timeout: time.Minute})
+	engine := NewPrometheusEngine(streamingpromql.NewTestEngineOpts())
 	query, err := engine.NewInstantQuery(t.Context(), nil, nil, "(", time.Now())
 	require.Error(t, err)
 	require.Nil(t, query)

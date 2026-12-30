@@ -301,6 +301,13 @@ func (r *PrometheusRangeQueryRequest) WithExplain(explain []string) (MetricsQuer
 	return &newRequest, nil
 }
 
+func (r *PrometheusRangeQueryRequest) WithUseStartTimestamps(useStartTimestamps *bool) (MetricsQueryRequest, error) {
+	newRequest := *r
+	newRequest.headers = cloneHeaders(r.headers)
+	newRequest.useStartTimestamps = useStartTimestamps
+	return &newRequest, nil
+}
+
 // AddSpanTags writes the current `PrometheusRangeQueryRequest` parameters to the specified span tags
 // ("attributes" in OpenTelemetry parlance).
 func (r *PrometheusRangeQueryRequest) AddSpanTags(sp trace.Span) {
@@ -549,6 +556,13 @@ func (r *PrometheusInstantQueryRequest) WithExplain(explain []string) (MetricsQu
 	newRequest := *r
 	newRequest.headers = cloneHeaders(r.headers)
 	newRequest.explain = slices.Clone(explain)
+	return &newRequest, nil
+}
+
+func (r *PrometheusInstantQueryRequest) WithUseStartTimestamps(useStartTimestamps *bool) (MetricsQueryRequest, error) {
+	newRequest := *r
+	newRequest.headers = cloneHeaders(r.headers)
+	newRequest.useStartTimestamps = useStartTimestamps
 	return &newRequest, nil
 }
 

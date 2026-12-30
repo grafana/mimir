@@ -9,36 +9,6 @@ import (
 	apierror "github.com/grafana/mimir/pkg/api/error"
 )
 
-// StartTimestampOption preserves whether a request overrides the engine default.
-type StartTimestampOption uint8
-
-const (
-	StartTimestampsUnset StartTimestampOption = iota
-	StartTimestampsDisabled
-	StartTimestampsEnabled
-)
-
-func StartTimestampOptionFromBool(value *bool) StartTimestampOption {
-	if value == nil {
-		return StartTimestampsUnset
-	}
-	if *value {
-		return StartTimestampsEnabled
-	}
-	return StartTimestampsDisabled
-}
-
-func (o StartTimestampOption) Resolve(engineDefault bool) bool {
-	switch o {
-	case StartTimestampsEnabled:
-		return true
-	case StartTimestampsDisabled:
-		return false
-	default:
-		return engineDefault
-	}
-}
-
 type startTimestampCollectionContextKey struct{}
 
 func ParseUseStartTimestamps(value string) (*bool, error) {
