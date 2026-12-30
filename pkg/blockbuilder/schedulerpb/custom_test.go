@@ -62,62 +62,68 @@ func TestJobSpec_RangesString(t *testing.T) {
 }
 
 func TestJobSpec_Validate(t *testing.T) {
-	const numCompartments = 4
-
 	tests := map[string]struct {
-		spec                JobSpec
-		compartmentsEnabled bool
-		expectedErr         string
+		spec        JobSpec
+		numClusters int
+		expectedErr string
 	}{
-		"disabled: accepts a single start/end range": {
-			spec:                JobSpec{StartOffset: 1, EndOffset: 5},
-			compartmentsEnabled: false,
+		"accepts start/end offsets with one cluster": {
+			spec:        JobSpec{StartOffset: 1, EndOffset: 5},
+			numClusters: 1,
 		},
-		"disabled: rejects offset ranges combined with start/end offsets": {
-			spec: JobSpec{
-				StartOffset:  1,
-				EndOffset:    5,
-				OffsetRanges: map[int32]OffsetRange{0: {StartOffset: 1, EndOffset: 5}},
-			},
-			compartmentsEnabled: false,
-			expectedErr:         "offset_ranges should not be set",
+		"accepts start/end offsets starting at offset 0": {
+			spec:        JobSpec{StartOffset: 0, EndOffset: 5},
+			numClusters: 1,
 		},
-		"enabled: accepts offset ranges with valid cluster IDs": {
+		"accepts an offset range for cluster 0 with one cluster": {
+			spec:        JobSpec{OffsetRanges: map[int32]OffsetRange{0: {StartOffset: 1, EndOffset: 5}}},
+			numClusters: 1,
+		},
+		"accepts offset ranges with valid cluster IDs": {
 			spec: JobSpec{OffsetRanges: map[int32]OffsetRange{
 				0: {StartOffset: 1, EndOffset: 5},
 				3: {StartOffset: 2, EndOffset: 8},
 			}},
-			compartmentsEnabled: true,
+			numClusters: 4,
 		},
-		"enabled: rejects start/end offsets": {
+		"accepts start/end offsets with more than one cluster": {
+			spec:        JobSpec{StartOffset: 1, EndOffset: 5},
+			numClusters: 2,
+		},
+		"rejects offset ranges combined with start/end offsets": {
 			spec: JobSpec{
 				StartOffset:  1,
 				EndOffset:    5,
 				OffsetRanges: map[int32]OffsetRange{0: {StartOffset: 1, EndOffset: 5}},
 			},
-			compartmentsEnabled: true,
-			expectedErr:         "start/end_offsets should not be set",
+			numClusters: 1,
+			expectedErr: "start/end_offsets and offset_ranges should not both be set",
 		},
-		"enabled: rejects a cluster ID outside the valid range": {
-			spec:                JobSpec{OffsetRanges: map[int32]OffsetRange{numCompartments: {StartOffset: 1, EndOffset: 5}}},
-			compartmentsEnabled: true,
-			expectedErr:         "invalid compartment id",
+		"rejects an offset range for a cluster other than 0 with one cluster": {
+			spec:        JobSpec{OffsetRanges: map[int32]OffsetRange{1: {StartOffset: 1, EndOffset: 5}}},
+			numClusters: 1,
+			expectedErr: "invalid compartment id",
 		},
-		"enabled: rejects a negative cluster ID": {
-			spec:                JobSpec{OffsetRanges: map[int32]OffsetRange{-1: {StartOffset: 1, EndOffset: 5}}},
-			compartmentsEnabled: true,
-			expectedErr:         "invalid compartment id",
+		"rejects a cluster ID outside the valid range": {
+			spec:        JobSpec{OffsetRanges: map[int32]OffsetRange{4: {StartOffset: 1, EndOffset: 5}}},
+			numClusters: 4,
+			expectedErr: "invalid compartment id",
 		},
-		"enabled: rejects empty range": {
-			spec:                JobSpec{OffsetRanges: map[int32]OffsetRange{}},
-			compartmentsEnabled: true,
-			expectedErr:         "offset_ranges should not be empty when compartments is enabled",
+		"rejects a negative cluster ID": {
+			spec:        JobSpec{OffsetRanges: map[int32]OffsetRange{-1: {StartOffset: 1, EndOffset: 5}}},
+			numClusters: 4,
+			expectedErr: "invalid compartment id",
+		},
+		"rejects empty offset ranges": {
+			spec:        JobSpec{OffsetRanges: map[int32]OffsetRange{}},
+			numClusters: 4,
+			expectedErr: "offset_ranges should not be empty",
 		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			err := tc.spec.Validate(tc.compartmentsEnabled, numCompartments)
+			err := tc.spec.Validate(tc.numClusters)
 			if tc.expectedErr == "" {
 				require.NoError(t, err)
 				return

@@ -9,8 +9,8 @@ import (
 	"strings"
 )
 
-// Ranges returns the offset ranges to consume keyed by cluster ID. In non-compartment mode,
-// cluster ID is set to zero.
+// Ranges returns the offset ranges to consume keyed by cluster ID. Start/end offsets are the
+// range of cluster 0.
 func (m JobSpec) Ranges() map[int32]OffsetRange {
 	if len(m.OffsetRanges) > 0 {
 		return m.OffsetRanges
@@ -18,8 +18,8 @@ func (m JobSpec) Ranges() map[int32]OffsetRange {
 	return map[int32]OffsetRange{0: {StartOffset: m.StartOffset, EndOffset: m.EndOffset}}
 }
 
-// RangesString returns a compact, log-friendly rendering of the offset ranges. In non-compartment
-// mode it is "[start,end)"; in compartment mode it is "clusterID:[start,end)" per cluster, sorted
+// RangesString returns a compact, log-friendly rendering of the offset ranges. For start/end
+// offsets it is "[start,end)"; for offset ranges it is "clusterID:[start,end)" per cluster, sorted
 // by cluster ID (e.g. "0:[100,200) 1:[500,700)").
 func (m JobSpec) RangesString() string {
 	if len(m.OffsetRanges) == 0 {
@@ -40,24 +40,22 @@ func (m JobSpec) RangesString() string {
 	return b.String()
 }
 
-func (m JobSpec) Validate(compartmentsEnabled bool, numCompartments int) error {
-	if compartmentsEnabled {
-		if m.EndOffset != 0 || m.StartOffset != 0 {
-			return errors.New("start/end_offsets should not be set when compartments is enabled")
-		}
+// Validate checks that the spec can be consumed from numClusters Kafka clusters. A spec has either
+// start/end offsets, which describe cluster 0 only, or offset ranges.
+func (m JobSpec) Validate(numClusters int) error {
+	hasStartEnd := m.StartOffset != 0 || m.EndOffset != 0
+	hasRanges := len(m.OffsetRanges) > 0
 
-		if len(m.OffsetRanges) < 1 {
-			return errors.New("offset_ranges should not be empty when compartments is enabled")
-		}
+	switch {
+	case hasStartEnd && hasRanges:
+		return errors.New("start/end_offsets and offset_ranges should not both be set")
+	case !hasStartEnd && !hasRanges:
+		return errors.New("offset_ranges should not be empty")
+	}
 
-		for id := range m.OffsetRanges {
-			if int(id) >= numCompartments || id < 0 {
-				return fmt.Errorf("invalid compartment id, expecting id between [0,%d) got: %d", numCompartments, id)
-			}
-		}
-	} else {
-		if len(m.OffsetRanges) > 0 {
-			return errors.New("offset_ranges should not be set when compartments is disabled")
+	for id := range m.OffsetRanges {
+		if int(id) >= numClusters || id < 0 {
+			return fmt.Errorf("invalid compartment id, expecting id between [0,%d) got: %d", numClusters, id)
 		}
 	}
 	return nil

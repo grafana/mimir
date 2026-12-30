@@ -347,23 +347,67 @@ func newMultiClusterBlockBuilder(t *testing.T, fetchConcurrencyMax int, addrs ..
 	return bb, cfg, overrides
 }
 
-// Asserts that a compartment-mode spec (carrying OffsetRanges) reaching a block-builder with
-// compartments disabled fails loudly rather than being silently consumed from the wrong cluster.
-func TestConsumeJob_RejectsCompartmentSpecWhenCompartmentsDisabled(t *testing.T) {
-	_, kafkaAddr := testkafka.CreateClusterWithoutCustomConsumerGroupsSupport(t, numPartitions, testTopic)
-	cfg, overrides := blockBuilderConfig(t, kafkaAddr, nil)
-	require.False(t, cfg.Compartments.Enabled)
-
-	bb, err := newWithSchedulerClient(cfg, test.NewTestingLogger(t), prometheus.NewPedanticRegistry(), overrides, &mockSchedulerClient{})
-	require.NoError(t, err)
-
-	spec := schedulerpb.JobSpec{
-		Topic:        testTopic,
-		Partition:    0,
-		OffsetRanges: map[int32]schedulerpb.OffsetRange{0: {StartOffset: 0, EndOffset: 1}},
+// Asserts that a job spec in the format that does not match the compartments setting is consumed:
+// offset ranges with compartments disabled, and start/end offsets with compartments enabled.
+// The matching formats are covered by TestBlockBuilder and TestConsumeJob_MultipleWriteCompartments.
+func TestConsumeJob_AcceptsEitherSpecFormat(t *testing.T) {
+	tests := map[string]struct {
+		writeCompartments int // 0 means compartments disabled.
+		spec              schedulerpb.JobSpec
+	}{
+		"compartments disabled, offset ranges": {
+			spec: schedulerpb.JobSpec{
+				Topic:        testTopic,
+				Partition:    1,
+				OffsetRanges: map[int32]schedulerpb.OffsetRange{0: {StartOffset: 1, EndOffset: 2}},
+			},
+		},
+		"one write compartment, start/end offsets": {
+			writeCompartments: 1,
+			spec:              schedulerpb.JobSpec{Topic: testTopic, Partition: 1, StartOffset: 1, EndOffset: 2},
+		},
+		"two write compartments, start/end offsets": {
+			writeCompartments: 2,
+			spec:              schedulerpb.JobSpec{Topic: testTopic, Partition: 1, StartOffset: 1, EndOffset: 2},
+		},
 	}
-	err = bb.consumeJob(context.Background(), schedulerpb.JobKey{Id: "mismatch", Epoch: 1}, spec)
-	require.ErrorContains(t, err, "offset_ranges should not be set")
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			kafkaAddrs := make([]string, max(tc.writeCompartments, 1))
+			for i := range kafkaAddrs {
+				_, kafkaAddrs[i] = testkafka.CreateClusterWithoutCustomConsumerGroupsSupport(t, numPartitions, testTopic)
+			}
+			// Records go to cluster 0 only. Every spec in this test reads cluster 0, so any other cluster stays empty.
+			producer := mustKafkaClient(t, kafkaAddrs[0])
+
+			var expectedSamples []mimirpb.Sample
+			recTime := time.Now().Add(-time.Hour)
+			for i := range 3 {
+				samples := produceSamples(ctx, t, producer, 1, recTime, "1", recTime.Add(-time.Minute))
+				if i == 1 {
+					expectedSamples = samples
+				}
+				recTime = recTime.Add(10 * time.Minute)
+			}
+
+			bb, cfg, _ := newMultiClusterBlockBuilder(t, 0, kafkaAddrs...)
+			if tc.writeCompartments == 0 {
+				bb.cfg.Compartments = compartments.Config{}
+			}
+
+			require.NoError(t, bb.consumeJob(ctx, schedulerpb.JobKey{Id: "test-job-spec-format", Epoch: 1}, tc.spec))
+
+			compareQueryWithDir(t,
+				path.Join(cfg.BlocksStorage.Bucket.Filesystem.Directory, "1"),
+				expectedSamples, nil,
+				labels.MustNewMatcher(labels.MatchRegexp, "foo", ".*"),
+			)
+		})
+	}
 }
 
 func mustKafkaClient(t *testing.T, addrs ...string) *kgo.Client {

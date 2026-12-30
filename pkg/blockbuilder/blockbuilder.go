@@ -297,7 +297,7 @@ func (b *BlockBuilder) consumeJob(ctx context.Context, key schedulerpb.JobKey, s
 
 	logger := log.With(sp, "partition", spec.Partition, "job_id", key.Id, "job_epoch", key.Epoch)
 
-	if err := spec.Validate(b.cfg.Compartments.Enabled, b.cfg.Compartments.Write.NumCompartments); err != nil {
+	if err := spec.Validate(b.cfg.NumClusters()); err != nil {
 		return fmt.Errorf("invalid job spec: %w", err)
 	}
 
@@ -307,15 +307,7 @@ func (b *BlockBuilder) consumeJob(ctx context.Context, key schedulerpb.JobKey, s
 	// TODO: the block-builder can skip unmarshaling of exemplars because TSDB doesn't persist them into blocks; find a way to let PusherConsumer know about it
 	consumer := ingest.NewPusherConsumer(builder, b.cfg.Kafka, b.pusherConsumerMetrics, logger)
 
-	if b.cfg.Compartments.Enabled {
-		// Compartment mode: one offset range per write compartment, consumed and merged across
-		// each compartment's own Kafka client.
-		err = b.consumeMultiCluster(ctx, logger, consumer, builder, spec)
-	} else {
-		// Non-compartment mode: a single [start, end) range consumed directly from the single cluster.
-		err = b.consumePartitionSection(ctx, logger, b.clusters[0], consumer, builder, spec.Topic, spec.Partition, spec.StartOffset, spec.EndOffset)
-	}
-	if err != nil {
+	if err := b.consumeMultiCluster(ctx, logger, consumer, builder, spec); err != nil {
 		return err
 	}
 
