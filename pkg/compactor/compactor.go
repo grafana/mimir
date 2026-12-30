@@ -291,6 +291,9 @@ type ConfigProvider interface {
 	// CompactorBlockUploadMaxBlockSizeBytes returns the maximum size in bytes of a block that is allowed to be uploaded or validated for a given user.
 	CompactorBlockUploadMaxBlockSizeBytes(userID string) int64
 
+	// CompactorBlockUploadIsolateBackfill returns whether blocks uploaded via the block upload API are labeled so they only compact with each other.
+	CompactorBlockUploadIsolateBackfill(userID string) bool
+
 	// CompactorMaxLookback returns the duration of the compactor lookback period, blocks uploaded before the lookback period aren't
 	// considered in compactor cycles
 	CompactorMaxLookback(userID string) time.Duration

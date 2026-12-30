@@ -10,6 +10,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 )
@@ -971,4 +972,33 @@ func TestSplitAndMergeGrouper_Groups_OOOShardCount(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSplitAndMergeGrouper_Groups_BackfillIsolation(t *testing.T) {
+	const userID = "user-1"
+
+	backfill := map[string]string{block.BackfillExternalLabel: block.BackfillExternalLabelValue}
+
+	regular1, regular2 := ulid.MustNew(1, nil), ulid.MustNew(2, nil)
+	backfill1, backfill2 := ulid.MustNew(3, nil), ulid.MustNew(4, nil)
+
+	cfg := newMockConfigProvider()
+	cfg.splitGroups[userID] = 1
+	g := NewSplitAndMergeGrouper(userID, []int64{20, 40}, cfg, log.NewNopLogger())
+	jobs, err := g.Groups(map[ulid.ULID]*block.Meta{
+		regular1:  {BlockMeta: tsdb.BlockMeta{ULID: regular1, MinTime: 0, MaxTime: 20}},
+		regular2:  {BlockMeta: tsdb.BlockMeta{ULID: regular2, MinTime: 0, MaxTime: 20}},
+		backfill1: {BlockMeta: tsdb.BlockMeta{ULID: backfill1, MinTime: 0, MaxTime: 20}, Thanos: block.ThanosMeta{Labels: backfill}},
+		backfill2: {BlockMeta: tsdb.BlockMeta{ULID: backfill2, MinTime: 0, MaxTime: 20}, Thanos: block.ThanosMeta{Labels: backfill}},
+	})
+	require.NoError(t, err)
+
+	var got [][]ulid.ULID
+	for _, job := range jobs {
+		got = append(got, job.IDs())
+	}
+	assert.ElementsMatch(t, [][]ulid.ULID{
+		{regular1, regular2},
+		{backfill1, backfill2},
+	}, got)
 }

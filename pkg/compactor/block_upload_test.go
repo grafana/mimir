@@ -809,6 +809,92 @@ func TestMultitenantCompactor_StartBlockUpload(t *testing.T) {
 	}
 }
 
+func TestMultitenantCompactor_StartBlockUpload_BackfillLabel(t *testing.T) {
+	const tenantID = "test"
+	const blockID = "01G3FZ0JWJYJC0ZM6Y9778P6KD"
+	now := time.Now()
+
+	testCases := map[string]struct {
+		isolateBackfill bool
+		labels          map[string]string
+		expLabels       map[string]string
+		expBadRequest   string
+	}{
+		"disabled leaves labels unchanged": {
+			labels:    nil,
+			expLabels: nil,
+		},
+		"enabled adds backfill label": {
+			isolateBackfill: true,
+			labels:          nil,
+			expLabels:       map[string]string{block.BackfillExternalLabel: block.BackfillExternalLabelValue},
+		},
+		"enabled rejects client-supplied backfill label": {
+			isolateBackfill: true,
+			labels:          map[string]string{block.BackfillExternalLabel: block.BackfillExternalLabelValue},
+			expBadRequest:   "unsupported external label: " + block.BackfillExternalLabel,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			meta := block.Meta{
+				BlockMeta: tsdb.BlockMeta{
+					ULID:    ulid.MustParse(blockID),
+					Version: block.TSDBVersion1,
+					MinTime: now.UnixMilli() - 1000,
+					MaxTime: now.UnixMilli(),
+				},
+				Thanos: block.ThanosMeta{
+					Labels: tc.labels,
+					Files: []block.File{
+						{RelPath: block.MetaFilename},
+						{RelPath: "index", SizeBytes: 1},
+						{RelPath: "chunks/000001", SizeBytes: 1024},
+					},
+				},
+			}
+			metaJSON, err := json.Marshal(meta)
+			require.NoError(t, err)
+
+			bkt := objstore.NewInMemBucket()
+			cfgProvider := newMockConfigProvider()
+			cfgProvider.blockUploadEnabled[tenantID] = true
+			cfgProvider.blockUploadIsolateBackfill[tenantID] = tc.isolateBackfill
+			c := &MultitenantCompactor{
+				logger:       log.NewNopLogger(),
+				bucketClient: bkt,
+				cfgProvider:  cfgProvider,
+				compactorCfg: Config{
+					BlockRanges: mimir_tsdb.DurationList{2 * time.Hour, 12 * time.Hour, 24 * time.Hour},
+				},
+			}
+			r := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/upload/block/%s/start", blockID), bytes.NewReader(metaJSON))
+			r = r.WithContext(user.InjectOrgID(r.Context(), tenantID))
+			r = mux.SetURLVars(r, map[string]string{"block": blockID})
+			w := httptest.NewRecorder()
+			c.StartBlockUpload(w, r)
+
+			resp := w.Result()
+			if tc.expBadRequest != "" {
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+				assert.Equal(t, tc.expBadRequest+"\n", string(body))
+				return
+			}
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+
+			rdr, err := bkt.Get(t.Context(), path.Join(tenantID, blockID, uploadingMetaFilename))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, rdr.Close()) })
+			var got block.Meta
+			require.NoError(t, json.NewDecoder(rdr).Decode(&got))
+			assert.Equal(t, tc.expLabels, got.Thanos.Labels)
+		})
+	}
+}
+
 // Test MultitenantCompactor.UploadBlockFile
 func TestMultitenantCompactor_UploadBlockFile(t *testing.T) {
 	const tenantID = "test"

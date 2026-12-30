@@ -56,6 +56,15 @@ overrides:
     compactor_block_upload_enabled: true
 ```
 
+## Compact uploaded blocks separately
+
+By default, the compactor merges uploaded blocks with the blocks that ingesters and block-builders write for the same time range.
+To compact uploaded blocks only with other uploaded blocks, set the experimental `compactor_block_upload_isolate_backfill` per-tenant override to `true`.
+The compactor then adds the `__backfill__="true"` external label to the `meta.json` file of each block uploaded after you enable the setting.
+Blocks uploaded earlier keep compacting with the other blocks.
+
+Uploaded blocks and other blocks for the same time range then stay as separate blocks, so queries over that time range read more blocks.
+
 ## Known limitations of TSDB block upload
 
 ### Thanos blocks cannot be uploaded
