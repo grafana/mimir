@@ -20,6 +20,7 @@ import (
 	"github.com/grafana/mimir/pkg/streamingpromql/caching"
 	"github.com/grafana/mimir/pkg/streamingpromql/operators/functions"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
+	"github.com/grafana/mimir/pkg/util/limiter"
 )
 
 type TTLProvider interface {
@@ -106,6 +107,10 @@ type SplitCodec[T any] interface {
 
 	// Unmarshal deserializes bytes back to a slice of intermediate results.
 	Unmarshal(data []byte) ([]T, error)
+
+	// EstimateReferencedMemory returns the estimated size in bytes of the data that result points to.
+	// It does not include the size of T itself.
+	EstimateReferencedMemory(result *T) uint64
 }
 
 type Cache[T any] struct {
@@ -153,6 +158,8 @@ type GetRange struct {
 
 // GetResult holds the outcome of the lookup of a single range. When Found is false, data fields are zero.
 type GetResult[T any] struct {
+	// SeriesMetadata is no longer tracked after the next call to CachedEntries.Decode or CachedEntries.Close, so the
+	// caller must not retain it.
 	SeriesMetadata []querierpb.SeriesMetadata
 	Annotations    querierpb.Annotations
 	Results        []T
@@ -160,14 +167,37 @@ type GetResult[T any] struct {
 	Start          int64
 	End            int64
 	Found          bool
+
+	// ResultsMemoryBytes is the memory consumption tracked for Results, as limiter.RangeVectorSplittingIntermediateResults.
+	// The caller must return it to the memory consumption tracker once it no longer needs Results.
+	ResultsMemoryBytes uint64
+}
+
+// CachedEntries holds the encoded cache entries found by GetMulti. It decodes them one at a time, so that the encoded
+// and decoded forms of all entries are not in memory together.
+type CachedEntries[T any] struct {
+	cache                    *Cache[T]
+	tenantID                 string
+	function                 functions.Function
+	ranges                   []GetRange
+	cacheKeys                [][]byte
+	hashedKeys               []string
+	stats                    *CacheStats
+	memoryConsumptionTracker *limiter.MemoryConsumptionTracker
+
+	// encoded is aligned with ranges. An element is nil if the entry was not found or has been decoded.
+	encoded [][]byte
+
+	// Memory consumption tracked for the most recently decoded entry.
+	currentEncodedBytes  uint64
+	currentMetadataBytes uint64
 }
 
 // GetMulti looks up the cache entries for all the given ranges using a single backend request.
-// The returned slice is aligned with ranges. An entry that is missing, fails to decode or
-// collides on its hashed key is reported as not found. Only backend or codec errors fail the call.
-func (c *Cache[T]) GetMulti(ctx context.Context, function functions.Function, innerKey []byte, ranges []GetRange, stats *CacheStats) ([]GetResult[T], error) {
+// Call Decode on the returned CachedEntries to get the outcome for each range, and Close once they are no longer needed.
+func (c *Cache[T]) GetMulti(ctx context.Context, function functions.Function, innerKey []byte, ranges []GetRange, stats *CacheStats, memoryConsumptionTracker *limiter.MemoryConsumptionTracker) (*CachedEntries[T], error) {
 	if len(ranges) == 0 {
-		return nil, nil
+		return &CachedEntries[T]{memoryConsumptionTracker: memoryConsumptionTracker}, nil
 	}
 
 	tenantID, err := user.ExtractOrgID(ctx)
@@ -191,51 +221,124 @@ func (c *Cache[T]) GetMulti(ctx context.Context, function functions.Function, in
 		return nil, fmt.Errorf("getting cached results: %w", err)
 	}
 
-	results := make([]GetResult[T], len(ranges))
-
-	for i, r := range ranges {
-		results[i] = GetResult[T]{Start: r.Start, End: r.End}
-
-		hashedKey := hashedKeys[i]
-
-		data, ok := foundData[hashedKey]
-		if !ok || len(data) == 0 {
-			continue
-		}
-
-		var cached CachedSeries
-		if err := cached.Unmarshal(data); err != nil {
-			level.Warn(c.logger).Log("msg", "failed to decode cached result", "hashed_cache_key", hashedKey, "err", err)
-			continue
-		}
-
-		if !bytes.Equal(cached.CacheKey, cacheKeys[i]) {
-			level.Warn(c.logger).Log("msg", "skipped cached result because a cache key collision has been found", "hashed_cache_key", hashedKey)
-			continue
-		}
-
-		decoded, err := c.codec.Unmarshal(cached.Results)
-		if err != nil {
-			return nil, fmt.Errorf("unmarshaling cached results: %w", err)
-		}
-
-		c.metrics.cacheHits.Inc()
-		level.Debug(c.logger).Log("msg", "cache hit", "tenant", tenantID, "function", function, "hashed_cache_key", hashedKey, "start", r.Start, "end", r.End)
-
-		stats.AddReadEntryStat(len(cached.SeriesMetadata), len(data))
-
-		results[i] = GetResult[T]{
-			SeriesMetadata: cached.SeriesMetadata,
-			Annotations:    cached.Annotations,
-			Results:        decoded,
-			Stats:          cached.Stats,
-			Start:          cached.Start,
-			End:            cached.End,
-			Found:          true,
-		}
+	encoded := make([][]byte, len(ranges))
+	encodedBytes := uint64(0)
+	for i, hashedKey := range hashedKeys {
+		encoded[i] = foundData[hashedKey]
+		encodedBytes += uint64(len(encoded[i]))
 	}
 
-	return results, nil
+	if err := memoryConsumptionTracker.IncreaseMemoryConsumption(encodedBytes, limiter.CachedResponses); err != nil {
+		return nil, err
+	}
+
+	return &CachedEntries[T]{
+		cache:                    c,
+		tenantID:                 tenantID,
+		function:                 function,
+		ranges:                   ranges,
+		cacheKeys:                cacheKeys,
+		hashedKeys:               hashedKeys,
+		stats:                    stats,
+		memoryConsumptionTracker: memoryConsumptionTracker,
+		encoded:                  encoded,
+	}, nil
+}
+
+// Decode returns the outcome of the lookup for the range at index i. It must be called at most once for each range.
+// It releases the previously decoded entry, apart from that entry's Results.
+// An entry that is missing, is not a valid CachedSeries or collides on its hashed key is reported as not found.
+// Decode only fails if the codec cannot decode the results or the memory consumption limit is exceeded.
+func (e *CachedEntries[T]) Decode(i int) (GetResult[T], error) {
+	e.releaseCurrentEntry()
+
+	r := e.ranges[i]
+	notFound := GetResult[T]{Start: r.Start, End: r.End}
+
+	data := e.encoded[i]
+	e.encoded[i] = nil
+	e.currentEncodedBytes = uint64(len(data))
+
+	if len(data) == 0 {
+		return notFound, nil
+	}
+
+	logger := e.cache.logger
+	hashedKey := e.hashedKeys[i]
+
+	var cached CachedSeries
+	if err := cached.Unmarshal(data); err != nil {
+		level.Warn(logger).Log("msg", "failed to decode cached result", "hashed_cache_key", hashedKey, "err", err)
+		return notFound, nil
+	}
+
+	if !bytes.Equal(cached.CacheKey, e.cacheKeys[i]) {
+		level.Warn(logger).Log("msg", "skipped cached result because a cache key collision has been found", "hashed_cache_key", hashedKey)
+		return notFound, nil
+	}
+
+	decoded, err := e.cache.codec.Unmarshal(cached.Results)
+	if err != nil {
+		return GetResult[T]{}, fmt.Errorf("unmarshaling cached results: %w", err)
+	}
+
+	// Count the hit before checking the memory consumption limit, because the entry was found even if the query is rejected.
+	e.cache.metrics.cacheHits.Inc()
+	level.Debug(logger).Log("msg", "cache hit", "tenant", e.tenantID, "function", e.function, "hashed_cache_key", hashedKey, "start", r.Start, "end", r.End)
+	e.stats.AddReadEntryStat(len(cached.SeriesMetadata), len(data))
+
+	metadataBytes := estimateDecodedSeriesMetadataSize(cached.SeriesMetadata)
+	if err := e.memoryConsumptionTracker.IncreaseMemoryConsumption(metadataBytes, limiter.RangeVectorSplittingSeriesMetadata); err != nil {
+		return GetResult[T]{}, err
+	}
+	e.currentMetadataBytes = metadataBytes
+
+	resultsBytes := types.SliceSize(decoded)
+	for i := range decoded {
+		resultsBytes += e.cache.codec.EstimateReferencedMemory(&decoded[i])
+	}
+	if err := e.memoryConsumptionTracker.IncreaseMemoryConsumption(resultsBytes, limiter.RangeVectorSplittingIntermediateResults); err != nil {
+		return GetResult[T]{}, err
+	}
+
+	return GetResult[T]{
+		SeriesMetadata:     cached.SeriesMetadata,
+		Annotations:        cached.Annotations,
+		Results:            decoded,
+		Stats:              cached.Stats,
+		Start:              cached.Start,
+		End:                cached.End,
+		Found:              true,
+		ResultsMemoryBytes: resultsBytes,
+	}, nil
+}
+
+// Close releases all entries, whether or not they have been decoded. It does not release the Results of decoded entries.
+func (e *CachedEntries[T]) Close() {
+	e.releaseCurrentEntry()
+
+	remainingBytes := uint64(0)
+	for _, data := range e.encoded {
+		remainingBytes += uint64(len(data))
+	}
+	e.encoded = nil
+	e.memoryConsumptionTracker.DecreaseMemoryConsumption(remainingBytes, limiter.CachedResponses)
+}
+
+func (e *CachedEntries[T]) releaseCurrentEntry() {
+	e.memoryConsumptionTracker.DecreaseMemoryConsumption(e.currentEncodedBytes, limiter.CachedResponses)
+	e.memoryConsumptionTracker.DecreaseMemoryConsumption(e.currentMetadataBytes, limiter.RangeVectorSplittingSeriesMetadata)
+	e.currentEncodedBytes = 0
+	e.currentMetadataBytes = 0
+}
+
+// estimateDecodedSeriesMetadataSize ignores the label names and values because they reference the encoded entry.
+func estimateDecodedSeriesMetadataSize(series []querierpb.SeriesMetadata) uint64 {
+	size := types.SliceSize(series)
+	for _, s := range series {
+		size += types.SliceSize(s.Labels)
+	}
+	return size
 }
 
 func (c *Cache[T]) Set(

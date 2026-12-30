@@ -37,6 +37,7 @@ type SplitGenerateFunc[T any] func(
 // SplitCombineFunc combines intermediate results from multiple split ranges.
 // Histograms within the input ranges must not be modified in place. These histograms can share references with
 // histogram protos that are waiting to be cached.
+// The ranges slice is reused for the next series, so implementations must not retain it.
 type SplitCombineFunc[T any] func(
 	ranges []T,
 	rangeStart int64,

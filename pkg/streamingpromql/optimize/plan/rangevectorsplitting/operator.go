@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unsafe"
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
@@ -52,6 +53,7 @@ type FunctionOverRangeVectorSplit[T any] struct {
 	seriesValidationFunc functions.RangeVectorSeriesValidationFunction
 
 	cache *cache.Cache[T]
+	codec cache.SplitCodec[T]
 
 	innerNode      planning.Node
 	materializer   *planning.Materializer
@@ -64,8 +66,10 @@ type FunctionOverRangeVectorSplit[T any] struct {
 
 	splits []Split[T]
 	// seriesToSplits is ordered the same way as SeriesMetadata
-	seriesToSplits   [][]SplitSeries
-	currentSeriesIdx int
+	seriesToSplits      [][]SplitSeries
+	seriesToSplitsBytes uint64 // Memory consumption tracked for seriesToSplits.
+	currentSeriesIdx    int
+	pieces              []T // Reused for each series.
 
 	metadataConsumed      bool
 	finishedReadingCalled bool
@@ -122,6 +126,7 @@ func NewSplittingFunctionOverRangeVector[T any](
 		splitRanges:                 ranges,
 		innerCacheKey:               innerCacheKey,
 		cache:                       cache.NewCache(cacheFactory, codec),
+		codec:                       codec,
 		FuncId:                      funcId,
 		FuncDef:                     funcDef,
 		generateFunc:                generateFunc,
@@ -180,10 +185,12 @@ func (m *FunctionOverRangeVectorSplit[T]) AfterPrepare(ctx context.Context) erro
 }
 
 func (m *FunctionOverRangeVectorSplit[T]) createSplits(ctx context.Context) error {
-	cachedResults, err := m.getCachedResults(ctx)
+	cachedEntries, err := m.getCachedEntries(ctx)
 	if err != nil {
 		return err
 	}
+	defer cachedEntries.Close()
+	nextCachedEntry := 0
 
 	var currentUncachedRanges []Range
 	var currentRangeLength int64
@@ -203,14 +210,25 @@ func (m *FunctionOverRangeVectorSplit[T]) createSplits(ctx context.Context) erro
 		return nil
 	}
 
-	for i, splitRange := range m.splitRanges {
+	for _, splitRange := range m.splitRanges {
 		if splitRange.Cacheable {
-			if cached := cachedResults[i]; cached.Found {
+			cached, err := cachedEntries.Decode(nextCachedEntry)
+			if err != nil {
+				return err
+			}
+			nextCachedEntry++
+
+			if cached.Start != splitRange.Start || cached.End != splitRange.End {
+				panic(fmt.Sprintf("cached result time range (%d, %d] does not match split range (%d, %d]",
+					cached.Start, cached.End, splitRange.Start, splitRange.End))
+			}
+
+			if cached.Found {
 				if err := flushCurrentUncachedRanges(); err != nil {
 					return err
 				}
 
-				cachedSplit, err := NewCachedSplit(ctx, cached.SeriesMetadata, cached.Annotations, cached.Results, cached.Stats, m)
+				cachedSplit, err := NewCachedSplit(ctx, cached, m)
 				if err != nil {
 					return err
 				}
@@ -238,9 +256,9 @@ func (m *FunctionOverRangeVectorSplit[T]) createSplits(ctx context.Context) erro
 	return flushCurrentUncachedRanges()
 }
 
-// getCachedResults looks up the cache entries for all cacheable split ranges using a single cache request.
-// The returned slice is aligned with m.splitRanges. Entries for non-cacheable ranges are always not found.
-func (m *FunctionOverRangeVectorSplit[T]) getCachedResults(ctx context.Context) ([]cache.GetResult[T], error) {
+// getCachedEntries looks up the cache entries for all cacheable split ranges using a single cache request.
+// The returned entries are in the same order as the cacheable ranges in m.splitRanges.
+func (m *FunctionOverRangeVectorSplit[T]) getCachedEntries(ctx context.Context) (*cache.CachedEntries[T], error) {
 	var cacheableRanges []cache.GetRange
 
 	for _, splitRange := range m.splitRanges {
@@ -249,31 +267,7 @@ func (m *FunctionOverRangeVectorSplit[T]) getCachedResults(ctx context.Context) 
 		}
 	}
 
-	if len(cacheableRanges) == 0 {
-		return nil, nil
-	}
-
-	cachedResults, err := m.cache.GetMulti(ctx, m.FuncId, m.innerCacheKey, cacheableRanges, m.cacheStats)
-	if err != nil {
-		return nil, err
-	}
-
-	// cachedResults only contains entries for the cacheable ranges, so return them aligned with m.splitRanges.
-	results := make([]cache.GetResult[T], len(m.splitRanges))
-	nextCachedResult := 0
-	for i, splitRange := range m.splitRanges {
-		if splitRange.Cacheable {
-			result := cachedResults[nextCachedResult]
-			if result.Start != splitRange.Start || result.End != splitRange.End {
-				panic(fmt.Sprintf("cached result time range (%d, %d] does not match split range (%d, %d]",
-					result.Start, result.End, splitRange.Start, splitRange.End))
-			}
-			results[i] = result
-			nextCachedResult++
-		}
-	}
-
-	return results, nil
+	return m.cache.GetMulti(ctx, m.FuncId, m.innerCacheKey, cacheableRanges, m.cacheStats, m.MemoryConsumptionTracker)
 }
 
 func (m *FunctionOverRangeVectorSplit[T]) materializeOperatorForTimeRange(ctx context.Context, start int64, end int64, step int64) (types.RangeVectorOperator, error) {
@@ -327,7 +321,32 @@ func (m *FunctionOverRangeVectorSplit[T]) mergeSplitsMetadata(ctx context.Contex
 	}
 
 	seriesMap := make(map[string]int)
+	seriesMapBytes := uint64(0)
+	defer func() {
+		m.MemoryConsumptionTracker.DecreaseMemoryConsumption(seriesMapBytes, limiter.RangeVectorSplittingSeriesMetadata)
+	}()
+
 	var seriesToSplits [][]SplitSeries
+
+	// addToMergedSeries tracks key, the series' key in seriesMap, only for the first split that has the series.
+	addToMergedSeries := func(mergedIdx int, splitSeries SplitSeries, key string) error {
+		newMapBytes := uint64(0)
+		oldSliceBytes := types.SliceSize(seriesToSplits)
+		if mergedIdx == len(seriesToSplits) {
+			newMapBytes = seriesMapEntrySize + uint64(len(key))
+			seriesToSplits = append(seriesToSplits, nil)
+		}
+		oldSliceBytes += types.SliceSize(seriesToSplits[mergedIdx])
+		seriesToSplits[mergedIdx] = append(seriesToSplits[mergedIdx], splitSeries)
+
+		newSliceBytes := types.SliceSize(seriesToSplits) + types.SliceSize(seriesToSplits[mergedIdx]) - oldSliceBytes
+		if err := m.MemoryConsumptionTracker.IncreaseMemoryConsumption(newMapBytes+newSliceBytes, limiter.RangeVectorSplittingSeriesMetadata); err != nil {
+			return err
+		}
+		seriesMapBytes += newMapBytes
+		m.seriesToSplitsBytes += newSliceBytes
+		return nil
+	}
 
 	labelBytes := make([]byte, 0, types.LabelBytesBufferSize)
 
@@ -343,7 +362,9 @@ func (m *FunctionOverRangeVectorSplit[T]) mergeSplitsMetadata(ctx context.Contex
 		// Storage guarantees unique series, so each label set appears only once.
 		// TODO: this may not hold after https://github.com/grafana/mimir/issues/13863
 		seriesMap[key] = splitLocalIdx
-		seriesToSplits = append(seriesToSplits, []SplitSeries{{0, splitLocalIdx}})
+		if err := addToMergedSeries(splitLocalIdx, SplitSeries{0, splitLocalIdx}, key); err != nil {
+			return nil, nil, err
+		}
 		m.splits[0].AppendMergedSeriesIndex(splitLocalIdx, splitLocalIdx)
 	}
 
@@ -366,7 +387,6 @@ func (m *FunctionOverRangeVectorSplit[T]) mergeSplitsMetadata(ctx context.Contex
 				if err != nil {
 					return nil, nil, err
 				}
-				seriesToSplits = append(seriesToSplits, nil)
 			} else {
 				// There is an edge case if subquery splitting and delayed name removal are enabled:
 				//  rate(foo[1d]) or label_replace(bar{}, "__name__", "foo", "", "")
@@ -382,10 +402,12 @@ func (m *FunctionOverRangeVectorSplit[T]) mergeSplitsMetadata(ctx context.Contex
 				// rather than erroring, even though this can differ from the non-split behaviour.
 				m.MemoryConsumptionTracker.DecreaseMemoryConsumptionForLabels(seriesMetadata.Labels)
 			}
-			seriesToSplits[mergedIdx] = append(seriesToSplits[mergedIdx], SplitSeries{
+			if err := addToMergedSeries(mergedIdx, SplitSeries{
 				SplitIdx:            splitIdx,
 				SplitLocalSeriesIdx: splitLocalIdx,
-			})
+			}, key); err != nil {
+				return nil, nil, err
+			}
 			m.splits[splitIdx].AppendMergedSeriesIndex(splitLocalIdx, mergedIdx)
 
 			labelBytes = labelBytes[:0]
@@ -406,13 +428,22 @@ func (m *FunctionOverRangeVectorSplit[T]) NextSeries(ctx context.Context) (types
 
 	splitSeriesList := m.seriesToSplits[m.currentSeriesIdx]
 
-	pieces := make([]T, 0, len(splitSeriesList))
+	if m.pieces == nil {
+		// A series has at most one intermediate result for each range.
+		pieces := make([]T, 0, len(m.splitRanges))
+		if err := m.MemoryConsumptionTracker.IncreaseMemoryConsumption(types.SliceSize(pieces), limiter.RangeVectorSplittingIntermediateResults); err != nil {
+			return types.InstantVectorSeriesData{}, err
+		}
+		m.pieces = pieces
+	}
+
+	pieces := m.pieces
 	for _, splitSeries := range splitSeriesList {
-		results, err := m.splits[splitSeries.SplitIdx].GetResultsAt(ctx, splitSeries.SplitLocalSeriesIdx)
+		var err error
+		pieces, err = m.splits[splitSeries.SplitIdx].AppendResultsAt(ctx, splitSeries.SplitLocalSeriesIdx, pieces)
 		if err != nil {
 			return types.InstantVectorSeriesData{}, err
 		}
-		pieces = append(pieces, results...)
 	}
 
 	rangeStart := m.splitRanges[0].Start
@@ -635,7 +666,17 @@ func (m *FunctionOverRangeVectorSplit[T]) Close() {
 	for _, split := range m.splits {
 		split.Close()
 	}
+
+	m.MemoryConsumptionTracker.DecreaseMemoryConsumption(types.SliceSize(m.pieces), limiter.RangeVectorSplittingIntermediateResults)
+	m.pieces = nil
+
+	m.MemoryConsumptionTracker.DecreaseMemoryConsumption(m.seriesToSplitsBytes, limiter.RangeVectorSplittingSeriesMetadata)
+	m.seriesToSplits = nil
+	m.seriesToSplitsBytes = 0
 }
+
+// seriesMapEntrySize ignores the map's own overhead and unused capacity.
+const seriesMapEntrySize = uint64(unsafe.Sizeof("") + unsafe.Sizeof(int(0)))
 
 type Split[T any] interface {
 	Prepare(ctx context.Context, params *types.PrepareParams) error
@@ -643,7 +684,10 @@ type Split[T any] interface {
 	// SeriesMetadata returns the metadata for the split. It is expected to only be called once. The caller is expected
 	// to put the metadata slice and metadata back in the pool.
 	SeriesMetadata(ctx context.Context, matchers types.Matchers) ([]types.SeriesMetadata, error)
-	GetResultsAt(ctx context.Context, idx int) ([]T, error)
+	// AppendResultsAt appends the results of the series at idx to dst and returns the extended slice.
+	// It must be called at most once for each series, because an uncached split does not keep results for a second read.
+	// The split can still hold the histograms that the results reference, so the caller must not modify them.
+	AppendResultsAt(ctx context.Context, idx int, dst []T) ([]T, error)
 	// AppendMergedSeriesIndex records the mapping from a split-local series index to the parent's merged series index.
 	// This is used to make sure annotations emitted when generating the result for an uncached split reference the
 	// correct metric name.
@@ -668,6 +712,7 @@ type CachedSplit[T any] struct {
 	seriesMetadata           []types.SeriesMetadata
 	annotations              querierpb.Annotations
 	results                  []T
+	resultsBytes             uint64 // Memory consumption tracked for results.
 	stats                    *types.OperatorEvaluationStats
 	memoryConsumptionTracker *limiter.MemoryConsumptionTracker
 }
@@ -676,38 +721,32 @@ func (c *CachedSplit[T]) RangeCount() int {
 	return 1
 }
 
-func NewCachedSplit[T any](
-	ctx context.Context,
-	protoMetadata []querierpb.SeriesMetadata,
-	annotations querierpb.Annotations,
-	results []T,
-	protoStats types.EncodedOperatorEvaluationStats,
-	parent *FunctionOverRangeVectorSplit[T],
-) (*CachedSplit[T], error) {
-	seriesMetadata, err := types.SeriesMetadataSlicePool.Get(len(protoMetadata), parent.MemoryConsumptionTracker)
+// NewCachedSplit creates a CachedSplit from a decoded cache entry.
+// The CachedSplit releases the memory consumption tracked for cached.Results.
+func NewCachedSplit[T any](ctx context.Context, cached cache.GetResult[T], parent *FunctionOverRangeVectorSplit[T]) (*CachedSplit[T], error) {
+	seriesMetadata, err := types.SeriesMetadataSlicePool.Get(len(cached.SeriesMetadata), parent.MemoryConsumptionTracker)
 	if err != nil {
 		return nil, err
 	}
-	seriesMetadata = seriesMetadata[:len(protoMetadata)]
 
-	for i, entry := range protoMetadata {
-		seriesMetadata[i].Labels = mimirpb.FromLabelAdaptersToLabels(entry.Labels)
-		seriesMetadata[i].DropName = entry.DropName
-		if err := parent.MemoryConsumptionTracker.IncreaseMemoryConsumptionForLabels(seriesMetadata[i].Labels); err != nil {
+	for _, entry := range cached.SeriesMetadata {
+		metadata := querierpb.DecodeSeriesMetadata(entry)
+		if err := parent.MemoryConsumptionTracker.IncreaseMemoryConsumptionForLabels(metadata.Labels); err != nil {
 			return nil, err
 		}
+		seriesMetadata = append(seriesMetadata, metadata)
 	}
 
-	stats, err := protoStats.Decode(ctx, parent.MemoryConsumptionTracker)
+	stats, err := cached.Stats.Decode(ctx, parent.MemoryConsumptionTracker)
 	if err != nil {
 		return nil, err
-
 	}
 
 	return &CachedSplit[T]{
 		seriesMetadata:           seriesMetadata,
-		annotations:              annotations,
-		results:                  results,
+		annotations:              cached.Annotations,
+		results:                  cached.Results,
+		resultsBytes:             cached.ResultsMemoryBytes,
 		stats:                    stats,
 		memoryConsumptionTracker: parent.MemoryConsumptionTracker,
 	}, nil
@@ -728,15 +767,22 @@ func (c *CachedSplit[T]) SeriesMetadata(ctx context.Context, matchers types.Matc
 	return metadata, nil
 }
 
-func (c *CachedSplit[T]) GetResultsAt(_ context.Context, idx int) ([]T, error) {
+func (c *CachedSplit[T]) AppendResultsAt(_ context.Context, idx int, dst []T) ([]T, error) {
 	if idx >= len(c.results) {
 		return nil, fmt.Errorf("index %d out of range for %d results", idx, len(c.results))
 	}
-	return []T{c.results[idx]}, nil
+	return append(dst, c.results[idx]), nil
 }
 
 func (c *CachedSplit[T]) FinishedReading(_ context.Context) error {
+	c.releaseResults()
 	return nil
+}
+
+func (c *CachedSplit[T]) releaseResults() {
+	c.memoryConsumptionTracker.DecreaseMemoryConsumption(c.resultsBytes, limiter.RangeVectorSplittingIntermediateResults)
+	c.results = nil
+	c.resultsBytes = 0
 }
 
 func (c *CachedSplit[T]) Finalize(ctx context.Context) ([]*types.OperatorEvaluationStats, annotations.Annotations, error) {
@@ -749,6 +795,7 @@ func (c *CachedSplit[T]) StoreResultsInCache(_ context.Context) error {
 
 func (c *CachedSplit[T]) Close() {
 	types.SeriesMetadataSlicePool.Put(&c.seriesMetadata, c.memoryConsumptionTracker)
+	c.releaseResults()
 	c.stats.Close()
 }
 
@@ -765,12 +812,20 @@ type UncachedSplit[T any] struct {
 	parent *FunctionOverRangeVectorSplit[T]
 
 	// Data to cache
-	// TODO: it's not necessary to retain results for ranges that won't be cached
+	// rangeResults and rangeSeriesMetadata are empty for ranges that won't be cached.
 	rangeResults        [][]T
 	rangeAnnotations    []*annotations.Annotations
 	seriesMetadata      []querierpb.SeriesMetadata
 	rangeSeriesMetadata [][]int // metadata idx per range idx
 	stats               []*types.OperatorEvaluationStats
+
+	// rangeBytes is the size of rangeResults, the data they reference and rangeSeriesMetadata, per range idx.
+	rangeBytes []uint64
+	// resultsBytes is the memory consumption tracked for everything in rangeBytes, and for results that the parent has
+	// not read yet.
+	resultsBytes uint64
+	// seriesMetadataBytes is the memory consumption tracked for seriesMetadata and localToMergedIdx.
+	seriesMetadataBytes uint64
 
 	// operatorAnnotations holds annotations from operator.Finalize(), eg. from a nested function inside a
 	// split subquery. Unlike rangeAnnotations, these apply to the whole group, not one range specifically.
@@ -814,6 +869,7 @@ func NewUncachedSplit[T any](
 		rangeResults:          rangeResults,
 		rangeAnnotations:      rangeAnnotations,
 		rangeSeriesMetadata:   rangeSeriesMetadata,
+		rangeBytes:            make([]uint64, len(ranges)),
 		finishedReadingCalled: false,
 	}, nil
 }
@@ -835,6 +891,17 @@ func (p *UncachedSplit[T]) SeriesMetadata(ctx context.Context, _ types.Matchers)
 		return nil, err
 	}
 
+	// p.seriesMetadata keeps the label names and values in memory after the returned metadata is released, so include
+	// their size.
+	size := uint64(len(seriesMetadata)) * (uint64(unsafe.Sizeof(querierpb.SeriesMetadata{})) + types.IntSize)
+	for _, s := range seriesMetadata {
+		size += s.Labels.ByteSize() + uint64(s.Labels.Len())*uint64(unsafe.Sizeof(mimirpb.LabelAdapter{}))
+	}
+	if err := p.parent.MemoryConsumptionTracker.IncreaseMemoryConsumption(size, limiter.RangeVectorSplittingSeriesMetadata); err != nil {
+		return nil, err
+	}
+	p.seriesMetadataBytes = size
+
 	p.seriesMetadata = querierpb.EncodeSeriesMetadataSlice(seriesMetadata)
 	p.localToMergedIdx = make([]int, len(seriesMetadata))
 
@@ -843,8 +910,25 @@ func (p *UncachedSplit[T]) SeriesMetadata(ctx context.Context, _ types.Matchers)
 	return seriesMetadata, nil
 }
 
-func (p *UncachedSplit[T]) GetResultsAt(ctx context.Context, idx int) ([]T, error) {
-	return p.resultGetter.GetResultsAtIdx(ctx, idx)
+func (p *UncachedSplit[T]) AppendResultsAt(ctx context.Context, idx int, dst []T) ([]T, error) {
+	results, err := p.resultGetter.GetResultsAtIdx(ctx, idx)
+	if err != nil {
+		return nil, err
+	}
+
+	dst = append(dst, results...)
+	p.releaseResults(p.resultsBytesPerSeries())
+	return dst, nil
+}
+
+func (p *UncachedSplit[T]) releaseResults(bytes uint64) {
+	p.parent.MemoryConsumptionTracker.DecreaseMemoryConsumption(bytes, limiter.RangeVectorSplittingIntermediateResults)
+	p.resultsBytes -= bytes
+}
+
+// resultsBytesPerSeries returns the size of the slice returned by NextSeries and its entry in the result buffer.
+func (p *UncachedSplit[T]) resultsBytesPerSeries() uint64 {
+	return uint64(len(p.ranges))*uint64(unsafe.Sizeof(*new(T))) + uint64(unsafe.Sizeof([]T{})) + types.IntSize
 }
 
 func (p *UncachedSplit[T]) NextSeries(ctx context.Context) ([]T, error) {
@@ -854,6 +938,9 @@ func (p *UncachedSplit[T]) NextSeries(ctx context.Context) ([]T, error) {
 	if err := p.operator.NextSeries(ctx); err != nil {
 		return nil, err
 	}
+
+	// Sum the growth over all ranges, so that the tracker's lock is not taken for each range.
+	newBytes := p.resultsBytesPerSeries()
 
 	results := make([]T, len(p.ranges))
 	for rangeIdx := range p.ranges {
@@ -872,12 +959,27 @@ func (p *UncachedSplit[T]) NextSeries(ctx context.Context) ([]T, error) {
 		}
 		results[rangeIdx] = result
 
-		if hasValue {
+		if hasValue && p.ranges[rangeIdx].Cacheable {
+			oldSize := p.rangeSlicesSize(rangeIdx)
 			p.rangeResults[rangeIdx] = append(p.rangeResults[rangeIdx], result)
 			p.rangeSeriesMetadata[rangeIdx] = append(p.rangeSeriesMetadata[rangeIdx], localSeriesIdx)
+
+			growth := p.rangeSlicesSize(rangeIdx) - oldSize + p.parent.codec.EstimateReferencedMemory(&results[rangeIdx])
+			p.rangeBytes[rangeIdx] += growth
+			newBytes += growth
 		}
 	}
+
+	if err := p.parent.MemoryConsumptionTracker.IncreaseMemoryConsumption(newBytes, limiter.RangeVectorSplittingIntermediateResults); err != nil {
+		return nil, err
+	}
+	p.resultsBytes += newBytes
+
 	return results, nil
+}
+
+func (p *UncachedSplit[T]) rangeSlicesSize(rangeIdx int) uint64 {
+	return types.SliceSize(p.rangeResults[rangeIdx]) + types.SliceSize(p.rangeSeriesMetadata[rangeIdx])
 }
 
 func (p *UncachedSplit[T]) emitAndCaptureAnnotation(rangeIdx int, localSeriesIdx int, generator types.AnnotationGenerator) {
@@ -899,6 +1001,10 @@ func (p *UncachedSplit[T]) FinishedReading(ctx context.Context) error {
 		return err
 	}
 
+	if p.resultGetter != nil {
+		p.releaseResults(uint64(len(p.resultGetter.resultBuffer)) * p.resultsBytesPerSeries())
+		p.resultGetter = nil
+	}
 	p.finishedReadingCalled = true
 
 	return nil
@@ -977,6 +1083,11 @@ func (p *UncachedSplit[T]) StoreResultsInCache(ctx context.Context) error {
 		); err != nil {
 			return err
 		}
+
+		p.releaseResults(p.rangeBytes[rangeIdx])
+		p.rangeBytes[rangeIdx] = 0
+		p.rangeResults[rangeIdx] = nil
+		p.rangeSeriesMetadata[rangeIdx] = nil
 	}
 
 	return nil
@@ -988,6 +1099,16 @@ func (p *UncachedSplit[T]) Close() {
 	for _, s := range p.stats {
 		s.Close()
 	}
+
+	p.releaseResults(p.resultsBytes)
+	p.resultGetter = nil
+	p.rangeResults = nil
+	p.rangeSeriesMetadata = nil
+
+	p.parent.MemoryConsumptionTracker.DecreaseMemoryConsumption(p.seriesMetadataBytes, limiter.RangeVectorSplittingSeriesMetadata)
+	p.seriesMetadata = nil
+	p.localToMergedIdx = nil
+	p.seriesMetadataBytes = 0
 }
 
 func (p *UncachedSplit[T]) AppendMergedSeriesIndex(splitLocalIdx int, mergedIdx int) {

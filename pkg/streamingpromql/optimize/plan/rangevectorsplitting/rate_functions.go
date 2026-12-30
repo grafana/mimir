@@ -3,6 +3,8 @@
 package rangevectorsplitting
 
 import (
+	"unsafe"
+
 	"github.com/pkg/errors"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/promql"
@@ -394,6 +396,23 @@ func rateCombineHistogram(splits []RateIntermediate, rangeStart int64, rangeEnd 
 }
 
 type rateCodec struct{}
+
+func (c rateCodec) EstimateReferencedMemory(result *RateIntermediate) uint64 {
+	size := uint64(0)
+	if result.FirstSample != nil {
+		size += uint64(unsafe.Sizeof(*result.FirstSample))
+	}
+	if result.LastSample != nil {
+		size += uint64(unsafe.Sizeof(*result.LastSample))
+	}
+
+	size += estimateHistogramSize(result.FirstHistogram) + estimateHistogramSize(result.DeltaHistogram)
+	// rateGenerateHistogram uses the same histogram for both when there is only one sample.
+	if result.LastHistogram != result.FirstHistogram {
+		size += estimateHistogramSize(result.LastHistogram)
+	}
+	return size
+}
 
 func (c rateCodec) Marshal(results []RateIntermediate) ([]byte, error) {
 	listProto := &RateIntermediateList{Results: results}

@@ -38,6 +38,12 @@ const (
 	SeriesMetadataSize   = uint64(unsafe.Sizeof(SeriesMetadata{}))
 )
 
+// SliceSize returns the size in bytes of the backing array of s, including unused capacity.
+// It does not include any data that the elements of s reference.
+func SliceSize[S ~[]E, E any](s S) uint64 {
+	return uint64(cap(s)) * uint64(unsafe.Sizeof(*new(E)))
+}
+
 var (
 	// EnableManglingReturnedSlices enables mangling values in slices returned to pool to aid in detecting use-after-return bugs.
 	// Only used in tests.

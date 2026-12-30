@@ -4,6 +4,7 @@ package rangevectorsplitting
 
 import (
 	"math"
+	"unsafe"
 
 	"github.com/pkg/errors"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -176,6 +177,10 @@ func sumOverTimeCombine(
 
 type sumOverTimeCodec struct{}
 
+func (c sumOverTimeCodec) EstimateReferencedMemory(result *SumOverTimeIntermediate) uint64 {
+	return estimateHistogramSize(result.SumH) + estimateHistogramSize(result.CompH)
+}
+
 func (c sumOverTimeCodec) Marshal(results []SumOverTimeIntermediate) ([]byte, error) {
 	listProto := &SumOverTimeIntermediateList{Results: results}
 	listBytes, err := listProto.Marshal()
@@ -226,6 +231,10 @@ func countOverTimeCombine(pieces []CountOverTimeIntermediate, _ int64, _ int64, 
 }
 
 type countOverTimeCodec struct{}
+
+func (c countOverTimeCodec) EstimateReferencedMemory(_ *CountOverTimeIntermediate) uint64 {
+	return 0
+}
 
 func (c countOverTimeCodec) Marshal(results []CountOverTimeIntermediate) ([]byte, error) {
 	listProto := &CountOverTimeIntermediateList{Results: results}
@@ -357,6 +366,10 @@ func maxOverTimeCombine(pieces []MinMaxOverTimeIntermediate, _ int64, _ int64, e
 
 type minMaxOverTimeCodec struct{}
 
+func (c minMaxOverTimeCodec) EstimateReferencedMemory(_ *MinMaxOverTimeIntermediate) uint64 {
+	return 0
+}
+
 func (c minMaxOverTimeCodec) Marshal(results []MinMaxOverTimeIntermediate) ([]byte, error) {
 	listProto := &MinMaxOverTimeIntermediateList{Results: results}
 	listBytes, err := listProto.Marshal()
@@ -459,6 +472,10 @@ func lastOverTimeCombine(pieces []FirstLastOverTimeIntermediate, _ int64, _ int6
 
 type firstLastOverTimeCodec struct{}
 
+func (c firstLastOverTimeCodec) EstimateReferencedMemory(result *FirstLastOverTimeIntermediate) uint64 {
+	return estimateHistogramSize(result.H)
+}
+
 func (c firstLastOverTimeCodec) Marshal(results []FirstLastOverTimeIntermediate) ([]byte, error) {
 	listProto := &FirstLastOverTimeIntermediateList{Results: results}
 	listBytes, err := listProto.Marshal()
@@ -515,6 +532,10 @@ func presentOverTimeCombine(
 
 type presentOverTimeCodec struct{}
 
+func (c presentOverTimeCodec) EstimateReferencedMemory(_ *PresentOverTimeIntermediate) uint64 {
+	return 0
+}
+
 func (c presentOverTimeCodec) Marshal(results []PresentOverTimeIntermediate) ([]byte, error) {
 	listProto := &PresentOverTimeIntermediateList{
 		Results: results,
@@ -537,3 +558,15 @@ func (c presentOverTimeCodec) Unmarshal(bytes []byte) ([]PresentOverTimeIntermed
 var PresentOverTimeCodec = presentOverTimeCodec{}
 
 func emitAnnotationNoop(_ types.AnnotationGenerator) {}
+
+// estimateHistogramSize returns the estimated size in bytes of h and the slices it references, or 0 if h is nil.
+func estimateHistogramSize(h *mimirpb.Histogram) uint64 {
+	if h == nil {
+		return 0
+	}
+
+	size := uint64(unsafe.Sizeof(*h) + unsafe.Sizeof(mimirpb.Histogram_CountFloat{}) + unsafe.Sizeof(mimirpb.Histogram_ZeroCountFloat{}))
+	size += types.SliceSize(h.NegativeSpans) + types.SliceSize(h.PositiveSpans)
+	size += types.SliceSize(h.NegativeCounts) + types.SliceSize(h.PositiveCounts) + types.SliceSize(h.CustomValues)
+	return size
+}
