@@ -438,13 +438,19 @@ func (m *FunctionOverRangeVectorSplit[T]) NextSeries(ctx context.Context) (types
 	}
 
 	pieces := m.pieces
-	defer clear(m.pieces[:cap(m.pieces)])
+	piecesReferencedBytes := uint64(0)
+	defer func() {
+		clear(m.pieces[:cap(m.pieces)])
+		m.MemoryConsumptionTracker.DecreaseMemoryConsumption(piecesReferencedBytes, limiter.RangeVectorSplittingIntermediateResults)
+	}()
 	for _, splitSeries := range splitSeriesList {
+		var referencedBytes uint64
 		var err error
-		pieces, err = m.splits[splitSeries.SplitIdx].AppendResultsAt(ctx, splitSeries.SplitLocalSeriesIdx, pieces)
+		pieces, referencedBytes, err = m.splits[splitSeries.SplitIdx].AppendResultsAt(ctx, splitSeries.SplitLocalSeriesIdx, pieces)
 		if err != nil {
 			return types.InstantVectorSeriesData{}, err
 		}
+		piecesReferencedBytes += referencedBytes
 	}
 
 	rangeStart := m.splitRanges[0].Start
@@ -688,7 +694,10 @@ type Split[T any] interface {
 	// AppendResultsAt appends the results of the series at idx to dst and returns the extended slice.
 	// It must be called at most once for each series, because an uncached split does not keep results for a second read.
 	// The split can still hold the histograms that the results reference, so the caller must not modify them.
-	AppendResultsAt(ctx context.Context, idx int, dst []T) ([]T, error)
+	//
+	// The returned number of bytes is the memory consumption tracked for data that the results reference and the split no
+	// longer holds. The caller must release it from RangeVectorSplittingIntermediateResults when it drops the results.
+	AppendResultsAt(ctx context.Context, idx int, dst []T) ([]T, uint64, error)
 	// AppendMergedSeriesIndex records the mapping from a split-local series index to the parent's merged series index.
 	// This is used to make sure annotations emitted when generating the result for an uncached split reference the
 	// correct metric name.
@@ -781,11 +790,11 @@ func (c *CachedSplit[T]) SeriesMetadata(ctx context.Context, matchers types.Matc
 	return metadata, nil
 }
 
-func (c *CachedSplit[T]) AppendResultsAt(_ context.Context, idx int, dst []T) ([]T, error) {
+func (c *CachedSplit[T]) AppendResultsAt(_ context.Context, idx int, dst []T) ([]T, uint64, error) {
 	if idx >= len(c.results) {
-		return nil, fmt.Errorf("index %d out of range for %d results", idx, len(c.results))
+		return nil, 0, fmt.Errorf("index %d out of range for %d results", idx, len(c.results))
 	}
-	return append(dst, c.results[idx]), nil
+	return append(dst, c.results[idx]), 0, nil
 }
 
 func (c *CachedSplit[T]) FinishedReading(_ context.Context) error {
@@ -839,7 +848,7 @@ type UncachedSplit[T any] struct {
 	// rangeBytes is the size of rangeResults, the data they reference and rangeSeriesMetadata, per range idx.
 	rangeBytes []uint64
 	// resultsBytes is the memory consumption tracked for everything in rangeBytes, and for results that the parent has
-	// not read yet.
+	// not read yet. It does not include memory consumption that AppendResultsAt passed to the parent.
 	resultsBytes uint64
 	// seriesMetadataBytes is the memory consumption tracked for seriesMetadata and localToMergedIdx.
 	seriesMetadataBytes uint64
@@ -927,15 +936,19 @@ func (p *UncachedSplit[T]) SeriesMetadata(ctx context.Context, _ types.Matchers)
 	return seriesMetadata, nil
 }
 
-func (p *UncachedSplit[T]) AppendResultsAt(ctx context.Context, idx int, dst []T) ([]T, error) {
+func (p *UncachedSplit[T]) AppendResultsAt(ctx context.Context, idx int, dst []T) ([]T, uint64, error) {
 	results, err := p.resultGetter.GetResultsAtIdx(ctx, idx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	dst = append(dst, results...)
-	p.releaseResults(p.unreadResultsBytes(results))
-	return dst, nil
+	p.releaseResults(p.resultsBytesPerSeries())
+
+	// The parent still references this data, so it releases the memory consumption.
+	referencedBytes := p.uncacheableReferencedBytes(results)
+	p.resultsBytes -= referencedBytes
+	return dst, referencedBytes, nil
 }
 
 func (p *UncachedSplit[T]) releaseResults(bytes uint64) {
@@ -948,10 +961,10 @@ func (p *UncachedSplit[T]) resultsBytesPerSeries() uint64 {
 	return uint64(len(p.ranges))*uint64(unsafe.Sizeof(*new(T))) + uint64(unsafe.Sizeof([]T{})) + types.IntSize // #nosec G103 -- nosemgrep: use-of-unsafe-block
 }
 
-// unreadResultsBytes returns the memory consumption tracked for results returned by NextSeries until the parent reads them.
+// uncacheableReferencedBytes returns the size of the data that results of ranges that are not cacheable reference.
 // For cacheable ranges, rangeBytes includes the data that the results reference.
-func (p *UncachedSplit[T]) unreadResultsBytes(results []T) uint64 {
-	size := p.resultsBytesPerSeries()
+func (p *UncachedSplit[T]) uncacheableReferencedBytes(results []T) uint64 {
+	size := uint64(0)
 	for rangeIdx := range results {
 		if !p.ranges[rangeIdx].Cacheable {
 			size += p.parent.codec.EstimateReferencedMemory(&results[rangeIdx])
@@ -1045,7 +1058,7 @@ func (p *UncachedSplit[T]) FinishedReading(ctx context.Context) error {
 	if p.resultGetter != nil {
 		unreadBytes := uint64(0)
 		for _, results := range p.resultGetter.resultBuffer {
-			unreadBytes += p.unreadResultsBytes(results)
+			unreadBytes += p.resultsBytesPerSeries() + p.uncacheableReferencedBytes(results)
 		}
 		p.releaseResults(unreadBytes)
 		p.resultGetter = nil
