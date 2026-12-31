@@ -949,7 +949,7 @@ func newCompartmentsTestQuerierWithFinders(finders []BlocksFinder, stores []Bloc
 		minT:               minT,
 		maxT:               maxT,
 		compartments:       blocksStoreCompartments,
-		routers:            compartmentsCfg.QueryRouters(),
+		routers:            compartmentsCfg.Routers(),
 		dynamicReplication: newDynamicReplication(),
 		consistency:        NewBlocksConsistency(0, nil),
 		logger:             log.NewNopLogger(),

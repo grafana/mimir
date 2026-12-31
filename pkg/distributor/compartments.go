@@ -4,6 +4,9 @@ package distributor
 
 import (
 	stderrors "errors"
+	"math"
+	"slices"
+	"time"
 
 	"github.com/pkg/errors"
 
@@ -12,24 +15,247 @@ import (
 	"github.com/grafana/mimir/pkg/util/extract"
 )
 
+// removeSeriesWithoutTimestamps removes the series without samples, histograms and exemplars from req.
+// Such a series has no timestamp, so it is in no compartment epoch, and it has nothing to write.
+func removeSeriesWithoutTimestamps(req *mimirpb.WriteRequest) {
+	req.Timeseries = slices.DeleteFunc(req.Timeseries, func(ts mimirpb.PreallocTimeseries) bool {
+		if _, ok := seriesTimestamp(ts.TimeSeries); ok {
+			return false
+		}
+		mimirpb.ReusePreallocTimeseries(&ts)
+		return true
+	})
+}
+
+// splitSeriesByReadCompartment splits each series of req that has samples, histograms or exemplars
+// with timestamps in compartment epochs that route the series to different read compartments.
+// The original series keeps its created timestamp. The ingesters and the block-builders use the created
+// timestamp only with the first sample or histogram after it, never with an exemplar. So the original
+// series keeps the items of the read compartment of its earliest sample or histogram that is not older
+// than the created timestamp.
+// For each other read compartment, a copy of the series without the created timestamp gets the items
+// of that read compartment. The copies are directly after the original series in req.Timeseries. It
+// returns the number of series that it split.
+func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID string, req *mimirpb.WriteRequest) int {
+	// With one compartment epoch, all the timestamps route a series to the same read compartment.
+	if routers.NumEpochs() <= 1 {
+		return 0
+	}
+
+	// readCompartments and readCompartmentsFound together form a set of the read compartments of a series.
+	var (
+		readCompartments      []int
+		readCompartmentsFound [compartments.MaxReadCompartments]bool
+		numSplitSeries        int
+	)
+
+	// timeseries is the new req.Timeseries, in which the parts of a split series are directly after that
+	// series. next is the index of the first series of req.Timeseries that is not in timeseries yet. parts
+	// has the parts of the current series. Inserting the parts into req.Timeseries instead would move all
+	// the later series again for each split series.
+	var (
+		timeseries []mimirpb.PreallocTimeseries
+		parts      []mimirpb.PreallocTimeseries
+		next       int
+	)
+
+	// Loop over the series that have timestamps in more than one compartment epochs.
+	// In the vast majority of cases, all the timestamps of a request are in one compartment epoch, so
+	// this loop has zero iterations.
+	for _, i := range seriesInMoreThanOneCompartmentEpoch(routers, req) {
+		// Remove the read compartments of the previous series.
+		for _, c := range readCompartments {
+			readCompartmentsFound[c] = false
+		}
+		readCompartments = readCompartments[:0]
+
+		series := req.Timeseries[i].TimeSeries
+		metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(series.Labels)
+
+		// compartmentAt returns the read compartment of the series at the timestamp t. Each compartment
+		// epoch has a different Router. Consecutive items are usually in the same compartment epoch, so
+		// compartmentAt routes the series again only when the Router changes.
+		var (
+			lastRouter      *compartments.Router
+			lastCompartment int
+		)
+		compartmentAt := func(t int64) int {
+			if router := routers.RouterAt(t); router != lastRouter {
+				lastRouter = router
+				lastCompartment = router.CompartmentForSeries(userID, metricName, series.Labels)
+			}
+			return lastCompartment
+		}
+
+		// seriesCompartment is the read compartment of the original series, which keeps the created
+		// timestamp. It is the read compartment of the earliest sample or histogram that is not older than
+		// the created timestamp.
+		var (
+			minT              = int64(math.MaxInt64)
+			seriesCompartment = -1
+		)
+		// addCompartmentAt adds the read compartment of the timestamp t to readCompartments, if it is not
+		// there yet. It also keeps the read compartment of the earliest timestamp for which
+		// canKeepCreatedTimestamp is true in seriesCompartment.
+		addCompartmentAt := func(t int64, canKeepCreatedTimestamp bool) {
+			c := compartmentAt(t)
+			if canKeepCreatedTimestamp && t < minT {
+				minT, seriesCompartment = t, c
+			}
+			if !readCompartmentsFound[c] {
+				readCompartmentsFound[c] = true
+				readCompartments = append(readCompartments, c)
+			}
+		}
+		// Find the read compartments of all the items of the series.
+		for _, s := range series.Samples {
+			addCompartmentAt(s.TimestampMs, s.TimestampMs >= series.CreatedTimestamp)
+		}
+		for _, h := range series.Histograms {
+			addCompartmentAt(h.Timestamp, h.Timestamp >= series.CreatedTimestamp)
+		}
+		for _, e := range series.Exemplars {
+			addCompartmentAt(e.TimestampMs, false)
+		}
+		// Neighbouring compartment epochs can route the series to the same read compartment.
+		if len(readCompartments) <= 1 {
+			continue
+		}
+		numSplitSeries++
+		// No sample or histogram can use the created timestamp, so it does not matter which part keeps it.
+		if seriesCompartment < 0 {
+			seriesCompartment = readCompartments[0]
+		}
+
+		// For each other read compartment, make a copy of the series with only the items of that read
+		// compartment. Only the original series keeps the created timestamp, so only one read compartment
+		// gets it.
+		parts = parts[:0]
+		for _, c := range readCompartments {
+			if c == seriesCompartment {
+				continue
+			}
+			part := mimirpb.DeepCopyTimeseries(mimirpb.PreallocTimeseries{}, req.Timeseries[i], true, true)
+			part.CreatedTimestamp = 0
+			keepItemsOfReadCompartment(part.TimeSeries, c, compartmentAt)
+			parts = append(parts, part)
+		}
+		// Keep only the items of seriesCompartment in the original series.
+		// The removed items make the cached wire bytes of the original series incorrect, so clear them.
+		keepItemsOfReadCompartment(series, seriesCompartment, compartmentAt)
+		req.Timeseries[i].SamplesUpdated()
+		req.Timeseries[i].HistogramsUpdated()
+
+		// Put the parts directly after the original series. It would be simpler to append them to the end of
+		// the request, but that can lose samples. The request can have a later series with the same labels
+		// and newer samples, for example after a restart of an OTLP counter, and the parts would then be
+		// behind it. The ingesters append the samples in the order of the request. With the default
+		// out-of-order time window of 0, TSDB silently drops a sample that is older than a previous sample of
+		// the same series, so it would drop the samples of the parts.
+		// See TestSplitSeriesByReadCompartment_KeepsSampleOrderOfSeriesWithSameLabels.
+		timeseries = append(timeseries, req.Timeseries[next:i+1]...)
+		timeseries = append(timeseries, parts...)
+		next = i + 1
+	}
+	if numSplitSeries > 0 {
+		req.Timeseries = append(timeseries, req.Timeseries[next:]...)
+	}
+	return numSplitSeries
+}
+
+// seriesInMoreThanOneCompartmentEpoch returns the indexes of the series of req that have samples,
+// histograms or exemplars in more than one compartment epoch. It returns nil when there are none.
+func seriesInMoreThanOneCompartmentEpoch(routers *compartments.EpochRouters, req *mimirpb.WriteRequest) []int {
+	var indexes []int
+	// epochMinT and epochMaxT are the time range of the last compartment epoch that was looked up.
+	// The initial time range is empty, so the first series with timestamps looks up its compartment
+	// epoch. Usually all the timestamps of a request are in one compartment epoch, so one lookup for
+	// the request is sufficient.
+	epochMinT, epochMaxT := int64(math.MaxInt64), int64(math.MinInt64)
+	for i, ts := range req.Timeseries {
+		minT, maxT, ok := seriesTimeRange(ts.TimeSeries)
+		// A series in the time range of the last compartment epoch is in one compartment epoch.
+		if !ok || (minT >= epochMinT && maxT <= epochMaxT) {
+			continue
+		}
+		// The series is in more than one compartment epoch when its latest timestamp is after the end
+		// of the compartment epoch of its earliest timestamp.
+		epochMinT, epochMaxT = routers.EpochTimeRangeAt(minT)
+		if maxT > epochMaxT {
+			indexes = append(indexes, i)
+		}
+	}
+	return indexes
+}
+
+// seriesTimeRange returns the earliest and the latest timestamp of the samples, histograms and
+// exemplars of series. It returns false when series has no samples, histograms and exemplars.
+func seriesTimeRange(series *mimirpb.TimeSeries) (minT, maxT int64, ok bool) {
+	minT, maxT = math.MaxInt64, math.MinInt64
+	for _, s := range series.Samples {
+		minT, maxT = min(minT, s.TimestampMs), max(maxT, s.TimestampMs)
+	}
+	for _, h := range series.Histograms {
+		minT, maxT = min(minT, h.Timestamp), max(maxT, h.Timestamp)
+	}
+	for _, e := range series.Exemplars {
+		minT, maxT = min(minT, e.TimestampMs), max(maxT, e.TimestampMs)
+	}
+	return minT, maxT, minT <= maxT
+}
+
+// keepItemsOfReadCompartment removes the samples, histograms and exemplars of series that compartmentAt
+// does not route to the read compartment.
+func keepItemsOfReadCompartment(series *mimirpb.TimeSeries, compartment int, compartmentAt func(t int64) int) {
+	series.Samples = slices.DeleteFunc(series.Samples, func(s mimirpb.Sample) bool {
+		return compartmentAt(s.TimestampMs) != compartment
+	})
+	series.Histograms = slices.DeleteFunc(series.Histograms, func(h mimirpb.Histogram) bool {
+		return compartmentAt(h.Timestamp) != compartment
+	})
+	series.Exemplars = slices.DeleteFunc(series.Exemplars, func(e mimirpb.Exemplar) bool {
+		return compartmentAt(e.TimestampMs) != compartment
+	})
+}
+
+// seriesTimestamp returns the timestamp of the first sample, histogram or exemplar of series. After
+// splitSeriesByReadCompartment, all the timestamps of a series route it to the same read compartment, so
+// the first timestamp is sufficient. It returns false when series has no samples, histograms and
+// exemplars.
+func seriesTimestamp(series *mimirpb.TimeSeries) (int64, bool) {
+	switch {
+	case len(series.Samples) > 0:
+		return series.Samples[0].TimestampMs, true
+	case len(series.Histograms) > 0:
+		return series.Histograms[0].Timestamp, true
+	case len(series.Exemplars) > 0:
+		return series.Exemplars[0].TimestampMs, true
+	}
+	return 0, false
+}
+
 // indexesByReadCompartment returns the indexes of the series and the metadata of req in each read
 // compartment, in the index space of mimirpb.WriteRequest.ForIndexes: the series first, then the
 // metadata from initialMetadataIndex. A read compartment without series and metadata has no indexes.
-func indexesByReadCompartment(router *compartments.TopicRouter, userID string, req *mimirpb.WriteRequest) (indexes [][]int, initialMetadataIndex int) {
+// The series must have been prepared by removeSeriesWithoutTimestamps and splitSeriesByReadCompartment.
+// Metadata has no timestamp, so it uses the compartment epoch of the current time.
+func indexesByReadCompartment(routers *compartments.EpochRouters, numCompartments int, userID string, req *mimirpb.WriteRequest) (indexes [][]int, initialMetadataIndex int) {
 	initialMetadataIndex = len(req.Timeseries)
-	indexes = make([][]int, router.NumCompartments())
+	indexes = make([][]int, numCompartments)
 
 	for i, ts := range req.Timeseries {
 		// UnsafeMetricNameFromLabelAdapters returns a reference into the pooled request buffer. It is
 		// safe here because CompartmentForSeries only hashes the string and never retains it. A missing
 		// __name__ yields an empty metric name, which deterministically maps to a compartment.
 		metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(ts.Labels)
-		compartment := router.CompartmentForSeries(userID, metricName, ts.Labels)
+		timestamp, _ := seriesTimestamp(ts.TimeSeries)
+		compartment := routers.RouterAt(timestamp).CompartmentForSeries(userID, metricName, ts.Labels)
 		indexes[compartment] = append(indexes[compartment], i)
 	}
 
+	metadataRouter := routers.RouterAt(time.Now().UnixMilli())
 	for i, m := range req.Metadata {
-		compartment := router.CompartmentForMetric(userID, m.MetricFamilyName)
+		compartment := metadataRouter.CompartmentForMetric(userID, m.MetricFamilyName)
 		indexes[compartment] = append(indexes[compartment], initialMetadataIndex+i)
 	}
 

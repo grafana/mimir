@@ -164,6 +164,7 @@ type Distributor struct {
 	// Metrics
 	queryDuration                    *instrument.HistogramCollector
 	queryIngesterCompartmentsHit     prometheus.Histogram
+	compartmentSplitSeries           prometheus.Counter
 	receivedRequests                 *prometheus.CounterVec
 	receivedSamples                  *prometheus.CounterVec
 	receivedExemplars                *prometheus.CounterVec
@@ -233,11 +234,13 @@ type Distributor struct {
 	// always uses compartment 0 (that is also the only ring when compartments are disabled).
 	partitionInstanceRings *ring.PartitionInstanceRings
 
-	// compartmentRouter shards series to read compartments. Nil when compartments are disabled.
+	// compartmentRouter holds the Kafka topic of each read compartment. Nil when compartments are
+	// disabled.
 	compartmentRouter *compartments.TopicRouter
-	// compartmentQueryRouters returns the routers that find the read compartments of a query. Nil when
-	// compartments are disabled.
-	compartmentQueryRouters func() *compartments.EpochRouters
+	// compartmentRouters returns the routers of the compartment epochs, which shard the series of a
+	// write to read compartments and find the read compartments of a query. Nil when compartments are
+	// disabled.
+	compartmentRouters func() *compartments.EpochRouters
 	// maxReadCompartmentTenantMetadataLength is the maximum length of the tenant metadata of a push
 	// when compartments are enabled. It leaves room for the read compartment key-value pair.
 	maxReadCompartmentTenantMetadataLength int
@@ -853,7 +856,7 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 			writerKafkaCfg = writerKafkaCfg.WriteCompartmentConfig(cfg.WriteCompartmentID)
 
 			d.compartmentRouter = compartments.NewTopicRouter(cfg.Compartments.Read.NumCompartments, cfg.IngestStorageConfig.KafkaConfig.ReadCompartmentTopic)
-			d.compartmentQueryRouters = cfg.Compartments.QueryRouters()
+			d.compartmentRouters = cfg.Compartments.Routers()
 			d.maxReadCompartmentTenantMetadataLength = compartments.MaxTenantMetadataLength(cfg.Compartments.Read.NumCompartments)
 
 			d.queryIngesterCompartmentsHit = promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
@@ -863,6 +866,10 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 				// cortex_querier_queries_storage_type_total ("ingester" / "store-gateway").
 				ConstLabels: prometheus.Labels{"storage": "ingester"},
 				Buckets:     prometheus.LinearBuckets(1, 1, cfg.Compartments.Read.NumCompartments),
+			})
+			d.compartmentSplitSeries = promauto.With(reg).NewCounter(prometheus.CounterOpts{
+				Name: "cortex_distributor_compartment_split_series_total",
+				Help: "The total number of series split because their samples, histograms or exemplars are in compartment epochs that route the series to different read compartments.",
 			})
 
 			// The writer's configured topic is the read-compartment template, which is not a real topic
@@ -1274,7 +1281,7 @@ func (d *Distributor) wrapPushWithMiddlewares(next PushFunc) PushFunc {
 	middlewares = append(middlewares, d.prePushMergeMiddleware)
 	middlewares = append(middlewares, d.prePushValidationMiddleware)
 	middlewares = append(middlewares, d.cfg.PushWrappers...)                     // TODO GEM has a BI middleware. It should probably be applied after prePushMaxSeriesLimitMiddleware
-	middlewares = append(middlewares, d.prePushSplitByReadCompartmentMiddleware) // Should run after all the middlewares that change the series, because the metric name selects the read compartment
+	middlewares = append(middlewares, d.prePushSplitByReadCompartmentMiddleware) // Should run after all the middlewares that change the series, because the metric name and the timestamps select the read compartment
 	middlewares = append(middlewares, d.prePushMaxSeriesLimitMiddleware)         // Should be the very last, to enforce the max series limit on top of all filtering, relabelling and other changes (e.g. GEM aggregations) previous middlewares could do
 
 	for ix := len(middlewares) - 1; ix >= 0; ix-- {
@@ -1904,10 +1911,11 @@ func (d *Distributor) logLabelValueTooLongSummaries(userID string, valueTooLongS
 }
 
 // prePushSplitByReadCompartmentMiddleware splits the request into one request for each read compartment
-// that has series or metadata, when compartments are enabled. The next middlewares and the push run for
-// each of these requests, so they handle the requests in the same way as when compartments are disabled.
-// The body size can't be split by read compartment, so this middleware also counts the received bytes, with
-// or without compartments.
+// that has series or metadata, when compartments are enabled. When the samples, histograms and exemplars of
+// a series belong to more than one read compartment, it also splits the series. The next middlewares and the
+// push run for each of these requests, so they handle the requests in the same way as when compartments are
+// disabled. The body size can't be split by read compartment, so this middleware also counts the received
+// bytes, with or without compartments.
 func (d *Distributor) prePushSplitByReadCompartmentMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
 		req, err := pushReq.WriteRequest()
@@ -1933,7 +1941,16 @@ func (d *Distributor) prePushSplitByReadCompartmentMiddleware(next PushFunc) Pus
 			return next(ctx, pushReq)
 		}
 
-		indexes, initialMetadataIndex := indexesByReadCompartment(d.compartmentRouter, userID, req)
+		removeSeriesWithoutTimestamps(req)
+
+		// The split and the grouping use the same routers, so that all the timestamps of a series are in the
+		// read compartment that the grouping finds for the series.
+		routers := d.compartmentRouters()
+		if numSplitSeries := splitSeriesByReadCompartment(routers, userID, req); numSplitSeries > 0 {
+			d.compartmentSplitSeries.Add(float64(numSplitSeries))
+		}
+
+		indexes, initialMetadataIndex := indexesByReadCompartment(routers, d.compartmentRouter.NumCompartments(), userID, req)
 		var readCompartments []int
 		for compartment := range indexes {
 			if len(indexes[compartment]) > 0 {

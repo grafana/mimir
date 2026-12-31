@@ -276,7 +276,7 @@ func TestDistributor_getIngesterReplicationSetsForQuery_Compartments(t *testing.
 			t.Run(name, func(t *testing.T) {
 				d, _, _ := prepareCompartmentsQueryTestDistributor(t, tenantID, numCompartments)
 				routers := compartments.NewEpochRouters(tc.epochs)
-				d.compartmentQueryRouters = func() *compartments.EpochRouters { return routers }
+				d.compartmentRouters = func() *compartments.EpochRouters { return routers }
 
 				replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, tc.from, tc.to, now, movingMetric)
 				require.NoError(t, err)
@@ -429,7 +429,7 @@ func TestDistributor_adjustQueryRequestLimit_Compartments(t *testing.T) {
 			{Start: migrationStart, Type: compartments.EpochTypeMigration, FromReadCompartments: 1, ToReadCompartments: 2, MigratedPercent: 50},
 		})
 		d, _, _ := prepareCompartmentsQueryTestDistributor(t, tenantID, numCompartments)
-		d.compartmentQueryRouters = func() *compartments.EpochRouters { return routers }
+		d.compartmentRouters = func() *compartments.EpochRouters { return routers }
 
 		// The migration epoch starts at the end of the creation grace period after the second time.
 		gracePeriod := d.limits.CreationGracePeriod(tenantID)

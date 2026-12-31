@@ -283,7 +283,20 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 	hashesA := []uint64{hashA1, hashA2}
 	hashesC := []uint64{hashC1, hashC2, hashC3}
 
+	// splitSeries has a sample in the compartment epoch with 2 read compartments, where it is in the read
+	// compartment of metricA, and a sample at now, where it is in the read compartment of metricC. The
+	// compartment epoch with 3 read compartments starts at the last full hour, so it contains now. Both
+	// parts of the split series have the same hash.
+	require.Less(t, compartmentA, int32(2), "test precondition: the read compartment of metricA must exist with 2 read compartments")
+	migrationTo2Start := now.Truncate(time.Hour).Add(-3 * time.Hour)
+	routers := compartmentsTestEpochRouters(migrationTo2Start)
+	with2ReadCompartments := migrationTo2Start.Add(time.Hour).UnixMilli()
+	splitMetric := compartmentsTestMetricName(t, userID, int(compartmentA), int(compartmentC))
+	splitSeries := seriesItems{metricName: splitMetric, sampleTimestamps: []int64{with2ReadCompartments, now.UnixMilli()}}
+	splitHash := labels.StableHash(mimirpb.FromLabelAdaptersToLabels(splitSeries.timeseries().Labels))
+
 	testCases := map[string]struct {
+		pushSplitSeries          bool
 		canTrackAsyncA           bool
 		canTrackAsyncC           bool
 		rejectedHashesA          []uint64
@@ -291,12 +304,14 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 		expectedErrorMessage     string
 		expectedAcceptedMetricsA []string
 		expectedAcceptedMetricsC []string
+		expectedDiscardedSamples int
 	}{
 		"series rejected in one compartment": {
 			rejectedHashesC:          []uint64{hashC3},
 			expectedErrorMessage:     "exceeded the active series limit in one or more read compartments. 1 series were rejected",
 			expectedAcceptedMetricsA: []string{metricA, metricA},
 			expectedAcceptedMetricsC: []string{metricC, metricC},
+			expectedDiscardedSamples: 1,
 		},
 		"series rejected in many compartments": {
 			rejectedHashesA:          []uint64{hashA1},
@@ -304,6 +319,7 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 			expectedErrorMessage:     "exceeded the active series limit in one or more read compartments. 3 series were rejected",
 			expectedAcceptedMetricsA: []string{metricA},
 			expectedAcceptedMetricsC: []string{metricC},
+			expectedDiscardedSamples: 3,
 		},
 		"async when every compartment is far from its limit": {
 			canTrackAsyncA:           true,
@@ -318,6 +334,15 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 			expectedErrorMessage:     "exceeded the active series limit in one or more read compartments. 1 series were rejected",
 			expectedAcceptedMetricsA: []string{metricA, metricA},
 			expectedAcceptedMetricsC: []string{metricC, metricC},
+			expectedDiscardedSamples: 1,
+		},
+		"only the rejected part of a split series is dropped": {
+			pushSplitSeries:          true,
+			rejectedHashesC:          []uint64{splitHash},
+			expectedErrorMessage:     "exceeded the active series limit in one or more read compartments. 1 series were rejected",
+			expectedAcceptedMetricsA: []string{metricA, metricA, splitMetric},
+			expectedAcceptedMetricsC: []string{metricC, metricC, metricC},
+			expectedDiscardedSamples: 1,
 		},
 	}
 
@@ -331,6 +356,15 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 			defaults.MaxActiveSeriesPerUser = userLimit
 			d.limits = validation.NewOverrides(*defaults, nil)
 
+			timeseries := createTimeseries()
+			hashesA, hashesC := hashesA, hashesC
+			if testData.pushSplitSeries {
+				d.compartmentRouters = func() *compartments.EpochRouters { return routers }
+				timeseries = append(timeseries, splitSeries.timeseries())
+				hashesA = append(slices.Clone(hashesA), splitHash)
+				hashesC = append(slices.Clone(hashesC), splitHash)
+			}
+
 			usageTracker := &usageTrackerClientMock{}
 			usageTracker.On("CanTrackAsync", userA).Return(testData.canTrackAsyncA)
 			usageTracker.On("CanTrackAsync", userC).Return(testData.canTrackAsyncC)
@@ -343,7 +377,7 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 			d.usageTrackerClient = usageTracker
 
 			ctx := user.InjectOrgID(context.Background(), userID)
-			res, err := d.Push(ctx, &mimirpb.WriteRequest{Timeseries: createTimeseries()})
+			res, err := d.Push(ctx, &mimirpb.WriteRequest{Timeseries: timeseries})
 			if testData.expectedErrorMessage != "" {
 				require.ErrorContains(t, err, testData.expectedErrorMessage)
 			} else {
@@ -373,6 +407,13 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 			recordsC := readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{compartmentTopics[compartmentC]}, numCompartments, time.Second)
 			require.Equal(t, testData.expectedAcceptedMetricsA, metricNamesFromRecords(t, recordsA))
 			require.Equal(t, testData.expectedAcceptedMetricsC, metricNamesFromRecords(t, recordsC))
+			if testData.pushSplitSeries {
+				// The part of the split series in the read compartment of metricA has the sample in the
+				// compartment epoch with 2 read compartments.
+				seriesA, _ := seriesAndMetadataFromRecords(t, recordsA)
+				require.Contains(t, seriesA, seriesItems{metricName: splitMetric, sampleTimestamps: []int64{with2ReadCompartments}})
+			}
+			require.Equal(t, testData.expectedDiscardedSamples, int(testutil.ToFloat64(d.discardedSamplesPerUserSeriesLimit.WithLabelValues(userID, ""))))
 		})
 	}
 }
