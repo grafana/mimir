@@ -236,17 +236,14 @@ func (m *Map) PutBatch(keys []uint64, value clock.Minutes, series, limit *atomic
 
 		// Stage 2: check the full 64-bit key in the first slot whose 7-bit prefix matched, overlapping ks[ps[w]] loads.
 		//
-		// match has bit (7 + 8*s) set for each matching slot s in [0, groupSize) (see nextMatch).
-		// Shifting TrailingZeros64 right by 3 yields the first matching slot index, or 8 when match == 0;
-		// masking with last (7) proves s < groupSize to eliminate the bounds check on ks[ps[w]][s], and the
-		// match != 0 guard ignores slot 0 when no prefix matched. Since pfx >= prefixOffset (2), any matched
-		// byte is an occupied slot, never empty or a spillmark.
+		// Since pfx >= prefixOffset (2), any matched byte is an occupied slot, never empty or a spillmark;
+		// match != 0 ignores the dummy slot 0 that firstMatch returns when no prefix matched.
 		//
 		// Checking only the first matching prefix slot keeps this loop branch-free per slot: if a second slot
 		// in the same group shares the 7-bit prefix (1-in-128 collision) or the key spilled to a later group,
 		// ks[ps[w]][s] != chunk[w] leaves its bit clear in hits so Stage 4 handles the full probe chain via Put.
 		for w, match := range matches {
-			s := (uint32(bits.TrailingZeros64(uint64(match))) >> 3) & last
+			s := firstMatch(match)
 			slot[w] = s
 			if match != 0 && ks[ps[w]][s] == chunk[w] {
 				hits |= 1 << w
@@ -277,7 +274,7 @@ func (m *Map) PutBatch(keys []uint64, value clock.Minutes, series, limit *atomic
 			continue
 		}
 		for w, key := range chunk {
-			if hits&(1<<w) != 0 {
+			if wasHit(w, hits) {
 				continue
 			}
 			if c, r := m.Put(key, value, series, limit, track); c {
@@ -298,6 +295,10 @@ func (m *Map) PutBatch(keys []uint64, value clock.Minutes, series, limit *atomic
 	}
 
 	return created, rejected
+}
+
+func wasHit(index int, hits uint32) bool {
+	return hits&(1<<index) != 0
 }
 
 func (m *Map) insert(key uint64, pfx prefix, entry xorData, i uint32, matches bitset) {
