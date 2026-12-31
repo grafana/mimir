@@ -153,6 +153,10 @@ Consider the following trade-offs of using the in-memory index cache:
 
 You can configure the index cache max size using the `-blocks-storage.bucket-store.index-cache.inmemory.max-size-bytes` flag or its respective YAML configuration parameter.
 
+The max size counts the length of each cached value plus 16 bytes. It doesn't count the keys or other overhead, so the cache can use more memory than this limit. If you set the `GOMEMLIMIT` environment variable, set the max size well below it. Otherwise, the store-gateway can reach `GOMEMLIMIT` before the cache evicts any items, and garbage collection can use a lot of CPU even when there are no queries.
+
+The store-gateway logs a warning at startup if the max size is at least half of `GOMEMLIMIT`. A lower max size can still be too high, depending on the size of the cached items and on what else uses memory. If garbage collection uses a lot of CPU while there are few queries, lower the max size.
+
 #### Memcached index cache
 
 The `memcached` index cache uses [Memcached](https://memcached.org/) as the cache backend.

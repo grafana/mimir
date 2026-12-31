@@ -6,6 +6,8 @@ package indexcache
 
 import (
 	"context"
+	"math"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -140,6 +142,16 @@ func NewInMemoryIndexCacheWithConfig(config InMemoryIndexCacheConfig, reg promet
 		"maxSizeBytes", c.maxCacheSizeBytes,
 		"maxItems", "maxInt",
 	)
+
+	// The cache uses more memory than it counts towards its max size. With small items it can be more than twice as much.
+	// A negative input returns the current memory limit without changing it. math.MaxInt64 means that there's no limit.
+	if memLimit := debug.SetMemoryLimit(-1); memLimit != math.MaxInt64 && c.maxCacheSizeBytes > 0 && c.maxCacheSizeBytes >= uint64(memLimit)/2 {
+		level.Warn(logger).Log(
+			"msg", "the in-memory index cache max size is at least half of the Go memory limit (GOMEMLIMIT), so garbage collection may use a lot of CPU before the cache evicts any items; check the memory and garbage collection CPU usage, and lower -blocks-storage.bucket-store.index-cache.inmemory.max-size-bytes if needed",
+			"maxSizeBytes", c.maxCacheSizeBytes,
+			"goMemoryLimitBytes", memLimit,
+		)
+	}
 	return c, nil
 }
 

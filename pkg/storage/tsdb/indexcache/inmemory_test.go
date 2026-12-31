@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"runtime/debug"
 	"testing"
 	"time"
 
@@ -56,6 +57,36 @@ func TestInMemoryIndexCache_AvoidsDeadlock(t *testing.T) {
 	assert.Equal(t, uint64(sliceHeaderSize+1), cache.curSize)
 	assert.Equal(t, float64(cache.curSize), promtest.ToFloat64(cache.currentSize.WithLabelValues(cacheTypePostings)))
 	assert.Equal(t, float64(1), promtest.ToFloat64(cache.current.WithLabelValues(cacheTypePostings)))
+}
+
+func TestNewInMemoryIndexCacheWithConfig_WarnsIfMaxSizeIsTooHighForGoMemoryLimit(t *testing.T) {
+	const memLimit = 1 << 30
+
+	for name, tc := range map[string]struct {
+		maxSize      uint64
+		memLimit     int64
+		expectedWarn bool
+	}{
+		"memory limit not set":                     {maxSize: memLimit, memLimit: math.MaxInt64, expectedWarn: false},
+		"memory limit not set, unlimited max size": {maxSize: math.MaxUint64, memLimit: math.MaxInt64, expectedWarn: false},
+		"max size lower than half of memory limit": {maxSize: memLimit/2 - 1, memLimit: memLimit, expectedWarn: false},
+		"max size equal to half of memory limit":   {maxSize: memLimit / 2, memLimit: memLimit, expectedWarn: true},
+		"max size higher than memory limit":        {maxSize: memLimit + 1, memLimit: memLimit, expectedWarn: true},
+		"max size is 0, memory limit is 0":         {maxSize: 0, memLimit: 0, expectedWarn: false},
+		"max size is 0, memory limit is 1":         {maxSize: 0, memLimit: 1, expectedWarn: false},
+		"max size is not 0, memory limit is 0":     {maxSize: memLimit, memLimit: 0, expectedWarn: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prev := debug.SetMemoryLimit(tc.memLimit)
+			t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
+			logs := &bytes.Buffer{}
+			_, err := NewInMemoryIndexCacheWithConfig(InMemoryIndexCacheConfig{MaxCacheSizeBytes: tc.maxSize}, nil, log.NewLogfmtLogger(logs))
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expectedWarn, bytes.Contains(logs.Bytes(), []byte("level=warn")))
+			assert.Equal(t, tc.memLimit, debug.SetMemoryLimit(-1))
+		})
+	}
 }
 
 func TestInMemoryIndexCache_UpdateItem(t *testing.T) {
