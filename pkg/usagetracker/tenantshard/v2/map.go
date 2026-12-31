@@ -124,8 +124,9 @@ func (m *Map) Put(key uint64, value clock.Minutes, series, limit *atomic.Uint64,
 			j := nextMatch(&matches)
 			if key == m.keys[i][j] { // found
 				// Always update the value if we're tracking series, but only increment it when processing Load events.
-				if track || value.GreaterThan(m.data[i][j].clockMinutes()) {
-					m.data[i][j] = xor(value)
+				// Skip writing an unchanged value so repeated samples in the same minute don't dirty the cache line.
+				if cur, want := m.data[i][j], xor(value); cur != want && (track || value.GreaterThan(cur.clockMinutes())) {
+					m.data[i][j] = want
 				}
 				return false, false
 			}
