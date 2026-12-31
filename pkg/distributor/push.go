@@ -139,6 +139,8 @@ func handler(
 			}
 		}
 
+		bodyTracker := trackRequestBody(r)
+
 		isRW2, err := isRemoteWrite2(r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -168,7 +170,7 @@ func handler(
 
 			uncompressedSize, err := parser(ctx, r, maxRecvMsgSize, rb, &req, logger)
 			if err != nil {
-				err = wrapParserError(ctx, err)
+				err = wrapParserError(ctx, err, bodyTracker)
 
 				rb.CleanUp()
 				return nil, nil, 0, err

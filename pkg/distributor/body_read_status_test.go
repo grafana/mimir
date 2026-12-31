@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -168,7 +169,7 @@ func TestWrapParserError(t *testing.T) {
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			wrapped := wrapParserError(ctx, tt.err)
+			wrapped := wrapParserError(ctx, tt.err, nil)
 			require.Error(t, wrapped)
 
 			if resp, ok := httpgrpc.HTTPResponseFromError(wrapped); ok {
@@ -185,7 +186,7 @@ func TestWrapParserError(t *testing.T) {
 		})
 	}
 
-	assert.NoError(t, wrapParserError(context.Background(), nil))
+	assert.NoError(t, wrapParserError(context.Background(), nil, nil))
 }
 
 // TestHandlers_BodyReadErrorStatus checks that the remote-write, OTLP and
@@ -282,6 +283,34 @@ func TestHandlers_BodyReadErrorStatus(t *testing.T) {
 				h.handler.ServeHTTP(resp, req.WithContext(ctx))
 				assert.Equal(t, statusClientClosedRequest, resp.Code)
 			})
+
+			// An HTTP/2 stream reset makes the body reader return an
+			// http2.StreamError, whose type matches none of the checks in
+			// isBodyReadError. The failure recorded at the body-read
+			// boundary must still classify by request context state.
+			t.Run("unknown body read error with canceled request context returns 499", func(t *testing.T) {
+				req := newRequest(errReader{err: errors.New("stream error: stream ID 1; CANCEL")}, h.contentType)
+				ctx, cancel := context.WithCancel(req.Context())
+				cancel()
+				resp := httptest.NewRecorder()
+				h.handler.ServeHTTP(resp, req.WithContext(ctx))
+				assert.Equal(t, statusClientClosedRequest, resp.Code)
+			})
+
+			t.Run("unknown body read error with expired request context returns 408", func(t *testing.T) {
+				req := newRequest(errReader{err: errors.New("stream error: stream ID 1; CANCEL")}, h.contentType)
+				ctx, cancel := context.WithDeadline(req.Context(), time.Now().Add(-time.Second))
+				defer cancel()
+				resp := httptest.NewRecorder()
+				h.handler.ServeHTTP(resp, req.WithContext(ctx))
+				assert.Equal(t, http.StatusRequestTimeout, resp.Code)
+			})
+
+			t.Run("unknown body read error without context cancellation returns 400", func(t *testing.T) {
+				resp := httptest.NewRecorder()
+				h.handler.ServeHTTP(resp, newRequest(errReader{err: errors.New("stream error: stream ID 1; CANCEL")}, h.contentType))
+				assert.Equal(t, http.StatusBadRequest, resp.Code)
+			})
 		})
 	}
 }
@@ -351,4 +380,94 @@ func TestHandlers_TruncatedGzipStatus(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestHandler_HTTP2StreamResetReturns499 is a regression test for an HTTP/2
+// client stream reset mid-body: the reset cancels the request context, but
+// the body reader returns an http2.StreamError, which matches none of the
+// error types in isBodyReadError. The handler must still reply 499, not 400.
+// The client cannot observe the response on a reset stream, so the status
+// code is captured server-side.
+func TestHandler_HTTP2StreamResetReturns499(t *testing.T) {
+	const tenantID = "test"
+
+	handler := Handler(100000, nil, nil, false, false, validation.MockDefaultOverrides(), RetryConfig{}, readBodyPushFunc(t), nil, log.NewNopLogger())
+
+	var (
+		mu         sync.Mutex
+		statusCode int
+		protoMajor int
+	)
+	entered := make(chan struct{})
+	finished := make(chan struct{})
+	var enteredOnce sync.Once
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		protoMajor = r.ProtoMajor
+		mu.Unlock()
+		enteredOnce.Do(func() { close(entered) })
+		defer close(finished)
+		ctx := user.InjectOrgID(r.Context(), tenantID)
+		handler.ServeHTTP(&statusCapturingResponseWriter{ResponseWriter: w, statusCode: &statusCode, mu: &mu}, r.WithContext(ctx))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	bodyReader, bodyWriter := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, bodyReader)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	req.Header.Set("X-Scope-OrgID", tenantID)
+
+	clientErr := make(chan error, 1)
+	go func() {
+		resp, err := srv.Client().Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		clientErr <- err
+	}()
+
+	// Send a partial body, then reset the stream by canceling the client
+	// request while the handler is still reading the body.
+	_, err = bodyWriter.Write([]byte("partial"))
+	require.NoError(t, err)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handler was not entered")
+	}
+	cancel()
+	// Do not close bodyWriter yet: a clean EOF would let the client finish
+	// the stream with END_STREAM instead of resetting it.
+	defer bodyWriter.Close()
+
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handler did not finish after stream reset")
+	}
+	assert.Error(t, <-clientErr)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 2, protoMajor, "request must use HTTP/2")
+	assert.Equal(t, statusClientClosedRequest, statusCode)
+}
+
+// statusCapturingResponseWriter records the status code passed to
+// WriteHeader, for responses the client cannot observe (stream reset).
+type statusCapturingResponseWriter struct {
+	http.ResponseWriter
+	statusCode *int
+	mu         *sync.Mutex
+}
+
+func (w *statusCapturingResponseWriter) WriteHeader(statusCode int) {
+	w.mu.Lock()
+	*w.statusCode = statusCode
+	w.mu.Unlock()
+	w.ResponseWriter.WriteHeader(statusCode)
 }

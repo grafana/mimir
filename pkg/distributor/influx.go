@@ -67,6 +67,8 @@ func InfluxHandler(
 			}
 		}
 
+		bodyTracker := trackRequestBody(r)
+
 		tenantID, err := tenant.TenantID(ctx)
 		if err != nil {
 			level.Warn(logger).Log("msg", "unable to obtain tenantID", "err", err)
@@ -84,7 +86,7 @@ func InfluxHandler(
 				// Keep the read-limit error unwrapped so the handler below can
 				// reply 413; wrapParserError would flatten it into a 400.
 				if !errors.Is(err, influxio.ErrReadLimitExceeded) {
-					err = wrapParserError(ctx, err)
+					err = wrapParserError(ctx, err, bodyTracker)
 				}
 				rb.CleanUp()
 				return nil, nil, 0, err

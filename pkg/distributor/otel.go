@@ -111,6 +111,8 @@ func OTLPHandler(
 			}
 		}
 
+		bodyTracker := trackRequestBody(r)
+
 		otlpConverter := newOTLPMimirConverter(otlpappender.NewCombinedAppender())
 
 		var schemeOverride *model.ValidationScheme
@@ -127,7 +129,7 @@ func OTLPHandler(
 			var req mimirpb.PreallocWriteRequest
 			uncompressedSize, err := parser(ctx, r, maxRecvMsgSize, rb, &req, logger)
 			if err != nil {
-				err = wrapParserError(ctx, err)
+				err = wrapParserError(ctx, err, bodyTracker)
 
 				rb.CleanUp()
 				return nil, nil, 0, err

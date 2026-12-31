@@ -110,6 +110,43 @@ func (e requestBodyError) HTTPStatusCode() int {
 
 var _ ErrorWithHTTPStatusCode = requestBodyError{}
 
+// bodyReadTracker wraps a request body and records the first non-EOF error
+// returned by reading it. It marks failures at the body-read boundary, where
+// the transport error type cannot be enumerated reliably: for example, an
+// HTTP/2 client stream reset cancels the request context but makes the body
+// reader return an http2.StreamError, which matches none of the error types
+// in isBodyReadError (and the standard library's http2 error type is not
+// importable). wrapParserError consults the tracker instead of relying only
+// on that allowlist.
+type bodyReadTracker struct {
+	body io.ReadCloser
+	// err is the first non-EOF error returned by Read, if any.
+	err error
+}
+
+func (t *bodyReadTracker) Read(p []byte) (int, error) {
+	n, err := t.body.Read(p)
+	if err != nil && err != io.EOF && t.err == nil {
+		t.err = err
+	}
+	return n, err
+}
+
+func (t *bodyReadTracker) Close() error {
+	return t.body.Close()
+}
+
+// trackRequestBody replaces r.Body with a bodyReadTracker and returns it, so
+// the handler can pass it to wrapParserError once the parser has run.
+func trackRequestBody(r *http.Request) *bodyReadTracker {
+	if r.Body == nil {
+		return nil
+	}
+	tracker := &bodyReadTracker{body: r.Body}
+	r.Body = tracker
+	return tracker
+}
+
 // wrapParserError classifies an error returned by a request parser (remote
 // write, OTLP or Influx) into the HTTP status code the handler should reply
 // with:
@@ -126,16 +163,18 @@ var _ ErrorWithHTTPStatusCode = requestBodyError{}
 //     maps to 400 Bad Request, as before.
 //
 // The error itself is classified first. The request context state is only
-// consulted when the error looks like a body-read (transport) failure: a
-// client disconnect during a body read often surfaces only as a connection
-// error or unexpected EOF in the chain, while the request context is
-// already canceled. A decoding or conversion error must not be masked by a
-// context that happened to be canceled or expire after the body was read,
-// so malformed payloads stay 400 even then.
+// consulted when the failure happened while reading the body: either the
+// body tracker recorded a read error (see bodyReadTracker), or the error
+// looks like a body-read (transport) failure. A client disconnect during a
+// body read often surfaces only as a connection error or unexpected EOF in
+// the chain, while the request context is already canceled. A decoding or
+// conversion error must not be masked by a context that happened to be
+// canceled or expire after the body was read, so malformed payloads stay
+// 400 even then: a fully read body records no tracker error.
 //
 // Cancellation and timeout errors keep their error chain (see
 // requestBodyError) instead of being flattened into an httpgrpc error.
-func wrapParserError(ctx context.Context, err error) error {
+func wrapParserError(ctx context.Context, err error, bodyTracker *bodyReadTracker) error {
 	if err == nil {
 		return nil
 	}
@@ -151,14 +190,23 @@ func wrapParserError(ctx context.Context, err error) error {
 	if errors.As(err, &unmarshalErr) || errors.As(err, &decompressErr) {
 		return httpgrpc.Error(http.StatusBadRequest, err.Error())
 	}
+	// A read error recorded at the body boundary is a body-read failure
+	// even when the parser error chain no longer contains it (a
+	// decompressor may flatten it) or its type is not in isBodyReadError
+	// (an HTTP/2 stream reset). Classify from the recorded error too.
+	var bodyReadErr error
+	if bodyTracker != nil {
+		bodyReadErr = bodyTracker.err
+	}
+	bodyReadFailed := bodyReadErr != nil || isBodyReadError(err)
 	switch {
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled) || errors.Is(bodyReadErr, context.Canceled):
 		return requestBodyError{err: err, statusCode: statusClientClosedRequest}
-	case isRequestTimeoutError(err):
+	case isRequestTimeoutError(err) || isRequestTimeoutError(bodyReadErr):
 		return requestBodyError{err: err, statusCode: http.StatusRequestTimeout}
-	case isBodyReadError(err) && errors.Is(ctx.Err(), context.Canceled):
+	case bodyReadFailed && errors.Is(ctx.Err(), context.Canceled):
 		return requestBodyError{err: err, statusCode: statusClientClosedRequest}
-	case isBodyReadError(err) && errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case bodyReadFailed && errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return requestBodyError{err: err, statusCode: http.StatusRequestTimeout}
 	default:
 		return httpgrpc.Error(http.StatusBadRequest, err.Error())
@@ -168,8 +216,9 @@ func wrapParserError(ctx context.Context, err error) error {
 // isBodyReadError reports whether err looks like a failure to read the
 // request body from the connection (client disconnect, reset connection,
 // truncated stream), as opposed to a failure to decode or convert a body
-// that was fully read. Only for such errors may the request context state
-// decide between 499 and 408 in wrapParserError.
+// that was fully read. It complements bodyReadTracker for callers that did
+// not track the body: only for body-read failures may the request context
+// state decide between 499 and 408 in wrapParserError.
 func isBodyReadError(err error) bool {
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 		return true
