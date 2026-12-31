@@ -63,6 +63,7 @@ var (
 	errQuerierQuerySchedulerProcessingLoopTerminated = cancellation.NewErrorf("querier query-scheduler processing loop terminated")
 	errQueryEvaluationFinished                       = cancellation.NewErrorf("query evaluation finished")
 	errAlreadyFailed                                 = errors.New("the query-frontend stream has already failed")
+	errFrontendClosedResponseStream                  = cancellation.NewErrorf("the query-frontend closed the response stream")
 
 	processorBackoffConfig = backoff.Config{
 		MinBackoff: 250 * time.Millisecond,
@@ -497,7 +498,11 @@ sendBody:
 }
 
 func (sp *schedulerProcessor) runProtobufRequest(ctx context.Context, logger log.Logger, queryID uint64, frontendAddress string, request *schedulerpb.ProtobufRequest) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(errQueryEvaluationFinished)
+
 	writer := newGrpcStreamWriter(queryID, frontendAddress, sp.frontendPool, logger)
+	writer.cancelQuery = cancel
 	metadataMap := schedulerpb.MetadataSliceToMap(request.Metadata)
 	sp.protobufHandler.HandleProtobuf(ctx, request.Payload, propagation.MapCarrier(metadataMap), writer)
 	writer.Close(ctx)
@@ -509,9 +514,23 @@ type grpcStreamWriter struct {
 	clientPool      frontendClientPool
 	logger          log.Logger
 
+	// cancelQuery is called when the query-frontend closes the response stream before the querier has finished writing to it.
+	cancelQuery context.CancelCauseFunc
+
 	client client.PoolClient
 	stream frontendv2pb.FrontendForQuerier_QueryResultStreamClient
 	failed bool
+
+	// watcherDone is closed once the goroutine started by watchStream has finished.
+	// recvErr holds the result of the stream's single RecvMsg call, and must only be read after watcherDone is closed.
+	watcherDone chan struct{}
+	recvErr     error
+
+	// closing is set before the querier closes its side of the stream, so that the query-frontend finishing the stream in response is not treated as a cancellation.
+	closing atomic.Bool
+
+	// frontendClosed is set before cancelQuery is called.
+	frontendClosed atomic.Bool
 }
 
 type frontendClientPool interface {
@@ -528,6 +547,11 @@ func newGrpcStreamWriter(queryID uint64, frontendAddress string, clientPool fron
 }
 
 func (g *grpcStreamWriter) Write(ctx context.Context, msg *frontendv2pb.QueryResultStreamRequest) error {
+	if g.frontendClosed.Load() {
+		// The query-frontend no longer reads from the stream, so there is nobody to send any message to, including errors.
+		return errFrontendClosedResponseStream
+	}
+
 	if g.failed && msg.GetError() == nil {
 		// If sending a previous message failed, don't try to send any further messages (as we might try to create a new stream, which
 		// may result in sending only part of the response to the query-frontend).
@@ -550,8 +574,15 @@ func (g *grpcStreamWriter) Write(ctx context.Context, msg *frontendv2pb.QueryRes
 	if g.stream != nil {
 		// We already have a stream, use it.
 		// If this fails, don't retry, as we can't know if the message made it to the frontend or not, which could lead to incorrect query results.
-		if err := g.writeMessageToStream(g.stream, g.client, msg); err != nil {
+		if err := g.writeMessageToStream(g.stream, msg, g.waitForRecvResult); err != nil {
 			g.failed = true
+
+			// On io.EOF, writeMessageToStream waits for the watcher, so frontendClosed is set if the query-frontend closed the stream.
+			if g.frontendClosed.Load() {
+				level.Debug(g.logger).Log("msg", "attempt to send subsequent message to query-frontend failed because the query-frontend closed the response stream", "err", err, "frontendAddress", g.frontendAddress, "queryID", msg.QueryID)
+				return errFrontendClosedResponseStream
+			}
+
 			if grpcutil.IsCanceled(err) {
 				level.Debug(g.logger).Log("msg", "attempt to send subsequent message to query-frontend failed because the request was canceled", "err", err, "frontendAddress", g.frontendAddress, "queryID", msg.QueryID)
 			} else {
@@ -596,17 +627,44 @@ func (g *grpcStreamWriter) tryToStartStreamAndWriteFirstMessage(ctx context.Cont
 		return err
 	}
 
-	if err := g.writeMessageToStream(stream, client, msg); err != nil {
+	receive := func() error { return stream.RecvMsg(&frontendv2pb.QueryResultResponse{}) }
+	if err := g.writeMessageToStream(stream, msg, receive); err != nil {
 		return err
 	}
 
 	g.client = client
 	g.stream = stream
+	g.watcherDone = make(chan struct{})
+	go g.watchStream(stream)
 
 	return nil
 }
 
-func (g *grpcStreamWriter) writeMessageToStream(stream frontendv2pb.FrontendForQuerier_QueryResultStreamClient, client client.PoolClient, msg *frontendv2pb.QueryResultStreamRequest) error {
+// watchStream cancels the query if the query-frontend closes the response stream before Close is called.
+// The query-frontend does this to cancel a query once the querier has started sending its response.
+func (g *grpcStreamWriter) watchStream(stream frontendv2pb.FrontendForQuerier_QueryResultStreamClient) {
+	defer close(g.watcherDone)
+
+	g.recvErr = stream.RecvMsg(&frontendv2pb.QueryResultResponse{})
+
+	if g.closing.Load() {
+		return
+	}
+
+	level.Debug(g.logger).Log("msg", "query-frontend closed the response stream, cancelling query", "err", g.recvErr, "frontendAddress", g.frontendAddress, "queryID", g.queryID)
+	g.frontendClosed.Store(true)
+	if g.cancelQuery != nil {
+		g.cancelQuery(errFrontendClosedResponseStream)
+	}
+}
+
+func (g *grpcStreamWriter) waitForRecvResult() error {
+	<-g.watcherDone
+	return g.recvErr
+}
+
+// writeMessageToStream sends msg on stream. If the stream has finished, receive must return the error that finished it.
+func (g *grpcStreamWriter) writeMessageToStream(stream frontendv2pb.FrontendForQuerier_QueryResultStreamClient, msg *frontendv2pb.QueryResultStreamRequest, receive func() error) error {
 	err := stream.Send(msg)
 
 	if err == nil {
@@ -616,7 +674,7 @@ func (g *grpcStreamWriter) writeMessageToStream(stream frontendv2pb.FrontendForQ
 	if errors.Is(err, io.EOF) {
 		// If Send returns EOF, then that means the error was not generated by the client (ie. the querier) and we need to call RecvMsg to get that error.
 		// See the docs for grpc.ClientStream for more details.
-		receivedErr := stream.RecvMsg(&frontendv2pb.QueryResultResponse{})
+		receivedErr := receive()
 		if receivedErr == nil {
 			return fmt.Errorf("writing message to stream failed with EOF error (ie. not generated by client), and RecvMsg returned no error")
 		} else {
@@ -648,7 +706,14 @@ func (g *grpcStreamWriter) Close(ctx context.Context) {
 	}
 
 	if g.stream != nil {
-		if _, err := g.stream.CloseAndRecv(); err != nil {
+		g.closing.Store(true)
+
+		// The watcher goroutine is the only caller of RecvMsg, so we can't use CloseAndRecv.
+		if err := util.HalfClose(g.stream); err != nil {
+			level.Warn(g.logger).Log("msg", "error closing the sending side of the query-frontend stream", "err", err)
+		}
+
+		if err := g.waitForRecvResult(); err != nil {
 			if grpcutil.IsCanceled(err) {
 				level.Debug(g.logger).Log("msg", "error closing query-frontend stream because the request was canceled", "err", err)
 			} else {

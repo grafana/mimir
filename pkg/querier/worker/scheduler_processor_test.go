@@ -24,6 +24,7 @@ import (
 	"github.com/grafana/dskit/grpcclient"
 	"github.com/grafana/dskit/httpgrpc"
 	"github.com/grafana/dskit/ring/client"
+	"github.com/grafana/dskit/user"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -1040,6 +1041,7 @@ type frontendForQuerierMockServer struct {
 	queryResultStreamMetadataCalls atomic.Int64
 	queryResultStreamBodyCalls     atomic.Int64
 	queryResultStreamReturned      atomic.Int64
+	closeStreamAfterFirstMessage   bool
 
 	responses map[uint64]*queryResult
 }
@@ -1101,9 +1103,13 @@ func (f *frontendForQuerierMockServer) QueryResultStream(s frontendv2pb.Frontend
 		default:
 			return fmt.Errorf("unexpected request type %T", data)
 		}
+
+		if f.closeStreamAfterFirstMessage {
+			return s.SendAndClose(&frontendv2pb.QueryResultResponse{})
+		}
 	}
 
-	return nil
+	return s.SendAndClose(&frontendv2pb.QueryResultResponse{})
 }
 
 type mockFrontendResponseStreamer struct {
@@ -1357,6 +1363,26 @@ func TestGrpcStreamWriter_SubsequentSendFails_SendingSubsequentErrorMessage(t *t
 	require.True(t, pool.streamClosed, "stream should have been closed")
 }
 
+func TestGrpcStreamWriter_SubsequentSendFailsAfterFrontendClosesStream(t *testing.T) {
+	const queryID = uint64(1234)
+	const frontendAddress = "the-query-frontend:1234"
+
+	pool := &mockFrontendClientPool{frontendClosedStream: make(chan struct{})}
+	writer := newGrpcStreamWriter(queryID, frontendAddress, pool, log.NewNopLogger())
+	ctx := t.Context()
+
+	msg1 := createTestStreamingMessage("first message")
+	require.NoError(t, writer.Write(ctx, msg1))
+
+	pool.nextSendCallsShouldCloseStream++
+	msg2 := createTestStreamingMessage("second message")
+	require.ErrorIs(t, writer.Write(ctx, msg2), errFrontendClosedResponseStream)
+
+	writer.Close(ctx)
+	require.Equal(t, []*frontendv2pb.QueryResultStreamRequest{msg1}, pool.sentMessages, "should only have sent the first message")
+	require.True(t, pool.streamClosed, "stream should have been closed")
+}
+
 func TestGrpcStreamWriter_ClosedWithNoMessagesSent_HappyPath(t *testing.T) {
 	const queryID = uint64(1234)
 	const frontendAddress = "the-query-frontend:1234"
@@ -1443,6 +1469,50 @@ func TestGrpcStreamWriter_CancelledRequestContext(t *testing.T) {
 	require.True(t, pool.streamClosed, "stream should have been closed")
 }
 
+func TestSchedulerProcessor_RunProtobufRequest_FrontendClosesResponseStream(t *testing.T) {
+	sp, _, _, protobufHandler, frontend := prepareSchedulerProcessor(t, true)
+	frontend.closeStreamAfterFirstMessage = true
+
+	var cause, writeErr error
+	protobufHandler.On("HandleProtobuf", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		ctx := args.Get(0).(context.Context)
+		stream := args.Get(3).(frontendv2pb.QueryResultStream)
+
+		require.NoError(t, stream.Write(ctx, createTestStreamingMessage("first message")))
+
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+			require.Fail(t, "context should have been cancelled after the query-frontend closed the response stream")
+		}
+
+		cause = context.Cause(ctx)
+		writeErr = stream.Write(ctx, createTestStreamingMessage("second message"))
+	})
+
+	sp.runProtobufRequest(user.InjectOrgID(context.Background(), "test"), log.NewNopLogger(), 1, frontend.addr, &schedulerpb.ProtobufRequest{})
+
+	require.ErrorIs(t, cause, errFrontendClosedResponseStream)
+	require.ErrorIs(t, writeErr, errFrontendClosedResponseStream)
+}
+
+func TestSchedulerProcessor_RunProtobufRequest_NormalEndOfResponseStream(t *testing.T) {
+	sp, _, _, protobufHandler, frontend := prepareSchedulerProcessor(t, true)
+
+	var handlerCtx context.Context
+	protobufHandler.On("HandleProtobuf", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		handlerCtx = args.Get(0).(context.Context)
+		stream := args.Get(3).(frontendv2pb.QueryResultStream)
+
+		require.NoError(t, stream.Write(handlerCtx, createTestStreamingMessage("first message")))
+		require.NoError(t, stream.Write(handlerCtx, createTestStreamingMessage("second message")))
+	})
+
+	sp.runProtobufRequest(user.InjectOrgID(context.Background(), "test"), log.NewNopLogger(), 1, frontend.addr, &schedulerpb.ProtobufRequest{})
+
+	require.NotErrorIs(t, context.Cause(handlerCtx), errFrontendClosedResponseStream)
+}
+
 func createTestStreamingMessage(msg string) *frontendv2pb.QueryResultStreamRequest {
 	return &frontendv2pb.QueryResultStreamRequest{
 		Data: &frontendv2pb.QueryResultStreamRequest_EvaluateQueryResponse{
@@ -1472,6 +1542,10 @@ type mockFrontendClientPool struct {
 	nextGetClientForCallsShouldFail      int // The remaining number of GetClientFor calls that should fail
 	nextQueryResultStreamCallsShouldFail int // The remaining number of QueryResultStream calls that should fail
 	nextSendCallsShouldFail              int // The remaining number of Send calls that should fail
+	nextSendCallsShouldCloseStream       int // The remaining number of Send calls that should close frontendClosedStream, then fail with io.EOF
+
+	// frontendClosedStream is closed when the query-frontend closes the stream, which makes RecvMsg return.
+	frontendClosedStream chan struct{}
 
 	retrievedClientCount int
 
@@ -1511,7 +1585,7 @@ func (m *mockFrontendClient) QueryResultStream(ctx context.Context, opts ...grpc
 		return nil, errors.New("calling QueryResultStream failed")
 	}
 
-	return &mockQueryResultStreamClient{ctx: ctx, pool: m.pool}, nil
+	return &mockQueryResultStreamClient{ctx: ctx, pool: m.pool, closeSendCalled: make(chan struct{})}, nil
 }
 
 type mockQueryResultStreamClient struct {
@@ -1519,6 +1593,9 @@ type mockQueryResultStreamClient struct {
 
 	ctx  context.Context
 	pool *mockFrontendClientPool
+
+	closeSendOnce   sync.Once
+	closeSendCalled chan struct{}
 }
 
 func (m *mockQueryResultStreamClient) Send(request *frontendv2pb.QueryResultStreamRequest) error {
@@ -1531,11 +1608,35 @@ func (m *mockQueryResultStreamClient) Send(request *frontendv2pb.QueryResultStre
 		return errors.New("calling Send failed")
 	}
 
+	if m.pool.nextSendCallsShouldCloseStream > 0 {
+		m.pool.nextSendCallsShouldCloseStream--
+		close(m.pool.frontendClosedStream)
+		return io.EOF
+	}
+
 	m.pool.sentMessages = append(m.pool.sentMessages, request)
 	return nil
 }
 
-func (m *mockQueryResultStreamClient) CloseAndRecv() (*frontendv2pb.QueryResultResponse, error) {
+func (m *mockQueryResultStreamClient) CloseSend() error {
+	m.closeSend()
+	return nil
+}
+
+func (m *mockQueryResultStreamClient) closeSend() {
 	m.pool.streamClosed = true
-	return nil, nil
+	m.closeSendOnce.Do(func() { close(m.closeSendCalled) })
+}
+
+func (m *mockQueryResultStreamClient) RecvMsg(any) error {
+	select {
+	case <-m.closeSendCalled:
+	case <-m.pool.frontendClosedStream:
+	}
+	return nil
+}
+
+func (m *mockQueryResultStreamClient) CloseAndRecv() (*frontendv2pb.QueryResultResponse, error) {
+	m.closeSend()
+	return &frontendv2pb.QueryResultResponse{}, m.RecvMsg(nil)
 }
