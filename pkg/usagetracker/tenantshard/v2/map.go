@@ -250,7 +250,7 @@ func (m *Map) PutBatch(keys []uint64, value clock.Minutes, series, limit *atomic
 			}
 		}
 
-		// Stage 3: update timestamps in m.data for all primary-group hits (h &= h - 1 clears the lowest set bit).
+		// Stage 3: update timestamps in m.data for all primary-group hits.
 		//
 		// This must run before Stage 4 calls Put: existing hits never insert, change series counts, get rejected,
 		// or trigger a rehash, whereas a miss in Put can rehash the map, replacing m.index/m.keys/m.data and moving
@@ -260,8 +260,8 @@ func (m *Map) PutBatch(keys []uint64, value clock.Minutes, series, limit *atomic
 		// Duplicate keys inside chunk also preserve Put order: if the key was already in the map, every copy hits
 		// and writes the same want value; if it was absent, every copy misses hits and runs through Put in order
 		// in Stage 4, where the first copy inserts (or is rejected) and the rest find the inserted entry.
-		for h := hits; h != 0; h &= h - 1 {
-			w := bits.TrailingZeros32(h)
+		for h := hits; h != 0; {
+			w := nextHit(&h)
 			p, s := ps[w], slot[w]
 			if cur := ds[p][s]; cur != want && (track || value.GreaterThan(cur.clockMinutes())) {
 				ds[p][s] = want
@@ -299,6 +299,14 @@ func (m *Map) PutBatch(keys []uint64, value clock.Minutes, series, limit *atomic
 
 func wasHit(index int, hits uint32) bool {
 	return hits&(1<<index) != 0
+}
+
+// nextHit clears and returns the chunk index of the lowest set bit in hits.
+// Like nextMatch, it assumes *hits != 0.
+func nextHit(hits *uint32) int {
+	w := bits.TrailingZeros32(*hits)
+	*hits &= *hits - 1 // clear lowest set bit
+	return w
 }
 
 func (m *Map) insert(key uint64, pfx prefix, entry xorData, i uint32, matches bitset) {
