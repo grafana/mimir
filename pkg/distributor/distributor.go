@@ -1941,6 +1941,8 @@ func (d *Distributor) prePushSplitByReadCompartmentMiddleware(next PushFunc) Pus
 			return next(ctx, pushReq)
 		}
 
+		// The timestamps of a series determine its read compartment, so a series without any can't be routed.
+		// It has no samples, histograms or exemplars to write, so it's safe to drop.
 		removeSeriesWithoutTimestamps(req)
 
 		// The split and the grouping use the same routers, so that all the timestamps of a series are in the
