@@ -4238,6 +4238,7 @@ When looking at `msg="query stats"` consider the following attributes;
 - user_agent — the HTTP User-Agent header value
 - header_cache_control — the HTTP Cache-Control header value
 - `header_<name>` — the value of a request header that `-query-frontend.log-query-request-headers` lists. The name is the header name in lower case, with `-` replaced by `_`. Grafana sends `X-Dashboard-Uid`, `X-Dashboard-Title`, `X-Panel-Id`, and `X-Panel-Title` with dashboard queries. Log these headers to find the dashboard panel that sent a query.
+- `header_x_mimir_rejected_query_id` — the value of the `X-Mimir-Rejected-Query-ID` request header, when `-query-frontend.log-query-request-headers` lists it. A gateway sets this header when it retries a query after the query-frontend rejected the first attempt with an HTTP 429 and `X-Mimir-Retry-Target: zone`, so a line with this field belongs to a retry. The value is the `root_query_id` of the rejected attempt. The retry has its own `root_query_id`. Search the logs for the rejected ID to find the first attempt, and for the retry's own ID to find the retry's query-scheduler and querier logs.
 - status_code — the http response status code
 - response_time — total wall-clock time from request received to response sent
 - response_size_bytes — size of the HTTP response body

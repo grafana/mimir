@@ -78,7 +78,7 @@ func TestWriteError(t *testing.T) {
 		t.Run(test.err.Error(), func(t *testing.T) {
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest(http.MethodGet, "/", nil)
-			require.Equal(t, test.status, writeError(w, r, test.err, retryafter.Config{}))
+			require.Equal(t, test.status, writeError(w, r, test.err, retryafter.Config{}, false))
 			require.Equal(t, test.status, w.Result().StatusCode)
 		})
 	}
@@ -148,9 +148,245 @@ func TestWriteError_RetryAfterHeader(t *testing.T) {
 			r := httptest.NewRequest(http.MethodGet, "/", nil)
 			// The exact wait does not depend on the retry attempt.
 			r.Header.Set("Retry-Attempt", "3")
-			writeError(w, r, test.err, test.retryCfg)
+			writeError(w, r, test.err, test.retryCfg, false)
 
 			require.Equal(t, test.expectedRetryAfter, w.Result().Header.Get("Retry-After"))
+		})
+	}
+}
+
+func TestWriteError_RetryTargetHeader(t *testing.T) {
+	const rootQueryID = "5d2b1f0a-6a40-4c7e-9a64-1f2f0f0f0f0f"
+
+	retryCfg := retryafter.Config{Enabled: true, MinBackoff: 3 * time.Second, MaxBackoff: 3 * time.Second}
+	tooManyRequests := apierror.New(apierror.TypeTooManyRequests, "too many requests")
+	withTarget := tooManyRequests.WithRetryTarget(apierror.RetryTargetZone)
+	withHintAndTarget := tooManyRequests.WithRetryAfterFromConfig().WithRetryTarget(apierror.RetryTargetZone)
+
+	for _, test := range []struct {
+		name               string
+		err                error
+		retryCfg           retryafter.Config
+		retryTargetEnabled bool
+		noRootQueryID      bool
+		expectedTarget     string
+		expectedRejectedID string
+		expectedRetryAfter string
+		expectedStatusCode int
+	}{
+		{
+			name:               "429 with a target and the feature on sets both headers",
+			err:                withTarget,
+			retryTargetEnabled: true,
+			expectedTarget:     "zone",
+			expectedRejectedID: rootQueryID,
+			expectedStatusCode: http.StatusTooManyRequests,
+		},
+		{
+			name:               "429 with a target and the feature off sets no header",
+			err:                withTarget,
+			expectedStatusCode: http.StatusTooManyRequests,
+		},
+		{
+			name:               "429 from WithRetryAfter without a target sets no header",
+			err:                tooManyRequests.WithRetryAfter(time.Minute),
+			retryCfg:           retryCfg,
+			retryTargetEnabled: true,
+			expectedRetryAfter: "60",
+			expectedStatusCode: http.StatusTooManyRequests,
+		},
+		{
+			name:               "wrapped 429 with a target sets both headers",
+			err:                errors.Wrap(withTarget, "an error occurred"),
+			retryTargetEnabled: true,
+			expectedTarget:     "zone",
+			expectedRejectedID: rootQueryID,
+			expectedStatusCode: http.StatusTooManyRequests,
+		},
+		{
+			name:               "context.Canceled that wraps an error with a target sets no header",
+			err:                fmt.Errorf("%w: %w", context.Canceled, withTarget),
+			retryTargetEnabled: true,
+			expectedStatusCode: StatusClientClosedRequest,
+		},
+		{
+			name:               "context.DeadlineExceeded that wraps an error with a target sets no header",
+			err:                fmt.Errorf("%w: %w", context.DeadlineExceeded, withTarget),
+			retryTargetEnabled: true,
+			expectedStatusCode: http.StatusGatewayTimeout,
+		},
+		{
+			name:               "target and Retry-After both on, both are set",
+			err:                withHintAndTarget,
+			retryCfg:           retryCfg,
+			retryTargetEnabled: true,
+			expectedTarget:     "zone",
+			expectedRejectedID: rootQueryID,
+			expectedRetryAfter: "3",
+			expectedStatusCode: http.StatusTooManyRequests,
+		},
+		{
+			name:               "only Retry-After on, the target headers are omitted",
+			err:                withHintAndTarget,
+			retryCfg:           retryCfg,
+			expectedRetryAfter: "3",
+			expectedStatusCode: http.StatusTooManyRequests,
+		},
+		{
+			name:               "only the target on, Retry-After is omitted",
+			err:                withHintAndTarget,
+			retryTargetEnabled: true,
+			expectedTarget:     "zone",
+			expectedRejectedID: rootQueryID,
+			expectedStatusCode: http.StatusTooManyRequests,
+		},
+		{
+			name:               "a context without a root query ID omits the ID header",
+			err:                withTarget,
+			retryTargetEnabled: true,
+			noRootQueryID:      true,
+			expectedTarget:     "zone",
+			expectedStatusCode: http.StatusTooManyRequests,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			if !test.noRootQueryID {
+				r = r.WithContext(rootqueryid.ContextWithID(r.Context(), rootQueryID))
+			}
+
+			status := writeError(w, r, test.err, test.retryCfg, test.retryTargetEnabled)
+
+			require.Equal(t, test.expectedStatusCode, status)
+			header := w.Result().Header
+			require.Equal(t, test.expectedStatusCode, w.Result().StatusCode)
+			require.Equal(t, test.expectedTarget, header.Get(retryTargetHeaderName))
+			require.Equal(t, test.expectedRejectedID, header.Get(rejectedQueryIDHeaderName))
+			require.Equal(t, test.expectedRetryAfter, header.Get("Retry-After"))
+		})
+	}
+}
+
+func TestHandler_RetryTargetHeader(t *testing.T) {
+	const previousID = "previous-id"
+
+	jsonTooManyRequests := func() *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"status":"error","errorType":"too_many_requests","error":"limit reached"}`)),
+		}
+	}
+	rawTooManyRequests := func() *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Body:       io.NopCloser(strings.NewReader("too many outstanding requests")),
+		}
+	}
+
+	for _, tt := range []struct {
+		name               string
+		retryTargetEnabled bool
+		downstreamResponse func() *http.Response
+		downstreamErr      error
+		expectedStatusCode int
+		expectHeaders      bool
+		expectedRetryAfter string
+		expectedBody       string
+	}{
+		{
+			name:               "APIError with a target",
+			retryTargetEnabled: true,
+			downstreamErr:      apierror.New(apierror.TypeTooManyRequests, "too many requests").WithRetryAfterFromConfig().WithRetryTarget(apierror.RetryTargetZone),
+			expectedStatusCode: http.StatusTooManyRequests,
+			expectHeaders:      true,
+			expectedRetryAfter: "3",
+		},
+		{
+			name:               "raw 429 with no Content-Type",
+			retryTargetEnabled: true,
+			downstreamResponse: rawTooManyRequests,
+			expectedStatusCode: http.StatusTooManyRequests,
+			expectHeaders:      true,
+			expectedRetryAfter: "3",
+			expectedBody:       "too many outstanding requests",
+		},
+		{
+			name:               "APIError with a target and the flag off",
+			downstreamErr:      apierror.New(apierror.TypeTooManyRequests, "too many requests").WithRetryTarget(apierror.RetryTargetZone),
+			expectedStatusCode: http.StatusTooManyRequests,
+		},
+		{
+			name:               "raw 429 with no Content-Type and the flag off",
+			downstreamResponse: rawTooManyRequests,
+			expectedStatusCode: http.StatusTooManyRequests,
+			expectedRetryAfter: "3",
+			expectedBody:       "too many outstanding requests",
+		},
+		{
+			name:               "raw JSON 429",
+			retryTargetEnabled: true,
+			downstreamResponse: jsonTooManyRequests,
+			expectedStatusCode: http.StatusTooManyRequests,
+			expectedBody:       `{"status":"error","errorType":"too_many_requests","error":"limit reached"}`,
+		},
+		{
+			name:               "raw 503 with no Content-Type",
+			retryTargetEnabled: true,
+			downstreamResponse: func() *http.Response {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("unavailable"))}
+			},
+			expectedStatusCode: http.StatusServiceUnavailable,
+			expectedBody:       "unavailable",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			roundTripper := roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				if tt.downstreamResponse != nil {
+					return tt.downstreamResponse(), nil
+				}
+				return nil, tt.downstreamErr
+			})
+
+			logger := &testLogger{}
+			handler := NewHandler(HandlerConfig{
+				QueryStatsEnabled:        true,
+				RetryTargetHeaderEnabled: tt.retryTargetEnabled,
+				RetryAfterHeader:         retryafter.Config{Enabled: true, MinBackoff: 3 * time.Second, MaxBackoff: 3 * time.Second},
+				LogQueryRequestHeaders:   flagext.StringSliceCSV{rejectedQueryIDHeaderName},
+			}, roundTripper, logger, prometheus.NewPedanticRegistry())
+
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/query?query=some_metric&time=42", nil)
+			req.Header.Set(rejectedQueryIDHeaderName, previousID)
+			req = req.WithContext(user.InjectOrgID(req.Context(), "12345"))
+			resp := httptest.NewRecorder()
+
+			handler.ServeHTTP(resp, req)
+
+			require.Equal(t, tt.expectedStatusCode, resp.Code)
+			// The feature never changes the Retry-After value or the body.
+			require.Equal(t, tt.expectedRetryAfter, resp.Header().Get("Retry-After"))
+			if tt.expectedBody != "" {
+				require.Equal(t, tt.expectedBody, resp.Body.String())
+			}
+			require.Len(t, logger.logMessages, 1)
+			msg := logger.logMessages[0]
+			require.Equal(t, "query stats", msg["msg"])
+
+			// The incoming ID is only logged. It never becomes this attempt's ID.
+			require.Equal(t, previousID, msg["header_x_mimir_rejected_query_id"])
+			require.NotEmpty(t, msg["root_query_id"])
+			require.NotEqual(t, previousID, msg["root_query_id"])
+
+			headers := resp.Result().Header
+			if tt.expectHeaders {
+				require.Equal(t, "zone", headers.Get(retryTargetHeaderName))
+				require.Equal(t, msg["root_query_id"], headers.Get(rejectedQueryIDHeaderName))
+			} else {
+				require.NotContains(t, headers, retryTargetHeaderName)
+				require.NotContains(t, headers, http.CanonicalHeaderKey(rejectedQueryIDHeaderName))
+			}
 		})
 	}
 }

@@ -308,6 +308,7 @@ The following features are currently experimental:
   - Process memory snapshots in query stats logs and histograms: `-query-frontend.query-stats-memory-tracking-enabled`
   - Peak in-flight request count and age metrics: `-query-frontend.max-inflight-metrics-enabled`
   - Including a `Retry-After` header on HTTP 429 responses: all flags beginning with `-query-frontend.retry-after-header`
+  - Including `X-Mimir-Retry-Target` and `X-Mimir-Rejected-Query-ID` headers on HTTP 429 responses: `-query-frontend.retry-target-header.enabled`
   - Queue reservation for the remote execution sub-requests of a query evaluation: `-query-frontend.queue-reservation-enabled`
   - Separate query-scheduler queue for strong read consistency requests: `-query-frontend.strong-read-consistency-queue-enabled`
 - Query-scheduler
