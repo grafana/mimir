@@ -694,7 +694,7 @@ func TestGroupedVectorVectorBinaryOperation_HintsPassedToManySide(t *testing.T) 
 		card           parser.VectorMatchCardinality
 		matchingLabels []string // VectorMatching.MatchingLabels: labels the sides join on (with On).
 		on             bool     // VectorMatching.On: "on(...)" (true) vs "ignoring(...)"/default (false).
-		includeLabels  []string // VectorMatching.Include: extra labels sourced from the many side.
+		includeLabels  []string // VectorMatching.Include: extra labels copied from the one side.
 		leftSeries     []labels.Labels
 		rightSeries    []labels.Labels
 		hints          *Hints
@@ -777,88 +777,80 @@ func TestGroupedVectorVectorBinaryOperation_HintsPassedToManySide(t *testing.T) 
 			expectedRightMatchers: nil,
 		},
 
-		// The following cases cover a bug where outer matchers for VectorMatching.Include
-		// labels (which come from the many side) were incorrectly forwarded to the one side,
-		// and were discarded instead of being passed to the many side when hints were set.
+		// Outer matchers for VectorMatching.Include labels must not reach the many side:
+		// group_left and group_right copy these labels from the one side, so the many side
+		// series can have other values for them, or not have them.
 
-		"group_left with hints and include-label outer matchers: include-label matchers stripped from one side and merged onto many side": {
+		"group_left with hints and include-label outer matchers: include-label matchers go to neither side": {
 			card:           parser.CardManyToOne,
 			matchingLabels: []string{"env"},
 			on:             true,
-			includeLabels:  []string{"region"}, // region comes from the many (left) side
+			includeLabels:  []string{"region"}, // region is copied from the one (right) side
 			leftSeries: []labels.Labels{
-				labels.FromStrings("env", "prod", "region", "us"),
-				labels.FromStrings("env", "prod", "region", "eu"),
+				labels.FromStrings("env", "prod", "pod", "1"),
+				labels.FromStrings("env", "prod", "pod", "2"),
 			},
 			rightSeries: []labels.Labels{
-				labels.FromStrings("env", "prod"),
+				labels.FromStrings("env", "prod", "region", "us"),
 			},
 			hints: &Hints{Include: []string{"env"}},
 			outerMatchers: types.Matchers{
 				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
 				{Type: labels.MatchEqual, Name: "region", Value: "us"},
 			},
-			// one side (right) must not receive the region matcher: region comes from many side
+			expectedLeftMatchers: types.Matchers{
+				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
+			},
 			expectedRightMatchers: types.Matchers{
 				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
 			},
-			// many side (left) gets hint-built env matcher merged with the region matcher
-			expectedLeftMatchers: types.Matchers{
-				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
-				{Type: labels.MatchEqual, Name: "region", Value: "us"},
-			},
 		},
-		"group_right with hints and include-label outer matchers: include-label matchers stripped from one side and merged onto many side": {
+		"group_right with hints and include-label outer matchers: include-label matchers go to neither side": {
 			card:           parser.CardOneToMany,
 			matchingLabels: []string{"env"},
 			on:             true,
-			includeLabels:  []string{"region"}, // region comes from the many (right) side
+			includeLabels:  []string{"region"}, // region is copied from the one (left) side
 			leftSeries: []labels.Labels{
-				labels.FromStrings("env", "prod"),
+				labels.FromStrings("env", "prod", "region", "us"),
 			},
 			rightSeries: []labels.Labels{
-				labels.FromStrings("env", "prod", "region", "us"),
-				labels.FromStrings("env", "prod", "region", "eu"),
+				labels.FromStrings("env", "prod", "pod", "1"),
+				labels.FromStrings("env", "prod", "pod", "2"),
 			},
 			hints: &Hints{Include: []string{"env"}},
 			outerMatchers: types.Matchers{
 				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
 				{Type: labels.MatchEqual, Name: "region", Value: "us"},
 			},
-			// one side (left) must not receive the region matcher: region comes from many side
 			expectedLeftMatchers: types.Matchers{
 				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
 			},
-			// many side (right) gets hint-built env matcher merged with the region matcher
 			expectedRightMatchers: types.Matchers{
 				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
-				{Type: labels.MatchEqual, Name: "region", Value: "us"},
 			},
 		},
-		"group_left without hints and include-label outer matchers: include-label matchers still stripped from one side": {
+		"group_left without hints and include-label outer matchers: include-label matchers go to neither side": {
 			card:           parser.CardManyToOne,
 			matchingLabels: []string{"env"},
 			on:             true,
-			includeLabels:  []string{"region"},
+			includeLabels:  []string{"region"}, // region is copied from the one (right) side
 			leftSeries: []labels.Labels{
-				labels.FromStrings("env", "prod", "region", "us"),
+				labels.FromStrings("env", "prod", "pod", "1"),
+				labels.FromStrings("env", "prod", "pod", "2"),
 			},
 			rightSeries: []labels.Labels{
-				labels.FromStrings("env", "prod"),
+				labels.FromStrings("env", "prod", "region", "us"),
 			},
 			hints: nil,
 			outerMatchers: types.Matchers{
 				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
 				{Type: labels.MatchEqual, Name: "region", Value: "us"},
 			},
-			// one side (right) must not receive the region matcher
-			expectedRightMatchers: types.Matchers{
-				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
-			},
-			// many side (left) gets all outer matchers unchanged
 			expectedLeftMatchers: types.Matchers{
 				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
-				{Type: labels.MatchEqual, Name: "region", Value: "us"},
+			},
+			expectedRightMatchers: types.Matchers{
+				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
 			},
 		},
 
@@ -1041,9 +1033,9 @@ func TestGroupedVectorVectorBinaryOperation_PassesWithoutDerivedMatchersToManySi
 				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
 			},
 		},
-		"group_left with exclude hints and non-empty Include: Include label from many side does not appear in exclude-derived matchers": {
-			// region is a VectorMatching.Include label: it comes from the many (left) side, not the one (right) side.
-			// buildMatchersForWithout runs on the one-side metadata, which does not carry "region",
+		"group_left with exclude hints and non-empty Include: Include label that only the many side has does not appear in exclude-derived matchers": {
+			// region is a VectorMatching.Include label, but only the many (left) side has it here.
+			// buildMatchersForIgnoring runs on the one-side metadata, which does not carry "region",
 			// so "region" must not appear in the generated matchers even though the many side has it.
 			card:           parser.CardManyToOne,
 			vectorMatching: parser.VectorMatching{Card: parser.CardManyToOne, On: false, MatchingLabels: []string{}, Include: []string{"region"}},
@@ -1097,23 +1089,6 @@ func TestGroupedVectorVectorBinaryOperation_PassesWithoutDerivedMatchersToManySi
 			expectedRightMatchers: types.Matchers{
 				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
 				{Type: labels.MatchRegexp, Name: "region", Value: "|us-east"},
-			},
-		},
-		"group_left with exclude hints and include-label outer matchers: include-label matchers merged onto many side with exclude-derived matchers": {
-			card:           parser.CardManyToOne,
-			vectorMatching: parser.VectorMatching{Card: parser.CardManyToOne, On: false, MatchingLabels: []string{}, Include: []string{"region"}},
-			hints:          &Hints{Exclude: []string{}},
-			leftSeries: []labels.Labels{
-				labels.FromStrings("env", "prod", "region", "us"),
-				labels.FromStrings("env", "prod", "region", "eu"),
-			},
-			rightSeries: []labels.Labels{
-				labels.FromStrings("env", "prod"), // one side: does NOT carry "region"
-			},
-			expectedRightMatchers: nil,
-			// many side gets exclude-derived env matcher from one-side metadata merged with include-label outer matchers
-			expectedLeftMatchers: types.Matchers{
-				{Type: labels.MatchRegexp, Name: "env", Value: "prod"},
 			},
 		},
 		"group_left nil hints (!On): left (many) side receives nil matchers (no fallback)": {
@@ -1266,33 +1241,33 @@ func TestGroupedVectorVectorBinaryOperation_ManySideMatchersWhenHintsProduceNoMa
 		require.Nil(t, left.MatchersProvided, "parent matchers should be dropped from many side when hints are set but produce no matchers")
 	})
 
-	t.Run("include-label parent matchers are still forwarded to many side", func(t *testing.T) {
+	t.Run("include-label parent matchers are dropped", func(t *testing.T) {
 		// When hints are non-nil but BuildMatchers returns nil, parent matchers for
-		// included labels (from group_left/group_right) should still be forwarded to
-		// the many side, since those labels belong to the many side.
+		// included labels (from group_left/group_right) must not be forwarded to the many
+		// side, since those labels are copied from the one side.
 		memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
 
 		// group_left(region): right is "one" side, left is "many" side.
-		// "region" is an include label that comes from the many (left) side.
+		// "region" is an include label that is copied from the one (right) side.
 		// The right (one) side must carry the "cluster" label so that the
 		// parent matcher cluster=us-east does not filter it out (absent
 		// labels are treated as "" by TestOperator.matches, matching real
 		// TSDB behavior).
 		rightSeries := []labels.Labels{
-			labels.FromStrings("cluster", "us-east", "env", "prod"),
+			labels.FromStrings("cluster", "us-east", "env", "prod", "region", "us-east"),
 		}
 		leftSeries := []labels.Labels{
-			labels.FromStrings("env", "prod", "region", "us-east"),
+			labels.FromStrings("env", "prod", "pod", "1"),
 		}
 
 		left := &operators.TestOperator{Series: leftSeries, Data: make([]types.InstantVectorSeriesData, len(leftSeries)), MemoryConsumptionTracker: memoryConsumptionTracker}
 		right := &operators.TestOperator{Series: rightSeries, Data: make([]types.InstantVectorSeriesData, len(rightSeries)), MemoryConsumptionTracker: memoryConsumptionTracker}
 
 		// Exclude hints that exclude all one-side labels: BuildMatchers will return nil.
-		// Both "env" and "cluster" must be excluded so that BuildMatchers produces no
-		// matchers from the one-side metadata (the right side carries both labels).
-		hints := &Hints{Exclude: []string{"cluster", "env"}}
-		vectorMatching := parser.VectorMatching{Card: parser.CardManyToOne, On: false, MatchingLabels: []string{"env"}, Include: []string{"region"}}
+		// "env", "cluster" and "region" must be excluded so that BuildMatchers produces no
+		// matchers from the one-side metadata (the right side carries all of them).
+		hints := &Hints{Exclude: []string{"cluster", "env", "region"}}
+		vectorMatching := parser.VectorMatching{Card: parser.CardManyToOne, On: false, MatchingLabels: []string{"cluster", "env", "region"}, Include: []string{"region"}}
 
 		o, err := NewGroupedVectorVectorBinaryOperation(
 			left,
@@ -1317,15 +1292,9 @@ func TestGroupedVectorVectorBinaryOperation_ManySideMatchersWhenHintsProduceNoMa
 		_, err = o.SeriesMetadata(ctx, parentMatchers)
 		require.NoError(t, err)
 
-		// The many (left) side should only receive the include-label matcher ("region"),
-		// not the non-include-label matcher ("cluster").
-		expectedManySideMatchers := types.Matchers{
-			{Type: labels.MatchEqual, Name: "region", Value: "us-east"},
-		}
-		require.Equal(t, expectedManySideMatchers, left.MatchersProvided, "many side should receive only include-label matchers when hints produce no matchers")
+		require.Nil(t, left.MatchersProvided, "many side should not receive any parent matchers when hints produce no matchers")
 
-		// The one (right) side should receive only the non-include-label matcher ("cluster"),
-		// since "region" belongs to the many side.
+		// The one (right) side should receive only the non-include-label matcher ("cluster").
 		expectedOneSideMatchers := types.Matchers{
 			{Type: labels.MatchEqual, Name: "cluster", Value: "us-east"},
 		}
