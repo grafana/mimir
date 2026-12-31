@@ -26,10 +26,6 @@ type Config struct {
 	Enabled    bool          `yaml:"enabled" category:"advanced"`
 	MinBackoff time.Duration `yaml:"min_backoff" category:"advanced"`
 	MaxBackoff time.Duration `yaml:"max_backoff" category:"advanced"`
-
-	// RetryTargetHeaderEnabled makes the query-frontend send the X-Mimir-Retry-Target and X-Mimir-Rejected-Query-ID headers on a 429 response.
-	// Only the query-frontend registers its flag. The distributor ignores it, and a YAML option would also show up in the distributor config.
-	RetryTargetHeaderEnabled bool `yaml:"-"`
 }
 
 const backoffDesc = "Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP header."
@@ -39,11 +35,6 @@ func (cfg *Config) RegisterFlagsWithPrefix(prefix string, f *flag.FlagSet, defau
 	f.BoolVar(&cfg.Enabled, prefix+"enabled", defaultEnabled, "Enables inclusion of the Retry-After header in the response: true includes it for client retry guidance, false omits it.")
 	f.DurationVar(&cfg.MinBackoff, prefix+"min-backoff", 6*time.Second, fmt.Sprintf("Minimum duration of the Retry-After HTTP header in responses to %s. Must be a whole number of seconds, greater than or equal to 1s, and less than or equal to -%smax-backoff. %s", retryableResponsesDesc, prefix, backoffDesc))
 	f.DurationVar(&cfg.MaxBackoff, prefix+"max-backoff", 96*time.Second, fmt.Sprintf("Maximum duration of the Retry-After HTTP header in responses to %s. Must be a whole number of seconds, greater than or equal to 1s, and greater than or equal to -%smin-backoff. %s", retryableResponsesDesc, prefix, backoffDesc))
-}
-
-// RegisterRetryTargetHeaderFlag registers the flag that sets RetryTargetHeaderEnabled.
-func (cfg *Config) RegisterRetryTargetHeaderFlag(name string, f *flag.FlagSet) {
-	f.BoolVar(&cfg.RetryTargetHeaderEnabled, name, false, "Include the X-Mimir-Retry-Target and X-Mimir-Rejected-Query-ID headers on HTTP 429 responses when the tenant's query-scheduler queue is full. A gateway can use them to retry the query in a different zone.")
 }
 
 // Validate validates the config.

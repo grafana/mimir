@@ -81,9 +81,6 @@ var categoryOverrides = map[string]Category{
 	"query-frontend.retry-after-header.enabled":     Experimental,
 	"query-frontend.retry-after-header.min-backoff": Experimental,
 	"query-frontend.retry-after-header.max-backoff": Experimental,
-
-	// Defined in pkg/util/retryafter.Config with no YAML name, so it has no struct tag for the category.
-	"query-frontend.retry-target-header.enabled": Experimental,
 }
 
 func AddCategoryOverrides(o map[string]Category) {

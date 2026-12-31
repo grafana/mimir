@@ -78,7 +78,7 @@ func TestWriteError(t *testing.T) {
 		t.Run(test.err.Error(), func(t *testing.T) {
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest(http.MethodGet, "/", nil)
-			require.Equal(t, test.status, writeError(w, r, test.err, retryafter.Config{}))
+			require.Equal(t, test.status, writeError(w, r, test.err, retryafter.Config{}, false))
 			require.Equal(t, test.status, w.Result().StatusCode)
 		})
 	}
@@ -148,16 +148,11 @@ func TestWriteError_RetryAfterHeader(t *testing.T) {
 			r := httptest.NewRequest(http.MethodGet, "/", nil)
 			// The exact wait does not depend on the retry attempt.
 			r.Header.Set("Retry-Attempt", "3")
-			writeError(w, r, test.err, test.retryCfg)
+			writeError(w, r, test.err, test.retryCfg, false)
 
 			require.Equal(t, test.expectedRetryAfter, w.Result().Header.Get("Retry-After"))
 		})
 	}
-}
-
-func withRetryTarget(cfg retryafter.Config, enabled bool) retryafter.Config {
-	cfg.RetryTargetHeaderEnabled = enabled
-	return cfg
 }
 
 func TestWriteError_RetryTargetHeader(t *testing.T) {
@@ -261,7 +256,7 @@ func TestWriteError_RetryTargetHeader(t *testing.T) {
 				r = r.WithContext(rootqueryid.ContextWithID(r.Context(), rootQueryID))
 			}
 
-			status := writeError(w, r, test.err, withRetryTarget(test.retryCfg, test.retryTargetEnabled))
+			status := writeError(w, r, test.err, test.retryCfg, test.retryTargetEnabled)
 
 			require.Equal(t, test.expectedStatusCode, status)
 			header := w.Result().Header
@@ -356,9 +351,10 @@ func TestHandler_RetryTargetHeader(t *testing.T) {
 
 			logger := &testLogger{}
 			handler := NewHandler(HandlerConfig{
-				QueryStatsEnabled:      true,
-				RetryAfterHeader:       retryafter.Config{Enabled: true, MinBackoff: 3 * time.Second, MaxBackoff: 3 * time.Second, RetryTargetHeaderEnabled: tt.retryTargetEnabled},
-				LogQueryRequestHeaders: flagext.StringSliceCSV{rejectedQueryIDHeaderName},
+				QueryStatsEnabled:        true,
+				RetryTargetHeaderEnabled: tt.retryTargetEnabled,
+				RetryAfterHeader:         retryafter.Config{Enabled: true, MinBackoff: 3 * time.Second, MaxBackoff: 3 * time.Second},
+				LogQueryRequestHeaders:   flagext.StringSliceCSV{rejectedQueryIDHeaderName},
 			}, roundTripper, logger, prometheus.NewPedanticRegistry())
 
 			req := httptest.NewRequest(http.MethodGet, "/api/v1/query?query=some_metric&time=42", nil)
