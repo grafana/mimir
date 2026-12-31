@@ -117,7 +117,9 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		for _, e := range series.Exemplars {
 			addCompartmentAt(e.TimestampMs, false)
 		}
-		// Neighbouring compartment epochs can route the series to the same read compartment.
+		// The series has timestamps in more than one compartment epoch, but all these epochs can route it to
+		// the same read compartment, because a migration moves only some of the series. Then there is nothing
+		// to split.
 		if len(readCompartments) <= 1 {
 			continue
 		}
