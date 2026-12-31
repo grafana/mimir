@@ -84,7 +84,7 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 // splitSeries splits series into one part for each read compartment that its samples, histograms and
 // exemplars belong to. The original series is one of the parts. splitSeries appends the additional parts to
 // additionalParts, and returns it. It appends nothing and does not change series when all the items belong
-// to one read compartment. series must have at least one sample, histogram or exemplar.
+// to one read compartment. series must have timestamps in more than one compartment epoch.
 // The original series keeps its created timestamp and the items of the read compartment that uses the
 // created timestamp, see firstTimestampAfterCreated. For each other read compartment, a copy of the
 // series without the created timestamp and the start timestamps gets the items of that read compartment.
