@@ -101,21 +101,21 @@ func splitSeries(routers *compartments.EpochRouters, userID string, series *mimi
 		return lastCompartment
 	}
 
-	// seriesCompartment is the read compartment of the original series, which keeps the created
-	// timestamp. It is the read compartment of the earliest sample or histogram that is not older than
-	// the created timestamp.
+	// createdTimestampCompartment is the only read compartment that gets the created timestamp. It is the
+	// read compartment of the earliest sample or histogram that is not older than the created timestamp.
+	// The original series keeps the items of this read compartment.
 	var (
-		readCompartments  []int
-		minT              = int64(math.MaxInt64)
-		seriesCompartment = -1
+		readCompartments            []int
+		minT                        = int64(math.MaxInt64)
+		createdTimestampCompartment = -1
 	)
 	// addCompartmentAt adds the read compartment of the timestamp t to readCompartments, if it is not
 	// there yet. It also keeps the read compartment of the earliest timestamp for which
-	// canKeepCreatedTimestamp is true in seriesCompartment.
+	// canKeepCreatedTimestamp is true in createdTimestampCompartment.
 	addCompartmentAt := func(t int64, canKeepCreatedTimestamp bool) {
 		c := compartmentAt(t)
 		if canKeepCreatedTimestamp && t < minT {
-			minT, seriesCompartment = t, c
+			minT, createdTimestampCompartment = t, c
 		}
 		if !slices.Contains(readCompartments, c) {
 			readCompartments = append(readCompartments, c)
@@ -138,8 +138,8 @@ func splitSeries(routers *compartments.EpochRouters, userID string, series *mimi
 		return nil
 	}
 	// No sample or histogram can use the created timestamp, so it does not matter which part keeps it.
-	if seriesCompartment < 0 {
-		seriesCompartment = readCompartments[0]
+	if createdTimestampCompartment < 0 {
+		createdTimestampCompartment = readCompartments[0]
 	}
 
 	// For each other read compartment, make a copy of the series with only the items of that read
@@ -147,7 +147,7 @@ func splitSeries(routers *compartments.EpochRouters, userID string, series *mimi
 	// only one read compartment gets them. The start timestamp of a sample or histogram is usually the
 	// created timestamp of the series.
 	for _, c := range readCompartments {
-		if c == seriesCompartment {
+		if c == createdTimestampCompartment {
 			continue
 		}
 		part := mimirpb.DeepCopyTimeseries(mimirpb.PreallocTimeseries{}, *series, true, true)
@@ -161,9 +161,9 @@ func splitSeries(routers *compartments.EpochRouters, userID string, series *mimi
 		}
 		additionalParts = append(additionalParts, part)
 	}
-	// Keep only the items of seriesCompartment in the original series.
+	// Keep only the items of createdTimestampCompartment in the original series.
 	// The removed items make the cached wire bytes of the original series incorrect, so clear them.
-	keepItemsOfReadCompartment(series.TimeSeries, seriesCompartment, compartmentAt)
+	keepItemsOfReadCompartment(series.TimeSeries, createdTimestampCompartment, compartmentAt)
 	series.SamplesUpdated()
 	series.HistogramsUpdated()
 	return additionalParts
