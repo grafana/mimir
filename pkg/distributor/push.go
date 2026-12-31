@@ -142,6 +142,7 @@ func handler(
 		isRW2, err := isRemoteWrite2(r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
 		supplier := func() (*mimirpb.WriteRequest, func(), int, error) {
 			var rb *util.RequestBuffers

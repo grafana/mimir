@@ -48,6 +48,7 @@
 * [BUGFIX] Usage-tracker: Fix the client's asynchronous batched tracking sometimes not sending a batch when it reaches the maximum batch size. If the flush worker wasn't waiting at that moment, the flush signal was dropped, and the batch was only sent at the next batch delay tick. #17049
 * [BUGFIX] Distributor: When the usage-tracker rejects all the series of a write request because of the active series limit, still write the metadata of the request instead of dropping it. #17898
 * [BUGFIX] Distributor: `cortex_distributor_received_bytes_total` now also counts write requests whose series are all rejected because of the active series limit, and write requests that fail because the call to the usage-tracker fails. Previously, a request was counted in full if only some of its series were rejected because of the active series limit, but not at all if all of them were rejected, although how clients batch series into requests is mostly arbitrary. Similarly, a request whose usage-tracker call failed was counted when the tenant was far enough from its limit for the call to be asynchronous, but not otherwise. #17898
+* [BUGFIX] Distributor: Stop ingesting remote write requests that are rejected with HTTP 400 because of an invalid `Content-Type` header, for example one with an unknown `proto` parameter. Previously the samples were stored even though the client received an error, so clients that ignore the error will now have that data rejected. #17992
 
 ### Mixin
 
