@@ -587,7 +587,9 @@ func (h *defaultHaTracker) checkReplica(ctx context.Context, userID, cluster, re
 	}
 
 	uh := h.forUser(userID)
-	err := uh.updateKVStore(ctx, cluster, replica, now, sampleTime, now.UnixMilli())
+	err := pushProcessingSlotFromContext(ctx).waitForNetwork(ctx, func() error {
+		return uh.updateKVStore(ctx, cluster, replica, now, sampleTime, now.UnixMilli())
+	})
 	if err != nil {
 		level.Error(h.logger).Log("msg", "failed to update KVStore - rejecting sample", "err", err)
 		return err

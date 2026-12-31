@@ -1620,7 +1620,7 @@ Usage of ./cmd/mimir/mimir:
   -distributor.otel-translation-strategy value
     	[experimental] Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. If specified, it determines whether metric suffixes are added, and implies UTF-8 name validation if it doesn't escape names; -distributor.otel-metric-suffixes-enabled is then ignored. Supported values: "", UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.
   -distributor.push-processing-limit.enabled
-    	[experimental] Limit how many write requests this distributor decodes and processes at the same time. The time spent writing to the backend doesn't count towards the limit. Requests over the limit wait for their turn before they're decoded. Only applies when ingest storage is enabled and is the only write backend.
+    	[experimental] Limit how many write requests this distributor decodes and processes at the same time. The time spent waiting for the network, such as when writing to the backend, doesn't count towards the limit. Requests over the limit wait for their turn before they're decoded. Only applies when ingest storage is enabled and is the only write backend.
   -distributor.push-processing-limit.max-concurrency int
     	[experimental] Maximum number of write requests that are decoded and processed at the same time. 0 to use GOMAXPROCS.
   -distributor.push-processing-limit.max-wait duration

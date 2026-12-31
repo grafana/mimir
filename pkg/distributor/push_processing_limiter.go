@@ -49,7 +49,7 @@ type PushProcessingLimitConfig struct {
 }
 
 func (cfg *PushProcessingLimitConfig) RegisterFlags(f *flag.FlagSet) {
-	f.BoolVar(&cfg.Enabled, pushProcessingLimitEnabledFlag, false, "Limit how many write requests this distributor decodes and processes at the same time. The time spent writing to the backend doesn't count towards the limit. Requests over the limit wait for their turn before they're decoded. Only applies when ingest storage is enabled and is the only write backend.")
+	f.BoolVar(&cfg.Enabled, pushProcessingLimitEnabledFlag, false, "Limit how many write requests this distributor decodes and processes at the same time. The time spent waiting for the network, such as when writing to the backend, doesn't count towards the limit. Requests over the limit wait for their turn before they're decoded. Only applies when ingest storage is enabled and is the only write backend.")
 	f.IntVar(&cfg.MaxConcurrency, pushProcessingMaxConcurrencyFlag, 0, "Maximum number of write requests that are decoded and processed at the same time. 0 to use GOMAXPROCS.")
 	f.DurationVar(&cfg.MaxWait, pushProcessingMaxWaitFlag, 2*time.Second, "How long a write request can wait for its turn to be processed before it's rejected with a retryable error.")
 }
@@ -70,6 +70,9 @@ type pushProcessingLimiter struct {
 	slots   chan struct{}
 	maxWait time.Duration
 
+	// resume passes a slot on to a request that has already been processed in part. See pushProcessingSlot.waitForNetwork.
+	resume chan struct{}
+
 	waiting      atomic.Int64
 	waitDuration prometheus.Histogram
 }
@@ -88,6 +91,7 @@ func newPushProcessingLimiter(cfg PushProcessingLimitConfig, reg prometheus.Regi
 	l := &pushProcessingLimiter{
 		slots:   make(chan struct{}, maxConcurrency),
 		maxWait: cfg.MaxWait,
+		resume:  make(chan struct{}),
 		waitDuration: promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
 			Name:                            "cortex_distributor_push_processing_wait_duration_seconds",
 			Help:                            "How long write requests waited for their turn to be processed, including the ones that were rejected.",
@@ -113,9 +117,9 @@ func newPushProcessingLimiter(cfg PushProcessingLimitConfig, reg prometheus.Regi
 	return l
 }
 
-// acquire waits until the request can be processed, in order of arrival. The returned function must be called when the
-// decoded data has been released. It's safe to call it more than once.
-func (l *pushProcessingLimiter) acquire(ctx context.Context) (release func(), _ error) {
+// acquire waits until the request can be processed, in order of arrival. The returned slot must be released when the
+// decoded data has been released.
+func (l *pushProcessingLimiter) acquire(ctx context.Context) (*pushProcessingSlot, error) {
 	// The client may have gone while the request was waiting for another limit.
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)
@@ -129,7 +133,7 @@ func (l *pushProcessingLimiter) acquire(ctx context.Context) (release func(), _ 
 			return nil, err
 		}
 	}
-	return sync.OnceFunc(func() { <-l.slots }), nil
+	return &pushProcessingSlot{limiter: l, held: true, processing: 1}, nil
 }
 
 func (l *pushProcessingLimiter) wait(ctx context.Context) error {
@@ -151,4 +155,105 @@ func (l *pushProcessingLimiter) wait(ctx context.Context) error {
 	case <-ctx.Done():
 		return context.Cause(ctx)
 	}
+}
+
+// pushProcessingSlot is what a request holds while it's processed. All methods can be called on nil, which is the slot
+// of a request that isn't limited.
+type pushProcessingSlot struct {
+	limiter *pushProcessingLimiter
+
+	mu   sync.Mutex
+	held bool
+	// processing is how many parts of the request are being processed. A request has more than one part when it's split
+	// by read compartment, and all the parts share its slot.
+	processing int
+}
+
+// pushProcessingSlotFromContext returns the slot of the request that ctx belongs to, or nil if it isn't limited.
+func pushProcessingSlotFromContext(ctx context.Context) *pushProcessingSlot {
+	if rs, ok := ctx.Value(requestStateKey).(*requestState); ok {
+		return rs.pushProcessingSlot
+	}
+	return nil
+}
+
+// release frees the slot. It's safe to call it more than once.
+func (s *pushProcessingSlot) release() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.releaseLocked()
+}
+
+func (s *pushProcessingSlot) releaseLocked() {
+	if !s.held {
+		return
+	}
+	s.held = false
+
+	select {
+	case s.limiter.resume <- struct{}{}:
+	default:
+		<-s.limiter.slots
+	}
+}
+
+// split must be called before the request is split into parts that are processed concurrently. partDone must then be
+// called once for each of them.
+func (s *pushProcessingSlot) split(parts int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.processing += parts - 1
+}
+
+// partDone frees the slot if no other part of the request is being processed.
+func (s *pushProcessingSlot) partDone() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.processing--
+	if s.processing == 0 {
+		s.releaseLocked()
+	}
+}
+
+// waitForNetwork runs call, which waits for the network, without holding the slot. Otherwise, slow calls could take up
+// all the slots, and other requests would be rejected while the CPU is idle.
+//
+// If call succeeds, the request waits for a slot again. It goes before the requests that haven't been decoded yet, because
+// it holds decoded data. The wait has no time limit other than ctx, because rejecting the request at this point would
+// waste the work that has been done for it.
+func (s *pushProcessingSlot) waitForNetwork(ctx context.Context, call func() error) error {
+	if s == nil {
+		return call()
+	}
+
+	s.partDone()
+	err := call()
+
+	// It's fine to hold the lock while waiting for the slot, because no other part is being processed at that point.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.processing++
+	if err != nil || s.held {
+		return err
+	}
+
+	s.limiter.waiting.Inc()
+	defer s.limiter.waiting.Dec()
+	select {
+	case s.limiter.slots <- struct{}{}:
+	case <-s.limiter.resume:
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+	s.held = true
+	return nil
 }

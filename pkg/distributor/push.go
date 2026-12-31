@@ -6,8 +6,10 @@
 package distributor
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -198,6 +200,7 @@ func handler(
 		}
 		req := newRequest(supplier)
 		req.contentLength = r.ContentLength
+		req.bufferBody = func() { bufferHTTPBody(r, maxRecvMsgSize) }
 		if isRW2 {
 			ctx = contextWithWriteResponseStats(ctx)
 		}
@@ -244,6 +247,34 @@ func handler(
 		}
 	})
 }
+
+// bufferHTTPBody reads the body of r into memory. The parsers then get the same data and the same read error as if they
+// read the body themselves. It does nothing if the body is already in memory, which is the case with httpgrpc, or if it's
+// declared as too large, because most parsers reject such a request without reading it.
+func bufferHTTPBody(r *http.Request, maxSize int) {
+	if _, ok := r.Body.(interface{ BytesBuffer() *bytes.Buffer }); ok || r.Body == nil || r.ContentLength > int64(maxSize) {
+		return
+	}
+
+	var buf bytes.Buffer
+	if r.ContentLength > 0 {
+		// The extra space guarantees no reallocation.
+		buf.Grow(int(r.ContentLength) + bytes.MinRead)
+	}
+	// Read up to maxSize+1, so that the parsers can tell when the size is exceeded.
+	body := io.Reader(&buf)
+	if _, err := buf.ReadFrom(io.LimitReader(r.Body, int64(maxSize)+1)); err != nil {
+		body = io.MultiReader(&buf, errReader{err})
+	}
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{body, r.Body}
+}
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
 func isRemoteWrite2(r *http.Request) (bool, error) {
 	const appProtoContentType = "application/x-protobuf"

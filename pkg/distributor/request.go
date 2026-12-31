@@ -25,6 +25,10 @@ type Request struct {
 
 	getRequest supplierFunc
 
+	// bufferBody reads the request body into memory, so that getRequest doesn't wait for the network.
+	// It's nil if there's no body to read.
+	bufferBody func()
+
 	request         *mimirpb.WriteRequest
 	err             error
 	requestCleanup  func()

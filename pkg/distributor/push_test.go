@@ -1852,3 +1852,54 @@ func TestOTLPHandler_CompressionRatioMetric(t *testing.T) {
 	require.NoError(t, promtest.HasNativeHistogram(reg, "cortex_distributor_request_body_compression_ratio"))
 	require.NoError(t, promtest.HasSampleCount(reg, "cortex_distributor_request_body_compression_ratio", 1))
 }
+
+type inMemoryBody struct{ *bytes.Buffer }
+
+func (inMemoryBody) Close() error                 { return nil }
+func (b inMemoryBody) BytesBuffer() *bytes.Buffer { return b.Buffer }
+
+func TestBufferHTTPBody(t *testing.T) {
+	errRead := errors.New("connection closed")
+
+	for name, tc := range map[string]struct {
+		body          io.Reader
+		contentLength int64
+		expected      string
+		expectedErr   error
+	}{
+		"known size":                      {body: strings.NewReader("1234"), contentLength: 4, expected: "1234"},
+		"unknown size":                    {body: strings.NewReader("1234"), contentLength: -1, expected: "1234"},
+		"no more than needed is read":     {body: strings.NewReader("123456789"), contentLength: -1, expected: "12345"},
+		"the read error is kept":          {body: io.MultiReader(strings.NewReader("12"), errReader{errRead}), contentLength: 4, expected: "12", expectedErr: errRead},
+		"empty body with an unset length": {body: strings.NewReader(""), expected: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &http.Request{Body: io.NopCloser(tc.body), ContentLength: tc.contentLength}
+			bufferHTTPBody(r, 4)
+
+			// Nothing is left to read from the network.
+			original := tc.body
+			if tc.expectedErr == nil && tc.expected != "12345" {
+				n, err := original.Read(make([]byte, 1))
+				require.Zero(t, n)
+				require.ErrorIs(t, err, io.EOF)
+			}
+
+			actual, err := io.ReadAll(r.Body)
+			require.Equal(t, tc.expected, string(actual))
+			require.ErrorIs(t, err, tc.expectedErr)
+		})
+	}
+
+	t.Run("a body that's in memory or declared as too large isn't read", func(t *testing.T) {
+		inMemory := inMemoryBody{bytes.NewBufferString("1234")}
+		r := &http.Request{Body: inMemory, ContentLength: 4}
+		bufferHTTPBody(r, 4)
+		require.Equal(t, inMemory, r.Body)
+
+		tooLarge := io.NopCloser(strings.NewReader("12345"))
+		r = &http.Request{Body: tooLarge, ContentLength: 5}
+		bufferHTTPBody(r, 4)
+		require.Equal(t, tooLarge, r.Body)
+	})
+}

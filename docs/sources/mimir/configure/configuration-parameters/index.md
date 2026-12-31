@@ -1308,10 +1308,10 @@ reactive_limiter:
 
 push_processing_limit:
   # (experimental) Limit how many write requests this distributor decodes and
-  # processes at the same time. The time spent writing to the backend doesn't
-  # count towards the limit. Requests over the limit wait for their turn before
-  # they're decoded. Only applies when ingest storage is enabled and is the only
-  # write backend.
+  # processes at the same time. The time spent waiting for the network, such as
+  # when writing to the backend, doesn't count towards the limit. Requests over
+  # the limit wait for their turn before they're decoded. Only applies when
+  # ingest storage is enabled and is the only write backend.
   # CLI flag: -distributor.push-processing-limit.enabled
   [enabled: <boolean> | default = false]
 

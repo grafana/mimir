@@ -98,6 +98,7 @@ func InfluxHandler(
 
 		req := newRequest(supplier)
 		req.contentLength = r.ContentLength
+		req.bufferBody = func() { bufferHTTPBody(r, maxRecvMsgSize) }
 		// https://docs.influxdata.com/influxdb/cloud/api/v2/#tag/Response-codes
 		if err := push(ctx, req); err != nil {
 			if errors.Is(err, context.Canceled) {
