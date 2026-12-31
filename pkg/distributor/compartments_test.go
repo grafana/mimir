@@ -43,7 +43,7 @@ func TestIndexesByReadCompartment(t *testing.T) {
 	t.Run("groups items by compartment, keeping series+metadata of a metric together", func(t *testing.T) {
 		router := compartmentsTestRouter(3)
 
-		indexes, initialMetadataIndex := indexesByReadCompartment(compartmentsTestStaticRouters(3), 3, userID, req)
+		indexes, initialMetadataIndex := indexesByReadCompartment(compartmentsTestStaticRouters(3), userID, req)
 		assert.Equal(t, 3, initialMetadataIndex)
 		require.Len(t, indexes, 3)
 
@@ -69,7 +69,7 @@ func TestIndexesByReadCompartment(t *testing.T) {
 			},
 		}
 
-		indexes, _ := indexesByReadCompartment(compartmentsTestStaticRouters(3), 3, userID, noNameReq)
+		indexes, _ := indexesByReadCompartment(compartmentsTestStaticRouters(3), userID, noNameReq)
 
 		total := 0
 		for _, compartmentIndexes := range indexes {
@@ -90,7 +90,7 @@ func TestIndexesByReadCompartment(t *testing.T) {
 			Metadata: []*mimirpb.MetricMetadata{{MetricFamilyName: metricName, Type: mimirpb.COUNTER}},
 		}
 
-		indexes, initialMetadataIndex := indexesByReadCompartment(compartmentsTestEpochRouters(migrationTo2Start), 3, userID, epochsReq)
+		indexes, initialMetadataIndex := indexesByReadCompartment(compartmentsTestEpochRouters(migrationTo2Start), userID, epochsReq)
 		assert.Equal(t, 2, initialMetadataIndex)
 		assert.Equal(t, [][]int{0: {0}, 1: {1}, 2: {2}}, indexes)
 	})
@@ -346,7 +346,7 @@ func TestSplitSeriesByReadCompartment_KeepsSampleOrderOfSeriesWithSameLabels(t *
 	}}
 	require.Equal(t, 1, splitSeriesByReadCompartment(routers, userID, req))
 
-	indexes, _ := indexesByReadCompartment(routers, 3, userID, req)
+	indexes, _ := indexesByReadCompartment(routers, userID, req)
 	expectedSamples := [][]mimirpb.Sample{
 		0: {beforeMigration},
 		1: {beforeRestart, afterRestart},

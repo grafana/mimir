@@ -1952,7 +1952,7 @@ func (d *Distributor) prePushSplitByReadCompartmentMiddleware(next PushFunc) Pus
 			d.compartmentSplitSeries.Add(float64(numSplitSeries))
 		}
 
-		indexes, initialMetadataIndex := indexesByReadCompartment(routers, d.compartmentRouter.NumCompartments(), userID, req)
+		indexes, initialMetadataIndex := indexesByReadCompartment(routers, userID, req)
 		var readCompartments []int
 		for compartment := range indexes {
 			if len(indexes[compartment]) > 0 {

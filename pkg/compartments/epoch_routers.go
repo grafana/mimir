@@ -85,6 +85,13 @@ func (r *EpochRouters) NumEpochs() int {
 	return len(r.epochs)
 }
 
+// MaxNumCompartments returns the highest number of read compartments of all the compartment epochs.
+// All the read compartment IDs that the routers return are lower than it.
+func (r *EpochRouters) MaxNumCompartments() int {
+	// The number of read compartments never decreases from one valid compartment epoch to the next.
+	return r.epochs[len(r.epochs)-1].router.NumCompartments()
+}
+
 // epochAt returns the index of the compartment epoch that contains the timestamp t, in milliseconds.
 func (r *EpochRouters) epochAt(t int64) int {
 	// The first start is math.MinInt64, so the result is never negative.

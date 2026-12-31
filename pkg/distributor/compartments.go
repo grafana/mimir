@@ -246,9 +246,9 @@ func seriesTimestamp(series *mimirpb.TimeSeries) (int64, bool) {
 // metadata from initialMetadataIndex. A read compartment without series and metadata has no indexes.
 // The series must have been prepared by removeSeriesWithoutTimestamps and splitSeriesByReadCompartment.
 // Metadata has no timestamp, so it uses the compartment epoch of the current time.
-func indexesByReadCompartment(routers *compartments.EpochRouters, numCompartments int, userID string, req *mimirpb.WriteRequest) (indexes [][]int, initialMetadataIndex int) {
+func indexesByReadCompartment(routers *compartments.EpochRouters, userID string, req *mimirpb.WriteRequest) (indexes [][]int, initialMetadataIndex int) {
 	initialMetadataIndex = len(req.Timeseries)
-	indexes = make([][]int, numCompartments)
+	indexes = make([][]int, routers.MaxNumCompartments())
 
 	for i, ts := range req.Timeseries {
 		// UnsafeMetricNameFromLabelAdapters returns a reference into the pooled request buffer. It is

@@ -160,6 +160,19 @@ func TestEpochRouters_NumEpochs(t *testing.T) {
 	}).NumEpochs())
 }
 
+func TestEpochRouters_MaxNumCompartments(t *testing.T) {
+	migrationStart := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+	epochs := Epochs{
+		{Type: EpochTypeStatic, ReadCompartments: 2},
+		{Start: migrationStart, Type: EpochTypeMigration, FromReadCompartments: 2, ToReadCompartments: 4, MigratedPercent: 50},
+		{Start: migrationStart.Add(time.Hour), Type: EpochTypeStatic, ReadCompartments: 4},
+	}
+
+	assert.Equal(t, 2, NewEpochRouters(epochs[:1]).MaxNumCompartments())
+	assert.Equal(t, 4, NewEpochRouters(epochs[:2]).MaxNumCompartments())
+	assert.Equal(t, 4, NewEpochRouters(epochs).MaxNumCompartments())
+}
+
 func TestConfig_Routers(t *testing.T) {
 	const userID = "user-1"
 	cfg := Config{Enabled: true, Read: ReadConfig{NumCompartments: 4}}
