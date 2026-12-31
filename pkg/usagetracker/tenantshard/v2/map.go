@@ -32,9 +32,10 @@ const (
 	// In BenchmarkMapPutBatch on out-of-cache maps (10M entries), 16 was ~20% faster than 8 by keeping
 	// more memory loads in flight, while 32 showed no further gain and skips batching on slices of 16-31 keys.
 	// Lower it (for example, to 8) if higher shard counts or smaller write batches leave most per-shard slices
-	// below 16 keys; raise it only if target-CPU benchmarks with larger batches show a gain (and widen hits in
-	// PutBatch from uint32 above 32).
-	putBatchSize = 16
+	// below 16 keys; raise it only if target-CPU benchmarks with larger batches show a gain (and widen fullBatch
+	// and hits in PutBatch from uint32 above 32).
+	putBatchSize        = 16
+	fullBatch    uint32 = (1 << putBatchSize) - 1
 )
 
 // Map is an open-addressing hash map based on Abseil's flat_hash_map.
@@ -272,7 +273,7 @@ func (m *Map) PutBatch(keys []uint64, value clock.Minutes, series, limit *atomic
 
 		// Stage 4: if all putBatchSize keys hit in their primary group (the common steady-state case), we are done
 		// with this chunk. Otherwise, fall back to Put in order for misses, spilled groups, and prefix collisions.
-		if hits == (1<<putBatchSize)-1 {
+		if hits == fullBatch {
 			continue
 		}
 		for w, key := range chunk {
