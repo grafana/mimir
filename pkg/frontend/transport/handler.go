@@ -116,7 +116,6 @@ type HandlerConfig struct {
 	QueryStatsMemoryTrackingEnabled bool                   `yaml:"query_stats_memory_tracking_enabled" category:"experimental"`
 	ActiveSeriesWriteTimeout        time.Duration          `yaml:"active_series_write_timeout" category:"experimental"`
 	RetryAfterHeader                retryafter.Config      `yaml:"retry_after_header" category:"experimental"`
-	RetryTargetHeaderEnabled        bool                   `yaml:"retry_target_header_enabled" category:"experimental"`
 
 	// MaxInflightMetricsEnabled is injected internally from the query-frontend config.
 	MaxInflightMetricsEnabled bool `yaml:"-"`
@@ -130,7 +129,7 @@ func (cfg *HandlerConfig) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&cfg.QueryStatsMemoryTrackingEnabled, "query-frontend.query-stats-memory-tracking-enabled", false, "Include process-wide Go heap and runtime memory snapshots before and after each query in query stats logs and histograms. Requires -query-frontend.query-stats-enabled. These snapshots are not per-query allocations or peak memory usage.")
 	f.DurationVar(&cfg.ActiveSeriesWriteTimeout, "query-frontend.active-series-write-timeout", 5*time.Minute, "Timeout for writing active series responses. 0 means the value from `-server.http-write-timeout` is used.")
 	cfg.RetryAfterHeader.RegisterFlagsWithPrefix("query-frontend.retry-after-header.", f, false, "429 errors when the tenant's query-scheduler queue is full")
-	f.BoolVar(&cfg.RetryTargetHeaderEnabled, "query-frontend.retry-target-header.enabled", false, "Include the X-Mimir-Retry-Target and X-Mimir-Rejected-Query-ID headers on HTTP 429 responses when the tenant's query-scheduler queue is full. A gateway can use them to retry the query in a different zone.")
+	cfg.RetryAfterHeader.RegisterRetryTargetHeaderFlag("query-frontend.retry-target-header.enabled", f)
 }
 
 // Validate the HandlerConfig.
@@ -360,7 +359,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		writeError(w, r, apierror.New(apierror.TypeBadData, err.Error()), f.cfg.RetryAfterHeader, f.cfg.RetryTargetHeaderEnabled)
+		writeError(w, r, apierror.New(apierror.TypeBadData, err.Error()), f.cfg.RetryAfterHeader)
 		return
 	}
 
@@ -369,7 +368,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = http.NewResponseController(w).SetWriteDeadline(deadline)
 		if err != nil {
 			err := fmt.Errorf("failed to set write deadline for response writer: %w", err)
-			writeError(w, r, apierror.New(apierror.TypeInternal, err.Error()), f.cfg.RetryAfterHeader, f.cfg.RetryTargetHeaderEnabled)
+			writeError(w, r, apierror.New(apierror.TypeInternal, err.Error()), f.cfg.RetryAfterHeader)
 			return
 		}
 		ctx, cancel := context.WithDeadlineCause(r.Context(), deadline,
@@ -383,7 +382,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	queryResponseTime := time.Since(startTime)
 
 	if err != nil {
-		statusCode := writeError(w, r, err, f.cfg.RetryAfterHeader, f.cfg.RetryTargetHeaderEnabled)
+		statusCode := writeError(w, r, err, f.cfg.RetryAfterHeader)
 		f.reportQueryStats(r, params, startTime, queryResponseTime, 0, queryDetails, statusCode, err, memoryBefore, inflightRequestsBefore)
 		return
 	}
@@ -421,7 +420,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.cfg.RetryAfterHeader.Enabled {
 			hs.Set("Retry-After", f.cfg.RetryAfterHeader.Seconds(r.Header.Get("Retry-Attempt")))
 		}
-		if f.cfg.RetryTargetHeaderEnabled {
+		if f.cfg.RetryAfterHeader.RetryTargetHeaderEnabled {
 			setRetryTargetHeaders(hs, r, apierror.RetryTargetZone)
 		}
 	}
@@ -842,9 +841,9 @@ func (f *Handler) formatRequestHeaders(header *http.Header) (fields []any) {
 
 // writeError writes the error response to http.ResponseWriter, and returns the response HTTP status code.
 // If retryCfg.Enabled is true and err has a RetryHint, writeError also sets the Retry-After header.
-// If retryTargetEnabled is true and err has a RetryTarget, writeError also sets the retry target headers.
+// If retryCfg.RetryTargetHeaderEnabled is true and err has a RetryTarget, writeError also sets the retry target headers.
 // A context cancellation or deadline error never has a RetryTarget, because writeError replaces it before it reads the target.
-func writeError(w http.ResponseWriter, r *http.Request, err error, retryCfg retryafter.Config, retryTargetEnabled bool) int {
+func writeError(w http.ResponseWriter, r *http.Request, err error, retryCfg retryafter.Config) int {
 	switch {
 	case errors.Is(err, context.Canceled):
 		err = errCanceled
@@ -879,7 +878,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error, retryCfg retr
 				w.Header().Set("Retry-After", retryCfg.Seconds(r.Header.Get("Retry-Attempt")))
 			}
 		}
-		if retryTargetEnabled {
+		if retryCfg.RetryTargetHeaderEnabled {
 			setRetryTargetHeaders(w.Header(), r, apierror.RetryTargetFromError(err))
 		}
 		_ = httpgrpc.WriteResponse(w, res)

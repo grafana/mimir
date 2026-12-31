@@ -2468,12 +2468,6 @@ retry_after_header:
   # CLI flag: -query-frontend.retry-after-header.max-backoff
   [max_backoff: <duration> | default = 1m36s]
 
-# (experimental) Include the X-Mimir-Retry-Target and X-Mimir-Rejected-Query-ID
-# headers on HTTP 429 responses when the tenant's query-scheduler queue is full.
-# A gateway can use them to retry the query in a different zone.
-# CLI flag: -query-frontend.retry-target-header.enabled
-[retry_target_header_enabled: <boolean> | default = false]
-
 # Address of the query-scheduler component, in host:port format. The host should
 # resolve to all query-scheduler instances. This option should be set only when
 # query-scheduler component is in use and

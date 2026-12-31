@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConfig_Validate(t *testing.T) {
@@ -185,4 +186,22 @@ func TestConfig_Seconds(t *testing.T) {
 			assert.LessOrEqual(t, retryAfterInt, tc.maxRetryAfter)
 		})
 	}
+}
+
+func TestConfig_RegisterRetryTargetHeaderFlag(t *testing.T) {
+	newFlagSet := func(cfg *Config) *flag.FlagSet {
+		fs := flag.NewFlagSet("test", flag.PanicOnError)
+		cfg.RegisterFlagsWithPrefix("retry-after-header.", fs, false, "429 errors")
+		cfg.RegisterRetryTargetHeaderFlag("retry-target-header.enabled", fs)
+		return fs
+	}
+
+	var defaults Config
+	require.NoError(t, newFlagSet(&defaults).Parse(nil))
+	assert.False(t, defaults.RetryTargetHeaderEnabled)
+
+	var enabled Config
+	require.NoError(t, newFlagSet(&enabled).Parse([]string{"-retry-target-header.enabled=true"}))
+	assert.True(t, enabled.RetryTargetHeaderEnabled)
+	assert.False(t, enabled.Enabled, "the retry target flag must not enable the Retry-After header")
 }
