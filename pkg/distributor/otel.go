@@ -325,11 +325,19 @@ func newOTLPParser(
 					sz += bytes.MinRead
 				}
 				buf := buffers.Get(sz)
+				// Track whether the body is read to a clean EOF so a
+				// decompression failure on a fully received body is marked
+				// as a malformed payload, not a body-read failure.
+				var bodyReader *util.EOFReader
+				if compression != util.NoCompression {
+					bodyReader = &util.EOFReader{Reader: reader}
+					reader = bodyReader
+				}
 				switch compression {
 				case util.Gzip:
 					gzReader, err := gzip.NewReader(reader)
 					if err != nil {
-						return exportReq, 0, errors.Wrap(err, "create gzip reader")
+						return exportReq, 0, util.MarkDecompressError(bodyReader, errors.Wrap(err, "create gzip reader"))
 					}
 					defer runutil.CloseWithLogOnErr(logger, gzReader, "close gzip reader")
 					reader = gzReader
@@ -338,7 +346,7 @@ func newOTLPParser(
 				case util.Zstd:
 					zstdReader, err := zstd.NewReader(reader)
 					if err != nil {
-						return exportReq, 0, errors.Wrap(err, "create zstd reader")
+						return exportReq, 0, util.MarkDecompressError(bodyReader, errors.Wrap(err, "create zstd reader"))
 					}
 					defer zstdReader.Close()
 					reader = zstdReader
@@ -353,7 +361,7 @@ func newOTLPParser(
 						}.Error())
 					}
 
-					return exportReq, 0, errors.Wrap(err, "read write request")
+					return exportReq, 0, util.MarkDecompressError(bodyReader, errors.Wrap(err, "read write request"))
 				}
 
 				return exportReq, buf.Len(), exportReq.UnmarshalJSON(buf.Bytes())

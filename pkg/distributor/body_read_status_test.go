@@ -4,6 +4,7 @@ package distributor
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -143,6 +144,18 @@ func TestWrapParserError(t *testing.T) {
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
+			name:           "truncated gzip trailer with canceled request context still maps to 400",
+			ctx:            canceledContext(),
+			err:            util.DecompressError{Err: fmt.Errorf("decompress gzip: %w", io.ErrUnexpectedEOF)},
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "truncated gzip trailer with expired request context still maps to 400",
+			ctx:            expiredContext(),
+			err:            util.DecompressError{Err: fmt.Errorf("decompress gzip: %w", io.ErrUnexpectedEOF)},
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
 			name:           "error already carrying an HTTP status is returned unchanged",
 			err:            httpgrpc.Error(http.StatusUnsupportedMediaType, "unsupported content type"),
 			expectedStatus: http.StatusUnsupportedMediaType,
@@ -270,5 +283,72 @@ func TestHandlers_BodyReadErrorStatus(t *testing.T) {
 				assert.Equal(t, statusClientClosedRequest, resp.Code)
 			})
 		})
+	}
+}
+
+// TestHandlers_TruncatedGzipStatus checks that a gzip payload received in
+// full but with a truncated trailer is a malformed payload (400), even when
+// the request context is canceled or expired: the decompression
+// io.ErrUnexpectedEOF must not be reclassified as a body-read failure.
+func TestHandlers_TruncatedGzipStatus(t *testing.T) {
+	const tenantID = "test"
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	_, err := gz.Write([]byte("measurement,t1=v1 f1=1 1465839830100400200"))
+	require.NoError(t, err)
+	require.NoError(t, gz.Close())
+	truncated := buf.Bytes()[:buf.Len()-4] // Cut the gzip trailer (CRC + size).
+
+	handlers := []struct {
+		name        string
+		handler     http.Handler
+		contentType string
+	}{
+		{
+			name:        "OTLP protobuf",
+			handler:     OTLPHandler(100000, nil, nil, false, otlpLimitsMock{}, nil, nil, RetryConfig{}, nil, readBodyPushFunc(t), nil, nil, log.NewNopLogger()),
+			contentType: pbContentType,
+		},
+		{
+			name:        "OTLP JSON",
+			handler:     OTLPHandler(100000, nil, nil, false, otlpLimitsMock{}, nil, nil, RetryConfig{}, nil, readBodyPushFunc(t), nil, nil, log.NewNopLogger()),
+			contentType: jsonContentType,
+		},
+		{
+			name:    "Influx",
+			handler: InfluxHandler(1<<20, nil, nil, RetryConfig{}, readBodyPushFunc(t), nil, log.NewNopLogger()),
+		},
+	}
+
+	for _, h := range handlers {
+		for _, tc := range []struct {
+			name string
+			ctx  func(context.Context) context.Context
+		}{
+			{"canceled request context", func(ctx context.Context) context.Context {
+				ctx, cancel := context.WithCancel(ctx)
+				cancel()
+				return ctx
+			}},
+			{"expired request context", func(ctx context.Context) context.Context {
+				ctx, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				t.Cleanup(cancel)
+				return ctx
+			}},
+		} {
+			t.Run(h.name+" with "+tc.name+" returns 400", func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/", io.NopCloser(bytes.NewReader(truncated)))
+				if h.contentType != "" {
+					req.Header.Set("Content-Type", h.contentType)
+				}
+				req.Header.Set("Content-Encoding", "gzip")
+				req.Header.Set("X-Scope-OrgID", tenantID)
+				ctx := tc.ctx(user.InjectOrgID(context.Background(), tenantID))
+				resp := httptest.NewRecorder()
+				h.handler.ServeHTTP(resp, req.WithContext(ctx))
+				assert.Equal(t, http.StatusBadRequest, resp.Code)
+			})
+		}
 	}
 }

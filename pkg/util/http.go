@@ -165,6 +165,44 @@ func (e UnmarshalError) Unwrap() error {
 	return e.Err
 }
 
+// DecompressError wraps a decompression failure where the underlying body
+// was read to a clean EOF: the client sent the whole (compressed) body, but
+// it is not a valid compressed stream (for example a gzip payload with a
+// truncated trailer). Callers can match it with errors.As to tell a
+// malformed payload apart from a body-read failure, which may surface as
+// the same underlying error (io.ErrUnexpectedEOF for both a truncated
+// compressed stream and a client disconnect mid-body).
+type DecompressError struct {
+	Err error
+}
+
+func (e DecompressError) Error() string {
+	return e.Err.Error()
+}
+
+func (e DecompressError) Unwrap() error {
+	return e.Err
+}
+
+// EOFReader wraps a request body reader and records whether it was read to
+// a clean EOF. Decompression code uses it to distinguish a malformed
+// compressed payload that was received in full (clean EOF, then a
+// decompression error) from a client disconnect mid-body (the body reader
+// itself fails).
+type EOFReader struct {
+	Reader io.Reader
+	// EOF reports whether the underlying reader returned io.EOF.
+	EOF bool
+}
+
+func (r *EOFReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err == io.EOF {
+		r.EOF = true
+	}
+	return n, err
+}
+
 // ParseProtoReader parses a compressed proto from an io.Reader.
 // You can pass in an optional RequestBuffers.
 // If no error is returned, the returned actualSize is the size of the uncompressed proto.
@@ -228,7 +266,18 @@ func (e MsgSizeTooLargeErr) Is(err error) bool {
 	return ok1 || ok2
 }
 
+// MarkDecompressError marks err as a DecompressError when the body was read to
+// a clean EOF, meaning the compressed payload was received in full and is
+// malformed; otherwise err is returned unchanged.
+func MarkDecompressError(bodyReader *EOFReader, err error) error {
+	if bodyReader != nil && bodyReader.EOF {
+		return DecompressError{Err: err}
+	}
+	return err
+}
+
 func decompressRequest(buffers *RequestBuffers, reader io.Reader, expectedSize, maxSize int, compression CompressionType, sp trace.Span) ([]byte, error) {
+	var bodyReader *EOFReader
 	if expectedSize > maxSize {
 		if compression == NoCompression {
 			return nil, NewMsgUncompressedSizeTooLargeErr(expectedSize, maxSize)
@@ -249,26 +298,34 @@ func decompressRequest(buffers *RequestBuffers, reader io.Reader, expectedSize, 
 
 			return decompressSnappyFromBuffer(buffers, buf, maxSize, sp)
 		}
-	case Gzip:
-		gzReader, err := gzip.NewReader(reader)
-		if err != nil {
-			return nil, fmt.Errorf("create gzip reader: %w", err)
-		}
+	case Gzip, Lz4, Zstd:
+		// Track whether the body is read to a clean EOF so a decompression
+		// failure on a fully received body can be marked as a malformed
+		// payload (DecompressError) instead of a body-read failure.
+		bodyReader = &EOFReader{Reader: reader}
+		reader = bodyReader
+		switch compression {
+		case Gzip:
+			gzReader, err := gzip.NewReader(reader)
+			if err != nil {
+				return nil, MarkDecompressError(bodyReader, fmt.Errorf("create gzip reader: %w", err))
+			}
 
-		defer func() {
-			_ = gzReader.Close()
-		}()
-		reader = gzReader
-	case Lz4:
-		reader = lz4.NewReader(reader)
-	case Zstd:
-		zstdReader, err := zstd.NewReader(reader)
-		if err != nil {
-			return nil, fmt.Errorf("unable to create zstd reader: %w", err)
+			defer func() {
+				_ = gzReader.Close()
+			}()
+			reader = gzReader
+		case Lz4:
+			reader = lz4.NewReader(reader)
+		case Zstd:
+			zstdReader, err := zstd.NewReader(reader)
+			if err != nil {
+				return nil, MarkDecompressError(bodyReader, fmt.Errorf("unable to create zstd reader: %w", err))
+			}
+			// The decoder owns background goroutines, which are only released by Close.
+			defer zstdReader.Close()
+			reader = zstdReader
 		}
-		// The decoder owns background goroutines, which are only released by Close.
-		defer zstdReader.Close()
-		reader = zstdReader
 	default:
 		return nil, fmt.Errorf("unrecognized compression type %v", compression)
 	}
@@ -288,13 +345,13 @@ func decompressRequest(buffers *RequestBuffers, reader io.Reader, expectedSize, 
 
 	if _, err := buf.ReadFrom(reader); err != nil {
 		if compression == Gzip {
-			return nil, fmt.Errorf("decompress gzip: %w", err)
+			return nil, MarkDecompressError(bodyReader, fmt.Errorf("decompress gzip: %w", err))
 		}
 		if compression == Lz4 {
-			return nil, fmt.Errorf("decompress lz4: %w", err)
+			return nil, MarkDecompressError(bodyReader, fmt.Errorf("decompress lz4: %w", err))
 		}
 		if compression == Zstd {
-			return nil, fmt.Errorf("decompress zstd: %w", err)
+			return nil, MarkDecompressError(bodyReader, fmt.Errorf("decompress zstd: %w", err))
 		}
 		return nil, fmt.Errorf("read body: %w", err)
 	}

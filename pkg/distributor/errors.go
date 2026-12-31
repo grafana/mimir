@@ -142,11 +142,13 @@ func wrapParserError(ctx context.Context, err error) error {
 	if _, ok := httpgrpc.HTTPResponseFromError(err); ok {
 		return err
 	}
-	// A proto unmarshal failure means the body was fully read but is
-	// malformed: always 400, even if it wraps io.ErrUnexpectedEOF (a
-	// truncated message) and the request context is already done.
+	// A proto unmarshal failure, or a decompression failure on a body that
+	// was received in full, means the payload is malformed: always 400,
+	// even if it wraps io.ErrUnexpectedEOF (a truncated message or gzip
+	// trailer) and the request context is already done.
 	var unmarshalErr util.UnmarshalError
-	if errors.As(err, &unmarshalErr) {
+	var decompressErr util.DecompressError
+	if errors.As(err, &unmarshalErr) || errors.As(err, &decompressErr) {
 		return httpgrpc.Error(http.StatusBadRequest, err.Error())
 	}
 	switch {
