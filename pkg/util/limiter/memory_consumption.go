@@ -79,7 +79,9 @@ const (
 	BufferedQuerierResponses
 	CachedResponses
 	BinaryOperationOutputSeries
-	memoryConsumptionSourceCount = BinaryOperationOutputSeries + 1
+	RangeVectorSplittingIntermediateResults
+	RangeVectorSplittingSeriesMetadata
+	memoryConsumptionSourceCount = RangeVectorSplittingSeriesMetadata + 1
 )
 
 const (
@@ -140,6 +142,10 @@ func (s MemoryConsumptionSource) String() string {
 		return "cached responses"
 	case BinaryOperationOutputSeries:
 		return "binary operation output series"
+	case RangeVectorSplittingIntermediateResults:
+		return "range vector splitting intermediate results"
+	case RangeVectorSplittingSeriesMetadata:
+		return "range vector splitting series metadata"
 	default:
 		return unknownMemorySource
 	}

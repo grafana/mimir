@@ -4,6 +4,8 @@ package rangevectorsplitting
 
 import (
 	"math"
+	"slices"
+	"unsafe"
 
 	"github.com/pkg/errors"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -176,6 +178,10 @@ func sumOverTimeCombine(
 
 type sumOverTimeCodec struct{}
 
+func (c sumOverTimeCodec) EstimateReferencedMemory(result *SumOverTimeIntermediate) uint64 {
+	return estimateHistogramsSize(result.SumH, result.CompH)
+}
+
 func (c sumOverTimeCodec) Marshal(results []SumOverTimeIntermediate) ([]byte, error) {
 	listProto := &SumOverTimeIntermediateList{Results: results}
 	listBytes, err := listProto.Marshal()
@@ -226,6 +232,10 @@ func countOverTimeCombine(pieces []CountOverTimeIntermediate, _ int64, _ int64, 
 }
 
 type countOverTimeCodec struct{}
+
+func (c countOverTimeCodec) EstimateReferencedMemory(_ *CountOverTimeIntermediate) uint64 {
+	return 0
+}
 
 func (c countOverTimeCodec) Marshal(results []CountOverTimeIntermediate) ([]byte, error) {
 	listProto := &CountOverTimeIntermediateList{Results: results}
@@ -357,6 +367,10 @@ func maxOverTimeCombine(pieces []MinMaxOverTimeIntermediate, _ int64, _ int64, e
 
 type minMaxOverTimeCodec struct{}
 
+func (c minMaxOverTimeCodec) EstimateReferencedMemory(_ *MinMaxOverTimeIntermediate) uint64 {
+	return 0
+}
+
 func (c minMaxOverTimeCodec) Marshal(results []MinMaxOverTimeIntermediate) ([]byte, error) {
 	listProto := &MinMaxOverTimeIntermediateList{Results: results}
 	listBytes, err := listProto.Marshal()
@@ -459,6 +473,10 @@ func lastOverTimeCombine(pieces []FirstLastOverTimeIntermediate, _ int64, _ int6
 
 type firstLastOverTimeCodec struct{}
 
+func (c firstLastOverTimeCodec) EstimateReferencedMemory(result *FirstLastOverTimeIntermediate) uint64 {
+	return estimateHistogramsSize(result.H)
+}
+
 func (c firstLastOverTimeCodec) Marshal(results []FirstLastOverTimeIntermediate) ([]byte, error) {
 	listProto := &FirstLastOverTimeIntermediateList{Results: results}
 	listBytes, err := listProto.Marshal()
@@ -515,6 +533,10 @@ func presentOverTimeCombine(
 
 type presentOverTimeCodec struct{}
 
+func (c presentOverTimeCodec) EstimateReferencedMemory(_ *PresentOverTimeIntermediate) uint64 {
+	return 0
+}
+
 func (c presentOverTimeCodec) Marshal(results []PresentOverTimeIntermediate) ([]byte, error) {
 	listProto := &PresentOverTimeIntermediateList{
 		Results: results,
@@ -537,3 +559,29 @@ func (c presentOverTimeCodec) Unmarshal(bytes []byte) ([]PresentOverTimeIntermed
 var PresentOverTimeCodec = presentOverTimeCodec{}
 
 func emitAnnotationNoop(_ types.AnnotationGenerator) {}
+
+// estimateHistogramsSize returns the estimated size in bytes of the histograms of one result and the slices they reference.
+// Any histogram can be nil.
+//
+// It counts a repeated histogram once, because rate uses the same first and last histogram when there is only one sample.
+// It also counts shared custom bucket bounds once, because histograms from the same chunk share them.
+func estimateHistogramsSize(histograms ...*mimirpb.Histogram) uint64 {
+	size := uint64(0)
+	for i, h := range histograms {
+		if h == nil || slices.Contains(histograms[:i], h) {
+			continue
+		}
+
+		size += uint64(unsafe.Sizeof(*h) + unsafe.Sizeof(mimirpb.Histogram_CountFloat{}) + unsafe.Sizeof(mimirpb.Histogram_ZeroCountFloat{})) // #nosec G103 -- nosemgrep: use-of-unsafe-block
+		size += types.SliceSize(h.NegativeSpans) + types.SliceSize(h.PositiveSpans)
+		size += types.SliceSize(h.NegativeCounts) + types.SliceSize(h.PositiveCounts)
+
+		sharesBounds := func(other *mimirpb.Histogram) bool {
+			return other != nil && len(other.CustomValues) > 0 && len(h.CustomValues) > 0 && &other.CustomValues[0] == &h.CustomValues[0]
+		}
+		if !slices.ContainsFunc(histograms[:i], sharesBounds) {
+			size += types.SliceSize(h.CustomValues)
+		}
+	}
+	return size
+}

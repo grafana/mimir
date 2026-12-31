@@ -300,6 +300,10 @@ func shouldUpdateIncrementalAvg(runningAvg, nextPoint float64) bool {
 
 type avgOverTimeCodec struct{}
 
+func (c avgOverTimeCodec) EstimateReferencedMemory(result *AvgOverTimeIntermediate) uint64 {
+	return estimateHistogramsSize(result.AvgH, result.CompH)
+}
+
 func (c avgOverTimeCodec) Marshal(results []AvgOverTimeIntermediate) ([]byte, error) {
 	listProto := &AvgOverTimeIntermediateList{Results: results}
 	listBytes, err := listProto.Marshal()
