@@ -11,6 +11,8 @@ type PolicyResult[R any] struct {
 	Success bool
 	// SuccessAll indicates whether the policy and all inner policies were successful.
 	SuccessAll bool
+	// DiscardFn, if set, releases resources held by Result, such as an HTTP response body.
+	DiscardFn func()
 }
 
 // WithDone returns a new Result for the done and success values.
