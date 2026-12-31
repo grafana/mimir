@@ -1821,6 +1821,7 @@ func TestConvertToAPIError(t *testing.T) {
 		expectedStatus    int
 		expectedErrorText string
 		expectedHint      apierror.RetryHint
+		expectedTarget    apierror.RetryTarget
 	}{
 		"limit error with internal fallback is classified as an execution error": {
 			// engine.NewRangeQuery() failures use apierror.TypeInternal as their fallback, but a
@@ -1845,13 +1846,14 @@ func TestConvertToAPIError(t *testing.T) {
 			expectedStatus:    http.StatusBadRequest,
 			expectedErrorText: "invalid request",
 		},
-		"wrapped API error keeps its retry hint": {
-			err:               fmt.Errorf("expanding series: %w", apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfterFromConfig()),
+		"wrapped API error keeps its retry hint and retry target": {
+			err:               fmt.Errorf("expanding series: %w", apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfterFromConfig().WithRetryTarget(apierror.RetryTargetZone)),
 			fallbackType:      apierror.TypeInternal,
 			expectedType:      apierror.TypeTooManyRequests,
 			expectedStatus:    http.StatusTooManyRequests,
 			expectedErrorText: "too many outstanding requests",
 			expectedHint:      apierror.RetryAfterFromConfig{},
+			expectedTarget:    apierror.RetryTargetZone,
 		},
 		"unclassifiable error falls back to the caller's type": {
 			err:               errors.New("something went wrong"),
@@ -1872,6 +1874,7 @@ func TestConvertToAPIError(t *testing.T) {
 			require.Equal(t, testCase.expectedStatus, apiErr.StatusCode())
 			require.Equal(t, testCase.expectedErrorText, apiErr.Message)
 			require.Equal(t, testCase.expectedHint, apierror.RetryHintFromError(err))
+			require.Equal(t, testCase.expectedTarget, apierror.RetryTargetFromError(err))
 		})
 	}
 }

@@ -236,10 +236,54 @@ func TestRetryHintFromError(t *testing.T) {
 	}
 }
 
+func TestRetryTargetFromError(t *testing.T) {
+	testCases := map[string]struct {
+		err      error
+		expected RetryTarget
+	}{
+		"not an APIError": {
+			err: errors.New("something bad"),
+		},
+		"APIError without a retry target": {
+			err: New(TypeTooManyRequests, "too many requests"),
+		},
+		"APIError marked with a retry target": {
+			err:      New(TypeTooManyRequests, "too many requests").WithRetryTarget(RetryTargetZone),
+			expected: RetryTargetZone,
+		},
+		"wrapped APIError marked with a retry target": {
+			err:      fmt.Errorf("one level down: %w", New(TypeTooManyRequests, "too many requests").WithRetryTarget(RetryTargetZone)),
+			expected: RetryTargetZone,
+		},
+		"AddDetails keeps the retry target": {
+			err:      AddDetails(New(TypeTooManyRequests, "too many requests").WithRetryTarget(RetryTargetZone), "details"),
+			expected: RetryTargetZone,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, testCase.expected, RetryTargetFromError(testCase.err))
+		})
+	}
+}
+
+func TestRetryTargetAndRetryHint_AreIndependent(t *testing.T) {
+	err := New(TypeTooManyRequests, "too many requests").WithRetryAfterFromConfig().WithRetryTarget(RetryTargetZone)
+	require.Equal(t, RetryAfterFromConfig{}, RetryHintFromError(err))
+	require.Equal(t, RetryTargetZone, RetryTargetFromError(err))
+	require.Equal(t, RetryTargetZone, RetryTargetFromError(err.WithRetryAfter(time.Minute)))
+
+	onlyTarget := New(TypeTooManyRequests, "too many requests").WithRetryTarget(RetryTargetZone)
+	require.Nil(t, RetryHintFromError(onlyTarget))
+}
+
 func TestRetryAfterMarks_LeaveTheReceiverUnchanged(t *testing.T) {
 	shared := New(TypeTooManyRequests, "too many requests")
 	require.NotSame(t, shared, shared.WithRetryAfter(time.Minute))
 	require.NotSame(t, shared, shared.WithRetryAfterFromConfig())
+	require.NotSame(t, shared, shared.WithRetryTarget(RetryTargetZone))
 
 	require.Nil(t, RetryHintFromError(shared))
+	require.Equal(t, RetryTarget(""), RetryTargetFromError(shared))
 }

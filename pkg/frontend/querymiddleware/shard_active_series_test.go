@@ -568,11 +568,12 @@ func Test_shardBySeriesBase_tooManyRequestsRetryHint(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		statusCode   int
-		contentType  string
-		expectedHint apierror.RetryHint
+		statusCode     int
+		contentType    string
+		expectedHint   apierror.RetryHint
+		expectedTarget apierror.RetryTarget
 	}{
-		"429 with no Content-Type": {statusCode: http.StatusTooManyRequests, expectedHint: apierror.RetryAfterFromConfig{}},
+		"429 with no Content-Type": {statusCode: http.StatusTooManyRequests, expectedHint: apierror.RetryAfterFromConfig{}, expectedTarget: apierror.RetryTargetZone},
 		"429 with a Content-Type":  {statusCode: http.StatusTooManyRequests, contentType: "application/json"},
 		"503 with no Content-Type": {statusCode: http.StatusServiceUnavailable},
 	}
@@ -592,6 +593,7 @@ func Test_shardBySeriesBase_tooManyRequestsRetryHint(t *testing.T) {
 				_, err := newMiddleware(upstream).RoundTrip(r.WithContext(user.InjectOrgID(t.Context(), "test")))
 				require.Error(t, err)
 				require.Equal(t, tt.expectedHint, apierror.RetryHintFromError(err))
+				require.Equal(t, tt.expectedTarget, apierror.RetryTargetFromError(err))
 			})
 		}
 	}
