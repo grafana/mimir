@@ -72,6 +72,9 @@ func TestNewInMemoryIndexCacheWithConfig_WarnsIfMaxSizeIsTooHighForGoMemoryLimit
 		"max size lower than half of memory limit": {maxSize: memLimit/2 - 1, memLimit: memLimit, expectedWarn: false},
 		"max size equal to half of memory limit":   {maxSize: memLimit / 2, memLimit: memLimit, expectedWarn: true},
 		"max size higher than memory limit":        {maxSize: memLimit + 1, memLimit: memLimit, expectedWarn: true},
+		"max size is 0, memory limit is 0":         {maxSize: 0, memLimit: 0, expectedWarn: false},
+		"max size is 0, memory limit is 1":         {maxSize: 0, memLimit: 1, expectedWarn: false},
+		"max size is not 0, memory limit is 0":     {maxSize: memLimit, memLimit: 0, expectedWarn: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			prev := debug.SetMemoryLimit(tc.memLimit)
