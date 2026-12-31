@@ -80,6 +80,33 @@ func TestHandler_remoteWriteWithMalformedRequest(t *testing.T) {
 	assert.Equal(t, 200, resp.Code)
 }
 
+func TestHandler_remoteWriteWithInvalidContentType(t *testing.T) {
+	for name, contentType := range map[string]string{
+		"unknown proto message":        "application/x-protobuf;proto=foo.Bar",
+		"quoted proto message":         `application/x-protobuf;proto="prometheus.WriteRequest"`,
+		"parameter without a value":    "application/x-protobuf;charset",
+		"invalid parameter before RW2": "application/x-protobuf;charset;proto=io.prometheus.write.v2.Request",
+	} {
+		t.Run(name, func(t *testing.T) {
+			pushCalls := 0
+			pushFunc := func(_ context.Context, req *Request) error {
+				pushCalls++
+				req.CleanUp()
+				return nil
+			}
+
+			req := createRequest(t, createPrometheusRemoteWriteProtobuf(t))
+			req.Header.Set("Content-Type", contentType)
+			resp := httptest.NewRecorder()
+			handler := Handler(100000, nil, nil, false, false, validation.MockDefaultOverrides(), retryafter.Config{}, pushFunc, nil, log.NewNopLogger())
+			handler.ServeHTTP(resp, req)
+
+			assert.Equal(t, http.StatusBadRequest, resp.Code)
+			assert.Zero(t, pushCalls, "a rejected request must not be pushed")
+		})
+	}
+}
+
 func TestOTelMetricsToMetadata(t *testing.T) {
 	otelMetrics := pmetric.NewMetrics()
 	rs := otelMetrics.ResourceMetrics().AppendEmpty()
