@@ -28,6 +28,12 @@ const (
 	// Cleanup is unrolled by hand for exactly this value.
 	groupsPerBlock = 8
 
+	// putBatchSize is how many keys PutBatch probes together to overlap cache-line misses.
+	// In BenchmarkMapPutBatch on out-of-cache maps (10M entries), 16 was ~20% faster than 8 by keeping
+	// more memory loads in flight, while 32 showed no further gain and skips batching on slices of 16-31 keys.
+	// Lower it (for example, to 8) if higher shard counts or smaller write batches leave most per-shard slices
+	// below 16 keys; raise it only if target-CPU benchmarks with larger batches show a gain (and widen hits in
+	// PutBatch from uint32 above 32).
 	putBatchSize = 16
 )
 
