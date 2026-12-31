@@ -177,23 +177,23 @@ func newTenantMetadataTooLongError(length, limit int) validationError {
 	return newValidationError(fmt.Errorf(tenantMetadataTooLongMsgFormat, length, limit))
 }
 
-type reactiveLimiterExceededError struct {
+type instanceLimitExceededError struct {
 	error
 }
 
-func newReactiveLimiterExceededError(err error) reactiveLimiterExceededError {
-	return reactiveLimiterExceededError{err}
+func newInstanceLimitExceededError(err error) instanceLimitExceededError {
+	return instanceLimitExceededError{err}
 }
 
-func (e reactiveLimiterExceededError) Cause() mimirpb.ErrorCause {
+func (e instanceLimitExceededError) Cause() mimirpb.ErrorCause {
 	return mimirpb.ERROR_CAUSE_INSTANCE_LIMIT
 }
 
-func (e reactiveLimiterExceededError) IsSoft() bool {
+func (e instanceLimitExceededError) IsSoft() bool {
 	return false
 }
 
-var _ Error = reactiveLimiterExceededError{}
+var _ Error = instanceLimitExceededError{}
 
 func newActiveSeriesLimitedError(totalSeriesInThisRequest, rejectedSeriesFromThisRequest, httpStatusCode int, rejectedSamples int64) activeSeriesLimitedError {
 	return activeSeriesLimitedError{

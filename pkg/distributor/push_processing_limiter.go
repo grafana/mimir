@@ -14,7 +14,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.uber.org/atomic"
 
-	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/util/globalerror"
 )
 
@@ -27,20 +26,9 @@ const (
 var (
 	errInvalidPushProcessingLimit = errors.Errorf("-%s and -%s must not be negative", pushProcessingMaxConcurrencyFlag, pushProcessingMaxWaitFlag)
 
-	errPushProcessingMaxWaitReached = pushProcessingMaxWaitReachedError{errors.New(globalerror.DistributorMaxPushProcessingWait.MessageWithPerInstanceLimitConfig(
-		"the write request has been rejected because the distributor is too busy to start processing it in time", pushProcessingMaxWaitFlag, pushProcessingMaxConcurrencyFlag))}
+	errPushProcessingMaxWaitReached = newInstanceLimitExceededError(errors.New(globalerror.DistributorMaxPushProcessingWait.MessageWithPerInstanceLimitConfig(
+		"the write request has been rejected because the distributor is too busy to start processing it in time", pushProcessingMaxWaitFlag, pushProcessingMaxConcurrencyFlag)))
 )
-
-// pushProcessingMaxWaitReachedError is retryable, because the request was rejected before doing any work.
-type pushProcessingMaxWaitReachedError struct{ error }
-
-func (e pushProcessingMaxWaitReachedError) Cause() mimirpb.ErrorCause {
-	return mimirpb.ERROR_CAUSE_INSTANCE_LIMIT
-}
-
-func (e pushProcessingMaxWaitReachedError) IsSoft() bool { return false }
-
-var _ Error = pushProcessingMaxWaitReachedError{}
 
 type PushProcessingLimitConfig struct {
 	Enabled        bool          `yaml:"enabled" category:"experimental"`
@@ -67,12 +55,9 @@ func (cfg *PushProcessingLimitConfig) Validate() error {
 // spent waiting, so they have to allow far more requests than there are CPUs. When the CPU is short, all the admitted
 // requests would then be decoded together, hold their decoded data while they compete for the CPU, and time out.
 type pushProcessingLimiter struct {
-	slots   chan struct{}
-	maxWait time.Duration
-
-	// resume passes a slot on to a request that has already been processed in part. See pushProcessingSlot.waitForNetwork.
-	resume chan struct{}
-
+	slots        chan struct{}
+	resume       chan struct{} // Passes a slot on to a request that waits for it after waitForNetwork.
+	maxWait      time.Duration
 	waiting      atomic.Int64
 	waitDuration prometheus.Histogram
 }
@@ -90,8 +75,8 @@ func newPushProcessingLimiter(cfg PushProcessingLimitConfig, reg prometheus.Regi
 
 	l := &pushProcessingLimiter{
 		slots:   make(chan struct{}, maxConcurrency),
-		maxWait: cfg.MaxWait,
 		resume:  make(chan struct{}),
+		maxWait: cfg.MaxWait,
 		waitDuration: promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
 			Name:                            "cortex_distributor_push_processing_wait_duration_seconds",
 			Help:                            "How long write requests waited for their turn to be processed, including the ones that were rejected.",
@@ -117,26 +102,21 @@ func newPushProcessingLimiter(cfg PushProcessingLimitConfig, reg prometheus.Regi
 	return l
 }
 
-// acquire waits until the request can be processed, in order of arrival. The returned slot must be released when the
-// decoded data has been released.
-func (l *pushProcessingLimiter) acquire(ctx context.Context) (*pushProcessingSlot, error) {
-	// The client may have gone while the request was waiting for another limit.
+// acquire waits for a slot, in order of arrival. Requests that resume after waitForNetwork go first, because they hold
+// decoded data, and they aren't rejected, because that would waste the work that has been done for them.
+func (l *pushProcessingLimiter) acquire(ctx context.Context, resumes bool) error {
+	// The client may have gone while the request was waiting for something else.
 	if ctx.Err() != nil {
-		return nil, context.Cause(ctx)
+		return context.Cause(ctx)
 	}
 
 	select {
 	case l.slots <- struct{}{}:
 		l.waitDuration.Observe(0)
+		return nil
 	default:
-		if err := l.wait(ctx); err != nil {
-			return nil, err
-		}
 	}
-	return &pushProcessingSlot{limiter: l, held: true, processing: 1}, nil
-}
 
-func (l *pushProcessingLimiter) wait(ctx context.Context) error {
 	start := time.Now()
 	l.waiting.Inc()
 	defer func() {
@@ -144,116 +124,76 @@ func (l *pushProcessingLimiter) wait(ctx context.Context) error {
 		l.waitDuration.Observe(time.Since(start).Seconds())
 	}()
 
-	timeout := time.NewTimer(l.maxWait)
-	defer timeout.Stop()
-
+	var (
+		resume  <-chan struct{}
+		timeout <-chan time.Time
+	)
+	if resumes {
+		resume = l.resume
+	} else {
+		timeout = time.After(l.maxWait)
+	}
 	select {
 	case l.slots <- struct{}{}:
 		return nil
-	case <-timeout.C:
+	case <-resume:
+		return nil
+	case <-timeout:
 		return errPushProcessingMaxWaitReached
 	case <-ctx.Done():
 		return context.Cause(ctx)
 	}
 }
 
-// pushProcessingSlot is what a request holds while it's processed. All methods can be called on nil, which is the slot
-// of a request that isn't limited.
+// pushProcessingSlot is what a request holds while it's processed. A request that is split by read compartment has more
+// than one part, and they share its slot.
 type pushProcessingSlot struct {
 	limiter *pushProcessingLimiter
 
-	mu   sync.Mutex
-	held bool
-	// processing is how many parts of the request are being processed. A request has more than one part when it's split
-	// by read compartment, and all the parts share its slot.
-	processing int
+	mu    sync.Mutex
+	held  bool
+	parts int // How many parts are being processed. The slot is freed when there are none.
 }
 
-// pushProcessingSlotFromContext returns the slot of the request that ctx belongs to, or nil if it isn't limited.
-func pushProcessingSlotFromContext(ctx context.Context) *pushProcessingSlot {
-	if rs, ok := ctx.Value(requestStateKey).(*requestState); ok {
-		return rs.pushProcessingSlot
-	}
-	return nil
-}
-
-// release frees the slot. It's safe to call it more than once.
-func (s *pushProcessingSlot) release() {
+// addParts can be called on nil, which is the slot of a request that isn't limited.
+func (s *pushProcessingSlot) addParts(n int) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.releaseLocked()
-}
 
-func (s *pushProcessingSlot) releaseLocked() {
-	if !s.held {
-		return
-	}
-	s.held = false
-
-	select {
-	case s.limiter.resume <- struct{}{}:
-	default:
-		<-s.limiter.slots
+	s.parts += n
+	if s.parts == 0 && s.held {
+		s.held = false
+		select {
+		case s.limiter.resume <- struct{}{}:
+		default:
+			<-s.limiter.slots
+		}
 	}
 }
 
-// split must be called before the request is split into parts that are processed concurrently. partDone must then be
-// called once for each of them.
-func (s *pushProcessingSlot) split(parts int) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.processing += parts - 1
-}
-
-// partDone frees the slot if no other part of the request is being processed.
-func (s *pushProcessingSlot) partDone() {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.processing--
-	if s.processing == 0 {
-		s.releaseLocked()
-	}
-}
-
-// waitForNetwork runs call, which waits for the network, without holding the slot. Otherwise, slow calls could take up
-// all the slots, and other requests would be rejected while the CPU is idle.
-//
-// If call succeeds, the request waits for a slot again. It goes before the requests that haven't been decoded yet, because
-// it holds decoded data. The wait has no time limit other than ctx, because rejecting the request at this point would
-// waste the work that has been done for it.
-func (s *pushProcessingSlot) waitForNetwork(ctx context.Context, call func() error) error {
-	if s == nil {
+// waitForNetwork runs call, which waits for the network, without holding the push processing slot of the request that ctx
+// belongs to. Otherwise, slow calls could take up all the slots, and other requests would be rejected while the CPU is
+// idle. If call succeeds, the request then waits for a slot again.
+func waitForNetwork(ctx context.Context, call func() error) error {
+	rs, _ := ctx.Value(requestStateKey).(*requestState)
+	if rs == nil || rs.pushProcessingSlot == nil {
 		return call()
 	}
 
-	s.partDone()
+	s := rs.pushProcessingSlot
+	s.addParts(-1)
 	err := call()
 
 	// It's fine to hold the lock while waiting for the slot, because no other part is being processed at that point.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.processing++
-	if err != nil || s.held {
-		return err
+	s.parts++
+	if err == nil && !s.held {
+		err = s.limiter.acquire(ctx, true)
+		s.held = err == nil
 	}
-
-	s.limiter.waiting.Inc()
-	defer s.limiter.waiting.Dec()
-	select {
-	case s.limiter.slots <- struct{}{}:
-	case <-s.limiter.resume:
-	case <-ctx.Done():
-		return context.Cause(ctx)
-	}
-	s.held = true
-	return nil
+	return err
 }

@@ -3067,17 +3067,15 @@ This error occurs when a distributor rejects a write request because the request
 
 How it **works**:
 
-- When `-distributor.push-processing-limit.enabled` is set, the distributor limits how many write requests it decodes and processes at the same time. By default, the limit is the number of CPUs that Go can use (`GOMAXPROCS`).
-- The limit protects the distributor from running out of memory, and from doing work that times out, when it receives more write requests than its CPU can process.
-- A write request over the limit waits for its turn, and is rejected after `-distributor.push-processing-limit.max-wait`. The client can retry it.
-- The time that a write request spends waiting for the network, for example for Kafka or the usage-tracker, doesn't count towards the limit. High latency there doesn't trigger this error by itself.
+- When `-distributor.push-processing-limit.enabled` is set, the distributor limits how many write requests it decodes and processes at the same time, so that it doesn't run out of memory or do work that times out when it's short of CPU.
+- A write request over the limit is rejected after `-distributor.push-processing-limit.max-wait`. The client can retry it.
+- The time spent waiting for the network, for example for Kafka or the usage-tracker, doesn't count towards the limit.
 
 How to **fix** it:
 
-- Check the CPU utilization of the distributors. If it's high, scale out the distributors.
-- Check the `cortex_distributor_push_processing_wait_duration_seconds` and `cortex_distributor_push_processing_waiting_requests` metrics to see how long write requests wait, and whether all distributors are affected.
-- Check `cortex_discarded_requests_total{reason="distributor_max_push_processing_wait"}` to see which tenants have their write requests rejected. Write requests are processed in order of arrival, so the affected tenants aren't necessarily the ones causing the load.
-- If the CPU utilization is low, write requests are waiting for something else than the CPU or the network while they're processed. Consider increasing `-distributor.push-processing-limit.max-concurrency`.
+- Check the CPU utilization of the distributors. If it's high, scale out the distributors. Otherwise, consider increasing `-distributor.push-processing-limit.max-concurrency`.
+- Check `cortex_distributor_push_processing_wait_duration_seconds` to see how long write requests wait, and whether all distributors are affected.
+- Check `cortex_discarded_requests_total{reason="distributor_max_push_processing_wait"}` to see which tenants are affected. They aren't necessarily the ones causing the load, because write requests are processed in order of arrival.
 
 ### err-mimir-ingester-max-ingestion-rate
 

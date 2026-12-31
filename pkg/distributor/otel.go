@@ -143,9 +143,7 @@ func OTLPHandler(
 			}
 			return &req.WriteRequest, cleanup, uncompressedSize, nil
 		}
-		req := newRequest(supplier)
-		req.contentLength = r.ContentLength
-		req.bufferBody = func() { bufferHTTPBody(r, maxRecvMsgSize) }
+		req := newHTTPRequest(r, maxRecvMsgSize, supplier)
 		req.onInit = func() {
 			req.nameValidationSchemeOverride = schemeOverride
 		}

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -19,8 +20,6 @@ import (
 	"github.com/golang/snappy"
 	"github.com/grafana/dskit/kv"
 	"github.com/grafana/dskit/kv/consul"
-	"github.com/grafana/dskit/services"
-	"github.com/grafana/dskit/tenant"
 	"github.com/grafana/dskit/user"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
@@ -34,61 +33,75 @@ import (
 	"github.com/grafana/mimir/pkg/util/testkafka"
 )
 
-func TestPushProcessingLimitConfig_Validate(t *testing.T) {
+func TestPushProcessingLimitConfig(t *testing.T) {
+	for _, cfg := range []PushProcessingLimitConfig{{MaxConcurrency: -1}, {MaxWait: -1}} {
+		require.ErrorIs(t, cfg.Validate(), errInvalidPushProcessingLimit)
+	}
 	require.NoError(t, (&PushProcessingLimitConfig{}).Validate())
-	require.NoError(t, (&PushProcessingLimitConfig{Enabled: true, MaxConcurrency: 1, MaxWait: time.Second}).Validate())
-	require.ErrorIs(t, (&PushProcessingLimitConfig{MaxConcurrency: -1}).Validate(), errInvalidPushProcessingLimit)
-	require.ErrorIs(t, (&PushProcessingLimitConfig{MaxWait: -1}).Validate(), errInvalidPushProcessingLimit)
-}
 
-func TestPushProcessingLimiter_Concurrency(t *testing.T) {
 	require.Nil(t, newPushProcessingLimiter(PushProcessingLimitConfig{MaxConcurrency: 1}, nil))
 	require.Equal(t, runtime.GOMAXPROCS(0), cap(newPushProcessingLimiter(PushProcessingLimitConfig{Enabled: true}, nil).slots))
 	require.Equal(t, 3, cap(newPushProcessingLimiter(PushProcessingLimitConfig{Enabled: true, MaxConcurrency: 3}, nil).slots))
 }
 
-func TestPushProcessingLimiter_Acquire(t *testing.T) {
-	newLimiter := func(reg prometheus.Registerer) *pushProcessingLimiter {
-		return newPushProcessingLimiter(PushProcessingLimitConfig{Enabled: true, MaxConcurrency: 1, MaxWait: time.Second}, reg)
-	}
+// newTestPushProcessingSlot returns the only slot of a new limiter, and the context of the request that holds it.
+func newTestPushProcessingSlot(t *testing.T, reg prometheus.Registerer) (context.Context, *pushProcessingSlot) {
+	l := newPushProcessingLimiter(PushProcessingLimitConfig{Enabled: true, MaxConcurrency: 1, MaxWait: time.Second}, reg)
+	require.NoError(t, l.acquire(t.Context(), false))
+	slot := &pushProcessingSlot{limiter: l, held: true, parts: 1}
+	return context.WithValue(t.Context(), requestStateKey, &requestState{pushProcessingSlot: slot}), slot
+}
 
-	t.Run("requests get their turn in order of arrival", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			l := newLimiter(nil)
-			slot, err := l.acquire(t.Context())
-			require.NoError(t, err)
+func TestPushProcessingLimiter(t *testing.T) {
+	for name, test := range map[string]func(t *testing.T){
+		"requests get a slot in order of arrival, but the ones that resume go first": func(t *testing.T) {
+			ctx, slot := newTestPushProcessingSlot(t, nil)
+			l := slot.limiter
 
-			var order []int
-			for i := range 3 {
+			var order []string
+			finishCall := make(chan struct{})
+			go func() {
+				require.NoError(t, waitForNetwork(ctx, func() error { <-finishCall; return nil }))
+				order = append(order, "resumed")
+				slot.addParts(-1)
+			}()
+			synctest.Wait()
+
+			// The slot is free during the call.
+			require.NoError(t, l.acquire(t.Context(), false))
+			other := &pushProcessingSlot{limiter: l, held: true, parts: 1}
+			for _, name := range []string{"first", "second"} {
 				go func() {
-					slot, err := l.acquire(t.Context())
-					require.NoError(t, err)
-					order = append(order, i)
-					slot.release()
+					require.NoError(t, l.acquire(t.Context(), false))
+					order = append(order, name)
+					<-l.slots
 				}()
 				synctest.Wait()
 			}
-			require.Empty(t, order)
-
-			slot.release()
+			close(finishCall)
 			synctest.Wait()
-			require.Equal(t, []int{0, 1, 2}, order)
-			require.Empty(t, l.slots)
-		})
-	})
+			require.EqualValues(t, 3, l.waiting.Load())
 
-	t.Run("a request that waits too long is rejected", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
+			other.addParts(-1)
+			synctest.Wait()
+			require.Equal(t, []string{"resumed", "first", "second"}, order)
+			require.Empty(t, l.slots)
+			require.Zero(t, l.waiting.Load())
+		},
+		"a request that resumes waits without a time limit": func(t *testing.T) {
+			ctx, slot := newTestPushProcessingSlot(t, nil)
+			require.NoError(t, waitForNetwork(ctx, func() error {
+				time.AfterFunc(time.Minute, func() { <-slot.limiter.slots })
+				return slot.limiter.acquire(t.Context(), false)
+			}))
+			require.Len(t, slot.limiter.slots, 1)
+		},
+		"a request that waits too long is rejected": func(t *testing.T) {
 			reg := prometheus.NewPedanticRegistry()
-			l := newLimiter(reg)
-			slot, err := l.acquire(t.Context())
-			require.NoError(t, err)
+			_, slot := newTestPushProcessingSlot(t, reg)
 
 			done := make(chan error, 1)
-			go func() {
-				_, err := l.acquire(t.Context())
-				done <- err
-			}()
+			go func() { done <- slot.limiter.acquire(t.Context(), false) }()
 			time.Sleep(time.Second - 1)
 			synctest.Wait()
 			require.Empty(t, done)
@@ -104,47 +117,74 @@ func TestPushProcessingLimiter_Acquire(t *testing.T) {
 				cortex_distributor_push_processing_waiting_requests 1
 			`), "cortex_distributor_instance_limits", "cortex_distributor_push_processing_requests", "cortex_distributor_push_processing_waiting_requests"))
 
-			err = <-done
+			err := <-done
 			require.ErrorIs(t, err, errPushProcessingMaxWaitReached)
 			require.Equal(t, http.StatusServiceUnavailable, toHTTPStatus(err))
-			require.Zero(t, l.waiting.Load())
-
-			// The rejected request didn't take the turn of the next one.
-			slot.release()
-			_, err = l.acquire(t.Context())
-			require.NoError(t, err)
-		})
-	})
-
-	t.Run("releasing more than once frees a single slot", func(t *testing.T) {
-		l := newLimiter(nil)
-		slot, err := l.acquire(t.Context())
-		require.NoError(t, err)
-		slot.release()
-
-		_, err = l.acquire(t.Context())
-		require.NoError(t, err)
-		slot.release()
-		require.Len(t, l.slots, 1)
-	})
-
-	t.Run("a canceled request is not processed", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			l := newLimiter(nil)
-			ctx, cancel := context.WithCancel(t.Context())
-			slot, err := l.acquire(ctx)
-			require.NoError(t, err)
-
+			slot.addParts(-1)
+			require.Empty(t, slot.limiter.slots)
+		},
+		"a canceled request doesn't get a slot": func(t *testing.T) {
+			ctx, slot := newTestPushProcessingSlot(t, nil)
+			ctx, cancel := context.WithCancel(ctx)
 			time.AfterFunc(time.Millisecond, cancel)
-			_, err = l.acquire(ctx)
-			require.ErrorIs(t, err, context.Canceled)
+			require.ErrorIs(t, slot.limiter.acquire(ctx, false), context.Canceled)
+			require.ErrorIs(t, waitForNetwork(ctx, func() error { return nil }), context.Canceled)
+			slot.addParts(-1)
+			require.Empty(t, slot.limiter.slots)
+		},
+		"a request doesn't wait for a slot after a failed call": func(t *testing.T) {
+			errCall := errors.New("call failed")
+			ctx, slot := newTestPushProcessingSlot(t, nil)
+			require.ErrorIs(t, waitForNetwork(ctx, func() error { return errCall }), errCall)
+			slot.addParts(-1)
+			require.Empty(t, slot.limiter.slots)
+			require.ErrorIs(t, waitForNetwork(t.Context(), func() error { return errCall }), errCall, "without a slot")
+		},
+		"a split request holds its slot while any of its parts is processed": func(t *testing.T) {
+			ctx, slot := newTestPushProcessingSlot(t, nil)
+			slot.addParts(1)
 
-			slot.release()
-			_, err = l.acquire(ctx)
-			require.ErrorIs(t, err, context.Canceled)
-			require.Empty(t, l.slots)
-		})
-	})
+			finishCalls := make(chan struct{})
+			for range 2 {
+				require.Len(t, slot.limiter.slots, 1)
+				go func() {
+					require.NoError(t, waitForNetwork(ctx, func() error { <-finishCalls; return nil }))
+				}()
+				synctest.Wait()
+			}
+			require.Empty(t, slot.limiter.slots)
+
+			close(finishCalls)
+			synctest.Wait()
+			for range 2 {
+				require.Len(t, slot.limiter.slots, 1)
+				slot.addParts(-1)
+			}
+			require.Empty(t, slot.limiter.slots)
+		},
+	} {
+		t.Run(name, func(t *testing.T) { synctest.Test(t, test) })
+	}
+}
+
+func preparePushProcessingLimitDistributor(t *testing.T, configure func(cfg *prepConfig)) (*Distributor, *prometheus.Registry) {
+	cfg := prepConfig{
+		numDistributors:         1,
+		ingestStorageEnabled:    true,
+		ingestStoragePartitions: 1,
+		limits:                  prepareDefaultLimits(),
+		configure:               func(*Config) {},
+	}
+	if configure != nil {
+		configure(&cfg)
+	}
+	configureDistributor := cfg.configure
+	cfg.configure = func(cfg *Config) {
+		cfg.PushProcessingLimit = PushProcessingLimitConfig{Enabled: true, MaxConcurrency: 1, MaxWait: 100 * time.Millisecond}
+		configureDistributor(cfg)
+	}
+	ds, _, regs, _ := prepare(t, cfg)
+	return ds[0], regs[0]
 }
 
 func TestDistributor_PushProcessingLimit(t *testing.T) {
@@ -161,15 +201,10 @@ func TestDistributor_PushProcessingLimit(t *testing.T) {
 		processing      = make(chan struct{}, 10)
 		allowProcessing = make(chan struct{})
 	)
-	ds, _, regs, _ := prepare(t, prepConfig{
-		numDistributors:         1,
-		ingestStorageEnabled:    true,
-		ingestStoragePartitions: 1,
-		ingestStorageKafka:      cluster,
-		limits:                  prepareDefaultLimits(),
-		configure: func(cfg *Config) {
+	d, reg := preparePushProcessingLimitDistributor(t, func(cfg *prepConfig) {
+		cfg.ingestStorageKafka = cluster
+		cfg.configure = func(cfg *Config) {
 			cfg.RemoteTimeout = 10 * time.Second
-			cfg.PushProcessingLimit = PushProcessingLimitConfig{Enabled: true, MaxConcurrency: 1, MaxWait: 100 * time.Millisecond}
 			cfg.PushWrappers = append(cfg.PushWrappers, func(next PushFunc) PushFunc {
 				return func(ctx context.Context, req *Request) error {
 					processing <- struct{}{}
@@ -177,9 +212,8 @@ func TestDistributor_PushProcessingLimit(t *testing.T) {
 					return next(ctx, req)
 				}
 			})
-		},
+		}
 	})
-	d := ds[0]
 	ctx := user.InjectOrgID(t.Context(), "user")
 
 	push := func() (decoded *bool, done chan error) {
@@ -200,7 +234,7 @@ func TestDistributor_PushProcessingLimit(t *testing.T) {
 	decoded, second := push()
 	require.ErrorIs(t, <-second, errPushProcessingMaxWaitReached)
 	require.False(t, *decoded)
-	require.NoError(t, testutil.GatherAndCompare(regs[0], strings.NewReader(`
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
 		# HELP cortex_distributor_instance_rejected_requests_total Requests discarded for hitting per-instance limits
 		# TYPE cortex_distributor_instance_rejected_requests_total counter
 		cortex_distributor_instance_rejected_requests_total{reason="distributor_max_inflight_push_requests"} 0
@@ -232,23 +266,15 @@ func TestDistributor_PushProcessingLimit(t *testing.T) {
 }
 
 func TestDistributor_PushProcessingLimitIsReleasedOnFailure(t *testing.T) {
-	ds, _, _, _ := prepare(t, prepConfig{
-		numDistributors:         1,
-		ingestStorageEnabled:    true,
-		ingestStoragePartitions: 1,
-		limits:                  prepareDefaultLimits(),
-		configure: func(cfg *Config) {
-			cfg.PushProcessingLimit = PushProcessingLimitConfig{Enabled: true, MaxConcurrency: 1}
-		},
-	})
+	d, _ := preparePushProcessingLimitDistributor(t, nil)
 	ctx := user.InjectOrgID(t.Context(), "user")
 
 	for range 3 {
-		err := ds[0].PushWithMiddlewares(ctx, newRequest(func() (*mimirpb.WriteRequest, func(), int, error) {
+		err := d.PushWithMiddlewares(ctx, newRequest(func() (*mimirpb.WriteRequest, func(), int, error) {
 			return nil, nil, 0, context.DeadlineExceeded
 		}))
 		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Empty(t, ds[0].pushProcessingLimiter.slots)
+		require.Empty(t, d.pushProcessingLimiter.slots)
 	}
 }
 
@@ -261,303 +287,193 @@ func TestDistributor_PushProcessingLimitRequiresIngestStorageOnly(t *testing.T) 
 		"ingesters and ingest storage": {ingestStorage: true, sendToIngesters: true, expected: false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ds, _, _, _ := prepare(t, prepConfig{
-				numDistributors:         1,
-				numIngesters:            1,
-				happyIngesters:          1,
-				replicationFactor:       1,
-				ingestStorageEnabled:    tc.ingestStorage,
-				ingestStoragePartitions: 1,
-				limits:                  prepareDefaultLimits(),
-				configure: func(cfg *Config) {
-					cfg.PushProcessingLimit.Enabled = true
+			d, _ := preparePushProcessingLimitDistributor(t, func(cfg *prepConfig) {
+				cfg.numIngesters, cfg.happyIngesters, cfg.replicationFactor = 1, 1, 1
+				cfg.ingestStorageEnabled = tc.ingestStorage
+				cfg.configure = func(cfg *Config) {
 					cfg.IngestStorageConfig.Migration.DistributorSendToIngestersEnabled = tc.sendToIngesters
-				},
+				}
 			})
-			require.Equal(t, tc.expected, ds[0].pushProcessingLimiter != nil)
+			require.Equal(t, tc.expected, d.pushProcessingLimiter != nil)
 		})
 	}
 }
 
-func TestPushProcessingSlot_WaitForNetwork(t *testing.T) {
-	errCall := errors.New("call failed")
-	newSlot := func(t *testing.T) *pushProcessingSlot {
-		slot, err := newPushProcessingLimiter(PushProcessingLimitConfig{Enabled: true, MaxConcurrency: 1, MaxWait: time.Second}, nil).acquire(t.Context())
-		require.NoError(t, err)
-		return slot
-	}
+// blockingCall stands in for a call over the network. It blocks until finish is closed.
+type blockingCall struct{ started, finish chan struct{} }
 
-	t.Run("the slot is free during the call, and the request then waits for it without a time limit", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			slot := newSlot(t)
-			var other *pushProcessingSlot
-			done := make(chan error, 1)
-			go func() {
-				done <- slot.waitForNetwork(t.Context(), func() (err error) {
-					other, err = slot.limiter.acquire(t.Context())
-					return err
-				})
-			}()
-
-			time.Sleep(time.Minute)
-			require.Empty(t, done)
-			require.EqualValues(t, 1, slot.limiter.waiting.Load())
-
-			other.release()
-			require.NoError(t, <-done)
-			require.Zero(t, slot.limiter.waiting.Load())
-			require.Len(t, slot.limiter.slots, 1)
-
-			slot.release()
-			require.Empty(t, slot.limiter.slots)
-		})
-	})
-
-	t.Run("after the call, the request goes before the ones that haven't started", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			slot := newSlot(t)
-			l := slot.limiter
-
-			var (
-				order []string
-				other *pushProcessingSlot
-			)
-			go func() {
-				require.NoError(t, slot.waitForNetwork(t.Context(), func() (err error) {
-					other, err = l.acquire(t.Context())
-					require.NoError(t, err)
-
-					// This request is in the queue before the call ends.
-					go func() {
-						slot, err := l.acquire(t.Context())
-						require.NoError(t, err)
-						order = append(order, "new")
-						slot.release()
-					}()
-					time.Sleep(time.Millisecond)
-					return nil
-				}))
-				order = append(order, "resumed")
-				slot.release()
-			}()
-			time.Sleep(10 * time.Millisecond)
-			require.Empty(t, order)
-
-			other.release()
-			synctest.Wait()
-			require.Equal(t, []string{"resumed", "new"}, order)
-			require.Empty(t, l.slots)
-		})
-	})
-
-	t.Run("the request doesn't wait for a slot after a failed call", func(t *testing.T) {
-		slot := newSlot(t)
-		require.ErrorIs(t, slot.waitForNetwork(t.Context(), func() error { return errCall }), errCall)
-		require.Empty(t, slot.limiter.slots)
-
-		slot.release()
-		require.Empty(t, slot.limiter.slots)
-	})
-
-	t.Run("the request stops waiting for a slot when it's canceled", func(t *testing.T) {
-		slot := newSlot(t)
-		ctx, cancel := context.WithCancel(t.Context())
-		require.ErrorIs(t, slot.waitForNetwork(ctx, func() error {
-			_, err := slot.limiter.acquire(t.Context())
-			cancel()
-			return err
-		}), context.Canceled)
-
-		// The slot now belongs to the other request.
-		slot.release()
-		require.Len(t, slot.limiter.slots, 1)
-	})
-
-	t.Run("a split request frees the slot while none of its parts is processed", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			slot := newSlot(t)
-			slot.split(3)
-			slot.partDone()
-
-			var (
-				calls = []chan struct{}{make(chan struct{}), make(chan struct{})}
-				done  = make(chan error, len(calls))
-			)
-			for i, call := range calls {
-				require.Len(t, slot.limiter.slots, 1, "part %d is still processed", i)
-				go func() {
-					done <- slot.waitForNetwork(t.Context(), func() error { <-call; return nil })
-				}()
-				synctest.Wait()
-			}
-			require.Empty(t, slot.limiter.slots)
-
-			for _, call := range calls {
-				close(call)
-				require.NoError(t, <-done)
-				require.Len(t, slot.limiter.slots, 1)
-			}
-
-			slot.partDone()
-			require.Len(t, slot.limiter.slots, 1)
-			slot.partDone()
-			require.Empty(t, slot.limiter.slots)
-		})
-	})
-
-	t.Run("a request without a slot only makes the call", func(t *testing.T) {
-		require.Nil(t, pushProcessingSlotFromContext(t.Context()))
-		require.ErrorIs(t, pushProcessingSlotFromContext(t.Context()).waitForNetwork(t.Context(), func() error { return errCall }), errCall)
-	})
+func (c blockingCall) wait() {
+	c.started <- struct{}{}
+	<-c.finish
 }
 
-func TestDistributor_PushProcessingLimitDoesNotCoverUsageTrackerCalls(t *testing.T) {
-	const numCompartments = 3
-	router := compartmentsTestRouter(numCompartments)
-	metrics := []string{"metric_a", "metric_d"}
-	require.NotEqual(t, router.CompartmentForMetric("slow", metrics[0]), router.CompartmentForMetric("slow", metrics[1]))
+type blockingKV struct {
+	kv.Client
+	call blockingCall
+}
 
-	for name, prepareDistributor := range map[string]func(t *testing.T) *Distributor{
-		"without compartments": func(t *testing.T) *Distributor {
-			ds, _, _, _ := prepare(t, prepConfig{numDistributors: 1, ingestStorageEnabled: true, ingestStoragePartitions: 1, limits: prepareDefaultLimits()})
-			return ds[0]
+func (c blockingKV) CAS(ctx context.Context, key string, f func(in any) (out any, retry bool, err error)) error {
+	c.call.wait()
+	return c.Client.CAS(ctx, key, f)
+}
+
+type blockingBody struct {
+	io.Reader
+	call blockingCall
+	once *sync.Once
+}
+
+func (b blockingBody) Read(p []byte) (int, error) {
+	b.once.Do(b.call.wait)
+	return b.Reader.Read(p)
+}
+
+func TestDistributor_PushProcessingSlotIsFreeWhileWaitingForNetwork(t *testing.T) {
+	request := func() *mimirpb.WriteRequest {
+		var series []mimirpb.PreallocTimeseries
+		for _, metric := range []string{"metric_a", "metric_d"} { // In different read compartments.
+			series = append(series, makeTimeseries([]string{model.MetricNameLabel, metric, "cluster", "cluster", "__replica__", "replica"}, makeSamples(time.Now().UnixMilli(), 1), nil, nil))
+		}
+		return &mimirpb.WriteRequest{Timeseries: series}
+	}
+	push := func(ctx context.Context, d *Distributor) error {
+		_, err := d.Push(ctx, request())
+		return err
+	}
+	withUsageTracker := func(d *Distributor, call blockingCall) *Distributor {
+		usageTracker := &usageTrackerClientMock{}
+		usageTracker.On("CanTrackAsync", mock.Anything).Return(false)
+		usageTracker.On("TrackSeries", mock.Anything, mock.Anything, mock.Anything).Run(func(mock.Arguments) { call.wait() }).Return([]uint64(nil), nil)
+		d.usageTrackerClient = usageTracker
+		return d
+	}
+
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, call blockingCall) *Distributor
+		push    func(ctx context.Context, d *Distributor, call blockingCall) error
+		calls   int
+	}{
+		"usage-tracker": {
+			prepare: func(t *testing.T, call blockingCall) *Distributor {
+				d, _ := preparePushProcessingLimitDistributor(t, nil)
+				return withUsageTracker(d, call)
+			},
+			calls: 1,
 		},
-		"with a request that is split by read compartment": func(t *testing.T) *Distributor {
-			d, _, _ := prepareCompartmentsTestDistributor(t, numCompartments)
-			return d
+		"usage-tracker, when the request is split by read compartment": {
+			prepare: func(t *testing.T, call blockingCall) *Distributor {
+				d, _, _ := prepareCompartmentsTestDistributor(t, 3)
+				d.pushProcessingLimiter = newPushProcessingLimiter(PushProcessingLimitConfig{Enabled: true, MaxConcurrency: 1}, nil)
+				return withUsageTracker(d, call)
+			},
+			calls: 2,
+		},
+		"HA tracker": {
+			prepare: func(t *testing.T, call blockingCall) *Distributor {
+				store, closer := consul.NewInMemoryClient(GetReplicaDescCodec(), log.NewNopLogger(), nil)
+				t.Cleanup(func() { require.NoError(t, closer.Close()) })
+				d, _ := preparePushProcessingLimitDistributor(t, func(cfg *prepConfig) {
+					cfg.limits.AcceptHASamples = true
+					cfg.configure = func(cfg *Config) {
+						cfg.HATrackerConfig = HATrackerConfig{EnableHATracker: true, KVStore: kv.Config{Mock: blockingKV{store, call}}}
+					}
+				})
+				return d
+			},
+			calls: 1,
+		},
+		"HTTP body": {
+			prepare: func(t *testing.T, _ blockingCall) *Distributor {
+				d, _ := preparePushProcessingLimitDistributor(t, nil)
+				return d
+			},
+			push: func(ctx context.Context, d *Distributor, call blockingCall) error {
+				protobuf, err := request().Marshal()
+				if err != nil {
+					return err
+				}
+				body := blockingBody{bytes.NewReader(snappy.Encode(nil, protobuf)), call, &sync.Once{}}
+				response := httptest.NewRecorder()
+				Handler(1<<20, nil, nil, false, false, d.limits, RetryConfig{}, d.PushWithMiddlewares, newPushMetrics(prometheus.NewRegistry()), log.NewNopLogger()).
+					ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodPost, "/", body))
+				if response.Code != http.StatusOK {
+					return errors.New(response.Body.String())
+				}
+				return nil
+			},
+			calls: 1,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			d := prepareDistributor(t)
-			d.pushProcessingLimiter = newPushProcessingLimiter(PushProcessingLimitConfig{Enabled: true, MaxConcurrency: 1, MaxWait: 5 * time.Second}, nil)
+			call := blockingCall{started: make(chan struct{}), finish: make(chan struct{})}
+			d := tc.prepare(t, call)
+			ctx := user.InjectOrgID(t.Context(), "user")
 
-			expectedCalls := 1
-			if d.cfg.Compartments.Enabled {
-				expectedCalls = 2
+			done := make(chan error, 1)
+			go func() {
+				if tc.push != nil {
+					done <- tc.push(ctx, d, call)
+				} else {
+					done <- push(ctx, d)
+				}
+			}()
+			for range tc.calls {
+				select {
+				case <-call.started:
+				case err := <-done:
+					t.Fatalf("the request didn't wait for the network: %v", err)
+				}
 			}
-			calls, finishCalls := make(chan struct{}, 10), make(chan struct{})
-			isSlow := func(userID string) bool { return tenant.TrimMetadata(userID) == "slow" }
-			usageTracker := &usageTrackerClientMock{}
-			usageTracker.On("CanTrackAsync", mock.MatchedBy(isSlow)).Return(false)
-			usageTracker.On("CanTrackAsync", mock.Anything).Return(true)
-			usageTracker.On("TrackSeriesAsync", mock.Anything, mock.Anything, mock.Anything).Return(nil)
-			usageTracker.On("TrackSeries", mock.Anything, mock.MatchedBy(isSlow), mock.Anything).Run(func(mock.Arguments) {
-				calls <- struct{}{}
-				<-finishCalls
-			}).Return([]uint64(nil), nil)
-			d.usageTrackerClient = usageTracker
+			require.Empty(t, d.pushProcessingLimiter.slots)
 
-			push := func(userID string) error {
-				_, err := d.Push(user.InjectOrgID(t.Context(), userID), &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
-					makeTimeseries([]string{model.MetricNameLabel, metrics[0]}, makeSamples(time.Now().UnixMilli(), 1), nil, nil),
-					makeTimeseries([]string{model.MetricNameLabel, metrics[1]}, makeSamples(time.Now().UnixMilli(), 2), nil, nil),
-				}})
-				return err
-			}
-
-			slow := make(chan error, 1)
-			go func() { slow <- push("slow") }()
-			for range expectedCalls {
-				<-calls
-			}
-
-			// The slow calls don't hold the only slot.
-			require.NoError(t, push("other"))
-			require.Empty(t, slow)
-
-			close(finishCalls)
-			require.NoError(t, <-slow)
+			close(call.finish)
+			require.NoError(t, <-done)
 			require.Empty(t, d.pushProcessingLimiter.slots)
 		})
 	}
 }
 
-type blockingCASClient struct {
-	kv.Client
-	started, finish chan struct{}
-}
+type inMemoryBody struct{ *bytes.Buffer }
 
-func (c blockingCASClient) CAS(ctx context.Context, key string, f func(in any) (out any, retry bool, err error)) error {
-	close(c.started)
-	<-c.finish
-	return c.Client.CAS(ctx, key, f)
-}
+func (inMemoryBody) Close() error                 { return nil }
+func (b inMemoryBody) BytesBuffer() *bytes.Buffer { return b.Buffer }
 
-func TestHATracker_NewClusterDoesNotHoldPushProcessingSlot(t *testing.T) {
-	kvStore, closer := consul.NewInMemoryClient(GetReplicaDescCodec(), log.NewNopLogger(), nil)
-	t.Cleanup(func() { require.NoError(t, closer.Close()) })
-	client := blockingCASClient{Client: kvStore, started: make(chan struct{}), finish: make(chan struct{})}
-	tracker, err := newHaTracker(HATrackerConfig{EnableHATracker: true, KVStore: kv.Config{Mock: client}},
-		trackerLimits{maxClusters: 1, updateTimeout: time.Second, failoverTimeout: time.Second}, nil, log.NewNopLogger())
-	require.NoError(t, err)
-	require.NoError(t, services.StartAndAwaitRunning(t.Context(), tracker))
-	t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(context.Background(), tracker)) })
+func TestRequest_BufferBody(t *testing.T) {
+	const maxSize = 4
+	for name, tc := range map[string]struct {
+		body          io.Reader
+		contentLength int64
+		expected      string
+		expectedErr   error
+	}{
+		"known size":   {body: strings.NewReader("1234"), contentLength: 4, expected: "1234"},
+		"unknown size": {body: strings.NewReader("1234"), contentLength: -1, expected: "1234"},
+		"too large":    {body: strings.NewReader("123456"), contentLength: -1, expected: "12345"},
+		// The HTTP server returns this error once, and then io.EOF.
+		"cut off": {body: io.MultiReader(strings.NewReader("12"), iotest.ErrReader(io.ErrUnexpectedEOF)), contentLength: 4, expected: "12", expectedErr: io.ErrUnexpectedEOF},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &http.Request{Body: io.NopCloser(tc.body), ContentLength: tc.contentLength}
+			newHTTPRequest(r, maxSize, nil).bufferBody()
+			_, _ = io.Copy(io.Discard, tc.body)
 
-	slot, err := newPushProcessingLimiter(PushProcessingLimitConfig{Enabled: true, MaxConcurrency: 1}, nil).acquire(t.Context())
-	require.NoError(t, err)
-	ctx := context.WithValue(t.Context(), requestStateKey, &requestState{pushProcessingSlot: slot})
-
-	done := make(chan error, 1)
-	go func() { done <- tracker.checkReplica(ctx, "user", "cluster", "replica", time.Now(), time.Now()) }()
-	<-client.started
-	require.Empty(t, slot.limiter.slots)
-
-	close(client.finish)
-	require.NoError(t, <-done)
-	require.Len(t, slot.limiter.slots, 1)
-}
-
-func TestDistributor_PushProcessingLimitDoesNotCoverSlowUploads(t *testing.T) {
-	ds, _, _, _ := prepare(t, prepConfig{
-		numDistributors:         1,
-		ingestStorageEnabled:    true,
-		ingestStoragePartitions: 1,
-		limits:                  prepareDefaultLimits(),
-		configure: func(cfg *Config) {
-			cfg.PushProcessingLimit = PushProcessingLimitConfig{Enabled: true, MaxConcurrency: 1, MaxWait: 5 * time.Second}
-		},
-	})
-	d := ds[0]
-	handler := Handler(1<<20, nil, nil, false, false, d.limits, RetryConfig{}, d.PushWithMiddlewares, newPushMetrics(prometheus.NewRegistry()), log.NewNopLogger())
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handler.ServeHTTP(w, r.WithContext(user.InjectOrgID(r.Context(), "user")))
-	}))
-	t.Cleanup(server.Close)
-
-	protobuf, err := mockWriteRequest([]mimirpb.LabelAdapter{{Name: "__name__", Value: "test"}}, 1, time.Now().UnixMilli()).Marshal()
-	require.NoError(t, err)
-	body := snappy.Encode(nil, protobuf)
-	push := func(body io.Reader) (int, error) {
-		res, err := http.Post(server.URL, "application/x-protobuf", body)
-		if err != nil {
-			return 0, err
-		}
-		return res.StatusCode, res.Body.Close()
+			actual, err := io.ReadAll(r.Body)
+			require.Equal(t, tc.expected, string(actual))
+			require.ErrorIs(t, err, tc.expectedErr)
+		})
 	}
 
-	upload, rest := io.Pipe()
-	type result struct {
-		status int
-		err    error
+	for name, body := range map[string]io.ReadCloser{
+		"already in memory":     inMemoryBody{bytes.NewBufferString("1234")},
+		"declared as too large": io.NopCloser(strings.NewReader("12345")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &http.Request{Body: body, ContentLength: 5}
+			if name == "already in memory" {
+				r.ContentLength = 4
+			}
+			newHTTPRequest(r, maxSize, nil).bufferBody()
+			require.Equal(t, body, r.Body)
+		})
 	}
-	slow := make(chan result, 1)
-	go func() {
-		status, err := push(upload)
-		slow <- result{status, err}
-	}()
-	_, err = rest.Write(body[:1])
-	require.NoError(t, err)
-	require.Eventually(t, func() bool { return d.inflightPushRequests.Load() == 1 }, 5*time.Second, time.Millisecond)
-
-	// The slow upload doesn't hold the only slot.
-	status, err := push(bytes.NewReader(body))
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, status)
-	require.Empty(t, slow)
-
-	_, err = rest.Write(body[1:])
-	require.NoError(t, err)
-	require.NoError(t, rest.Close())
-	require.Equal(t, result{status: http.StatusOK}, <-slow)
-	require.Empty(t, d.pushProcessingLimiter.slots)
 }

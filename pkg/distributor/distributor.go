@@ -1983,15 +1983,13 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 		compartmentWriteRequests = make([]*mimirpb.WriteRequest, len(readCompartments))
 		compartmentRequests      = make([]*Request, len(readCompartments))
 		unreleasedRequests       = atomic.NewInt64(int64(len(readCompartments)))
-		processingSlot           = pushProcessingSlotFromContext(ctx)
 	)
-	processingSlot.split(len(readCompartments))
+	pushReq.pushProcessingSlot.addParts(len(readCompartments) - 1)
 
 	// The requests of the read compartments use the decoded data of pushReq, so pushReq releases it after
 	// all of them. The max series limit returns the series that it rejects to the pool, so pushReq
 	// releases only the series that the requests of the read compartments kept.
 	releaseCompartmentRequest := func() {
-		processingSlot.partDone()
 		if unreleasedRequests.Dec() > 0 {
 			return
 		}
@@ -2014,6 +2012,7 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 		})
 		compartmentRequest.group = pushReq.group
 		compartmentRequest.readCompartment = compartment
+		compartmentRequest.pushProcessingSlot = pushReq.pushProcessingSlot
 		// Initialize the request now, so that its cleanup releases it even if no middleware reads it.
 		compartmentRequest.initWriteRequest()
 		compartmentRequests[i] = compartmentRequest
@@ -2154,7 +2153,7 @@ func (d *Distributor) trackTenantSeries(ctx context.Context, usageTrackerUserID 
 		d.trackSeriesAsync(ctx, usageTrackerUserID, seriesHashes)
 		return true, nil, nil
 	}
-	err = pushProcessingSlotFromContext(ctx).waitForNetwork(ctx, func() (err error) {
+	err = waitForNetwork(ctx, func() (err error) {
 		rejectedHashes, err = d.usageTrackerClient.TrackSeries(ctx, usageTrackerUserID, seriesHashes)
 		return err
 	})
@@ -2514,24 +2513,19 @@ func (d *Distributor) limitsMiddleware(next PushFunc) PushFunc {
 		}
 
 		if d.pushProcessingLimiter != nil {
-			// Read the body first, so that a slow upload doesn't hold a slot.
-			if pushReq.bufferBody != nil {
-				pushReq.bufferBody()
-			}
-
-			slot, err := d.pushProcessingLimiter.acquire(ctx)
-			if err != nil {
+			pushReq.bufferBody() // So that a slow upload doesn't hold a slot.
+			if err := d.pushProcessingLimiter.acquire(ctx, false); err != nil {
 				if errors.Is(err, errPushProcessingMaxWaitReached) {
 					d.rejectedRequests.WithLabelValues(reasonDistributorMaxPushProcessingWait).Inc()
 					d.discardedRequestsPushProcessingWait.WithLabelValues(userID).Inc()
 				}
 				return err
 			}
-			// Ingest storage releases the decoded request before it waits for the backend. The cleanup covers
-			// requests that don't get that far.
-			rs.pushProcessingSlot = slot
-			pushReq.onRelease = slot.release
-			pushReq.AddCleanup(slot.release)
+			rs.pushProcessingSlot = &pushProcessingSlot{limiter: d.pushProcessingLimiter, held: true, parts: 1}
+			pushReq.pushProcessingSlot = rs.pushProcessingSlot
+			// Ingest storage releases the request before it waits for the backend. The cleanup covers the requests
+			// that don't get that far.
+			pushReq.AddCleanup(pushReq.releaseWriteRequest)
 		}
 
 		// Note that we don't enforce the per-user ingestion rate limit here since we need to apply validation
