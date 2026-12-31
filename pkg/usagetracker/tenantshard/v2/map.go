@@ -7,6 +7,7 @@ package v2
 
 import (
 	"math"
+	"math/bits"
 	"sync"
 
 	"go.uber.org/atomic"
@@ -26,6 +27,8 @@ const (
 	// 64-byte cache line. The number of groups is always a multiple of it, see numGroups.
 	// Cleanup is unrolled by hand for exactly this value.
 	groupsPerBlock = 8
+
+	putBatchSize = 16
 )
 
 // Map is an open-addressing hash map based on Abseil's flat_hash_map.
@@ -186,6 +189,76 @@ func (m *Map) Put(key uint64, value clock.Minutes, series, limit *atomic.Uint64,
 			i = 0
 		}
 	}
+}
+
+// PutBatch inserts each key in keys with value, appending created and rejected keys to the given slices.
+// It has the same semantics as calling Put for each key in order.
+func (m *Map) PutBatch(keys []uint64, value clock.Minutes, series, limit *atomic.Uint64, track bool, created, rejected []uint64) ([]uint64, []uint64) {
+	if value >= 0xfe {
+		panic("value is too large")
+	}
+	want := xor(value)
+
+	for len(keys) >= putBatchSize {
+		chunk := (*[putBatchSize]uint64)(keys)
+		keys = keys[putBatchSize:]
+
+		idx, ks, ds := m.index, m.keys, m.data
+		var (
+			ps      [putBatchSize]uint32
+			matches [putBatchSize]bitset
+			slot    [putBatchSize]uint32
+			hits    uint32
+		)
+
+		// Split index and key probes into separate loops so independent cache-line misses overlap.
+		for w, key := range chunk {
+			pfx, sfx := splitHash(key)
+			p := probeStart(sfx, len(idx))
+			ps[w] = p
+			matches[w] = idx[p].match(pfx)
+		}
+		for w, match := range matches {
+			s := (uint32(bits.TrailingZeros64(uint64(match))) >> 3) & last
+			slot[w] = s
+			if match != 0 && ks[ps[w]][s] == chunk[w] {
+				hits |= 1 << w
+			}
+		}
+
+		// Update hits before any fallback Put call can rehash and replace m.data.
+		for h := hits; h != 0; h &= h - 1 {
+			w := bits.TrailingZeros32(h)
+			p, s := ps[w], slot[w]
+			if cur := ds[p][s]; cur != want && (track || value.GreaterThan(cur.clockMinutes())) {
+				ds[p][s] = want
+			}
+		}
+
+		if hits == (1<<putBatchSize)-1 {
+			continue
+		}
+		for w, key := range chunk {
+			if hits&(1<<w) != 0 {
+				continue
+			}
+			if c, r := m.Put(key, value, series, limit, track); c {
+				created = append(created, key)
+			} else if r {
+				rejected = append(rejected, key)
+			}
+		}
+	}
+
+	for _, key := range keys {
+		if c, r := m.Put(key, value, series, limit, track); c {
+			created = append(created, key)
+		} else if r {
+			rejected = append(rejected, key)
+		}
+	}
+
+	return created, rejected
 }
 
 func (m *Map) insert(key uint64, pfx prefix, entry xorData, i uint32, matches bitset) {

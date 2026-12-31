@@ -669,6 +669,144 @@ func BenchmarkMapTrackCleanupGarbage(b *testing.B) {
 	b.Logf("Rehashes: %d, rehashes per iteration %.2f", m.rehashes, float64(m.rehashes)/float64(b.N))
 }
 
+func BenchmarkMapPutBatch(b *testing.B) {
+	const requestShardBatch = 64
+
+	for _, size := range []uint32{10e3, 1e6, 10e6} {
+		b.Run(fmt.Sprintf("size=%d", size), func(b *testing.B) {
+			r := rand.New(rand.NewSource(1))
+			keys := make([]uint64, size)
+			for i := range keys {
+				keys[i] = r.Uint64()
+			}
+
+			newFilled := func() (*Map, *atomic.Uint64, *atomic.Uint64) {
+				m := New(size, testNumShards)
+				series := atomic.NewUint64(0)
+				limit := atomic.NewUint64(uint64(size) * 2 * testNumShards)
+				for _, k := range keys {
+					m.Put(k, 1, series, limit, true)
+				}
+				return m, series, limit
+			}
+
+			b.Run("workload=hit-same-minute", func(b *testing.B) {
+				m, series, limit := newFilled()
+				b.Run("method=Put", func(b *testing.B) {
+					off := 0
+					for b.Loop() {
+						if off+requestShardBatch > len(keys) {
+							off = 0
+						}
+						for _, k := range keys[off : off+requestShardBatch] {
+							m.Put(k, 1, series, limit, true)
+						}
+						off += requestShardBatch
+					}
+				})
+				b.Run("method=PutBatch", func(b *testing.B) {
+					var created, rejected []uint64
+					off := 0
+					for b.Loop() {
+						if off+requestShardBatch > len(keys) {
+							off = 0
+						}
+						created, rejected = m.PutBatch(keys[off:off+requestShardBatch], 1, series, limit, true, created[:0], rejected[:0])
+						off += requestShardBatch
+					}
+				})
+			})
+
+			b.Run("workload=hit-new-minute", func(b *testing.B) {
+				m, series, limit := newFilled()
+				b.Run("method=Put", func(b *testing.B) {
+					off := 0
+					ts := clock.Minutes(2)
+					for b.Loop() {
+						if off+requestShardBatch > len(keys) {
+							off = 0
+							ts = (ts + 1) % 120
+						}
+						for _, k := range keys[off : off+requestShardBatch] {
+							m.Put(k, ts, series, limit, true)
+						}
+						off += requestShardBatch
+					}
+				})
+				b.Run("method=PutBatch", func(b *testing.B) {
+					var created, rejected []uint64
+					off := 0
+					ts := clock.Minutes(2)
+					for b.Loop() {
+						if off+requestShardBatch > len(keys) {
+							off = 0
+							ts = (ts + 1) % 120
+						}
+						created, rejected = m.PutBatch(keys[off:off+requestShardBatch], ts, series, limit, true, created[:0], rejected[:0])
+						off += requestShardBatch
+					}
+				})
+			})
+
+			b.Run("workload=spilled-and-churn", func(b *testing.B) {
+				// Expire 25% of entries so groups carry spillmarks, and replace 5% of each batch with new keys.
+				buildChurn := func() (*Map, *atomic.Uint64, *atomic.Uint64, []uint64) {
+					m := New(size*2, testNumShards)
+					series := atomic.NewUint64(0)
+					limit := atomic.NewUint64(uint64(size) * 4 * testNumShards)
+					for i, k := range keys {
+						ts := clock.Minutes(20)
+						if i%4 == 0 {
+							ts = 5
+						}
+						m.Put(k, ts, series, limit, true)
+					}
+					series.Sub(uint64(m.Cleanup(10, nil)))
+
+					input := make([]uint64, len(keys))
+					cr := rand.New(rand.NewSource(2))
+					for i, k := range keys {
+						if i%20 == 0 {
+							input[i] = cr.Uint64()
+						} else {
+							input[i] = k
+						}
+					}
+					return m, series, limit, input
+				}
+
+				b.Run("method=Put", func(b *testing.B) {
+					m, series, limit, input := buildChurn()
+					off := 0
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						if off+requestShardBatch > len(input) {
+							off = 0
+						}
+						for _, k := range input[off : off+requestShardBatch] {
+							m.Put(k, 20, series, limit, true)
+						}
+						off += requestShardBatch
+					}
+				})
+				b.Run("method=PutBatch", func(b *testing.B) {
+					m, series, limit, input := buildChurn()
+					var created, rejected []uint64
+					off := 0
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						if off+requestShardBatch > len(input) {
+							off = 0
+						}
+						created, rejected = m.PutBatch(input[off:off+requestShardBatch], 20, series, limit, true, created[:0], rejected[:0])
+						off += requestShardBatch
+					}
+				})
+			})
+		})
+	}
+}
+
 func TestIndexMatchEmptyOrSpillmark(t *testing.T) {
 	t.Run("all empty", func(t *testing.T) {
 		var idx index

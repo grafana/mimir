@@ -37,6 +37,7 @@ func BenchmarkTenantShard(b *testing.B) {
 
 type tenantShardMap interface {
 	Put(key uint64, value clock.Minutes, series, limit *atomic.Uint64, track bool) (created, rejected bool)
+	PutBatch(keys []uint64, value clock.Minutes, series, limit *atomic.Uint64, track bool, created, rejected []uint64) ([]uint64, []uint64)
 }
 
 func benchmarkWithSeries[T tenantShardMap](b *testing.B, m T, keys []uint64) {
@@ -53,16 +54,44 @@ func benchmarkWithSeries[T tenantShardMap](b *testing.B, m T, keys []uint64) {
 		}
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		for _, s := range keys {
-			_, _ = m.Put(s, minutes, series, limit, true)
-			if s%32 == 0 {
-				minutes++
-				if minutes >= 120 {
-					minutes = 0
+	b.Run("method=Put", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			for _, s := range keys {
+				_, _ = m.Put(s, minutes, series, limit, true)
+				if s%32 == 0 {
+					minutes++
+					if minutes >= 120 {
+						minutes = 0
+					}
 				}
 			}
 		}
-	}
+	})
+
+	b.Run("method=PutBatch", func(b *testing.B) {
+		const batch = 64
+		var created, rejected []uint64
+		for i := 0; i < b.N; i++ {
+			for off := 0; off < len(keys); off += batch {
+				end := min(off+batch, len(keys))
+				created, rejected = m.PutBatch(keys[off:end], minutes, series, limit, true, created[:0], rejected[:0])
+				minutes = (minutes + 1) % 120
+			}
+		}
+	})
+
+	b.Run("method=Put/sameMinute", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			for _, s := range keys {
+				_, _ = m.Put(s, minutes, series, limit, true)
+			}
+		}
+	})
+
+	b.Run("method=PutBatch/sameMinute", func(b *testing.B) {
+		var created, rejected []uint64
+		for i := 0; i < b.N; i++ {
+			created, rejected = m.PutBatch(keys, minutes, series, limit, true, created[:0], rejected[:0])
+		}
+	})
 }

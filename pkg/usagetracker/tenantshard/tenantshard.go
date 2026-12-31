@@ -49,6 +49,10 @@ type Map interface {
 	// If track is false, then the value is only updated if it's greater than the current value.
 	Put(key uint64, value clock.Minutes, series, limit *atomic.Uint64, track bool) (created, rejected bool)
 
+	// PutBatch inserts keys with value, appending created and rejected keys to the given slices.
+	// It has the same semantics as calling Put for each key in order.
+	PutBatch(keys []uint64, value clock.Minutes, series, limit *atomic.Uint64, track bool, created, rejected []uint64) ([]uint64, []uint64)
+
 	// Load inserts key and value without checking whether key already exists.
 	// No limits are checked, and the series count should be incremented by the caller.
 	Load(key uint64, value clock.Minutes)

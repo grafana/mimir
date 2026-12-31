@@ -185,13 +185,7 @@ func (t *trackerStore) trackSeries(ctx context.Context, tenantID string, series 
 		if shard := uint8(series[i0] & shardMask); i == len(series) || shard != uint8(series[i]&shardMask) {
 			m := tenant.shards[shard]
 			m.Lock()
-			for _, ref := range series[i0:i] {
-				if created, rejected := m.Put(ref, now, tenant.series, tenant.currentLimit, true); created {
-					createdRefs = append(createdRefs, ref)
-				} else if rejected {
-					rejectedRefs = append(rejectedRefs, ref)
-				}
-			}
+			createdRefs, rejectedRefs = m.PutBatch(series[i0:i], now, tenant.series, tenant.currentLimit, true, createdRefs, rejectedRefs)
 			m.Unlock()
 			i0 = i
 		}
