@@ -77,25 +77,28 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 // splitSeries splits series into one part for each read compartment that its samples, histograms and
 // exemplars belong to. The original series is one of the parts, and splitSeries returns the additional
 // parts. It returns nil and does not change series when all the items belong to one read compartment.
+// series must have at least one sample, histogram or exemplar.
 // The original series keeps its created timestamp and the items of the read compartment that uses the
 // created timestamp, see firstTimestampAfterCreated. For each other read compartment, a copy of the
 // series without the created timestamp and the start timestamps gets the items of that read compartment.
 func splitSeries(routers *compartments.EpochRouters, userID string, series *mimirpb.PreallocTimeseries) (additionalParts []mimirpb.PreallocTimeseries) {
+	// Hashing the labels is the most expensive step, so route the series once for each compartment epoch of
+	// its time range, instead of for each item. The capacity is sufficient for almost all time ranges, so
+	// that epochCompartments stays on the stack.
 	metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(series.Labels)
+	minT, maxT, _ := seriesTimeRange(series.TimeSeries)
+	firstEpoch, lastEpoch := routers.EpochAt(minT), routers.EpochAt(maxT)
+	epochCompartments := routers.CompartmentsForSeries(make([]int, 0, 8), firstEpoch, lastEpoch, userID, metricName, series.Labels)
 
-	// compartmentAt returns the read compartment of the series at the timestamp t. Each compartment
-	// epoch has a different Router. Consecutive items are usually in the same compartment epoch, so
-	// compartmentAt routes the series again only when the Router changes.
-	var (
-		lastRouter      *compartments.Router
-		lastCompartment int
-	)
+	// All the compartment epochs can route the series to the same read compartment, because a migration
+	// moves only some of the series. Then there is nothing to split.
+	if slices.Min(epochCompartments) == slices.Max(epochCompartments) {
+		return nil
+	}
+
+	// compartmentAt returns the read compartment of the series at the timestamp t.
 	compartmentAt := func(t int64) int {
-		if router := routers.RouterAt(t); router != lastRouter {
-			lastRouter = router
-			lastCompartment = router.CompartmentForSeries(userID, metricName, series.Labels)
-		}
-		return lastCompartment
+		return epochCompartments[routers.EpochAt(t)-firstEpoch]
 	}
 
 	// Find the read compartments of all the items of the series.
@@ -113,12 +116,6 @@ func splitSeries(routers *compartments.EpochRouters, userID string, series *mimi
 	}
 	for _, e := range series.Exemplars {
 		addCompartmentAt(e.TimestampMs)
-	}
-	// The series has timestamps in more than one compartment epoch, but all these epochs can route it to
-	// the same read compartment, because a migration moves only some of the series. Then there is nothing
-	// to split.
-	if len(readCompartments) <= 1 {
-		return nil
 	}
 
 	// createdTimestampCompartment is the only read compartment that gets the created timestamp. The

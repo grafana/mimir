@@ -121,6 +121,42 @@ func TestEpochRouters_RouterAt(t *testing.T) {
 	})
 }
 
+func TestEpochRouters_CompartmentsForSeries(t *testing.T) {
+	const userID = "user-1"
+	migrationStart := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+	epochs := Epochs{
+		{Type: EpochTypeStatic, ReadCompartments: 1},
+		{Start: migrationStart, Type: EpochTypeMigration, FromReadCompartments: 1, ToReadCompartments: 2, MigratedPercent: 30},
+		{Start: migrationStart.Add(time.Hour), Type: EpochTypeStatic, ReadCompartments: 2},
+		{Start: migrationStart.Add(2 * time.Hour), Type: EpochTypeMigration, FromReadCompartments: 2, ToReadCompartments: 4, MigratedPercent: 70},
+		{Start: migrationStart.Add(3 * time.Hour), Type: EpochTypeMigration, FromReadCompartments: 4, ToReadCompartments: 5},
+		{Start: migrationStart.Add(4 * time.Hour), Type: EpochTypeMigration, FromReadCompartments: 5, ToReadCompartments: 6, MigratedPercent: 100},
+	}
+	require.NoError(t, epochs.Validate(6))
+	routers := NewEpochRouters(epochs)
+
+	for i := range 100 {
+		metricName := "metric_" + strconv.Itoa(i)
+		for j := range 10 {
+			series := mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(model.MetricNameLabel, metricName, "series", strconv.Itoa(j)))
+
+			var expected []int
+			for epoch := range epochs {
+				timestamp := migrationStart.Add(time.Duration(epoch-1) * time.Hour).UnixMilli()
+				require.Equal(t, epoch, routers.EpochAt(timestamp))
+				expected = append(expected, routers.RouterAt(timestamp).CompartmentForSeries(userID, metricName, series))
+			}
+
+			for first := range epochs {
+				for last := first; last < len(epochs); last++ {
+					assert.Equal(t, expected[first:last+1], routers.CompartmentsForSeries(nil, first, last, userID, metricName, series))
+				}
+			}
+			assert.Equal(t, append([]int{7}, expected...), routers.CompartmentsForSeries([]int{7}, 0, len(epochs)-1, userID, metricName, series))
+		}
+	}
+}
+
 func TestEpochRouters_EpochTimeRangeAt(t *testing.T) {
 	migrationStart := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
 	staticStart := migrationStart.Add(time.Hour)

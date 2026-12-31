@@ -446,30 +446,47 @@ func BenchmarkSplitSeriesByReadCompartment(b *testing.B) {
 	const (
 		userID              = "user-1"
 		numSeriesPerRequest = 1000
+		numLabelsPerSeries  = 16
 		scrapeInterval      = 15 * time.Second
 	)
 	migrationTo2Start := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
-	epochRouters := compartmentsTestEpochRouters(migrationTo2Start)
+	// Half of the series that move are migrated, so routing a series hashes all its labels.
+	epochRouters := compartments.NewEpochRouters(compartments.Epochs{
+		{Type: compartments.EpochTypeStatic, ReadCompartments: 1},
+		{Type: compartments.EpochTypeMigration, Start: migrationTo2Start, FromReadCompartments: 1, ToReadCompartments: 2, MigratedPercent: 50},
+		{Type: compartments.EpochTypeStatic, Start: migrationTo2Start.Add(time.Hour), ReadCompartments: 2},
+	})
 	var (
 		epochStart       = migrationTo2Start.UnixMilli()
 		beforeEpochStart = migrationTo2Start.Add(-scrapeInterval).UnixMilli()
 		afterEpochStart  = migrationTo2Start.Add(scrapeInterval).UnixMilli()
 	)
 
-	// Each series has a different metric name that moves to another read compartment at the epoch start,
-	// so each series that crosses the epoch start is split.
-	metricNames := make([]string, 0, numSeriesPerRequest)
-	for i := 0; len(metricNames) < numSeriesPerRequest; i++ {
+	// Each series has a different metric name and moves to another read compartment at the epoch start, so
+	// each series that crosses the epoch start is split.
+	seriesLabels := make([][]mimirpb.LabelAdapter, 0, numSeriesPerRequest)
+	for i := 0; len(seriesLabels) < numSeriesPerRequest; i++ {
 		metricName := "metric_" + strconv.Itoa(i)
-		labels := []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: metricName}}
-		if epochRouters.RouterAt(beforeEpochStart).CompartmentForSeries(userID, metricName, labels) != epochRouters.RouterAt(epochStart).CompartmentForSeries(userID, metricName, labels) {
-			metricNames = append(metricNames, metricName)
+		lbls := []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: metricName}}
+		for j := 1; j < numLabelsPerSeries; j++ {
+			lbls = append(lbls, mimirpb.LabelAdapter{Name: "label_name_" + strconv.Itoa(j), Value: "label_value_" + strconv.Itoa(j) + "_" + strconv.Itoa(i)})
 		}
+		if epochRouters.RouterAt(beforeEpochStart).CompartmentForSeries(userID, metricName, lbls) != epochRouters.RouterAt(epochStart).CompartmentForSeries(userID, metricName, lbls) {
+			seriesLabels = append(seriesLabels, lbls)
+		}
+	}
+
+	twoSamples := []mimirpb.Sample{{TimestampMs: beforeEpochStart, Value: 1}, {TimestampMs: epochStart, Value: 1}}
+	// A client can send the samples of a series in any order.
+	var alternatingSamples []mimirpb.Sample
+	for i := range int64(50) {
+		alternatingSamples = append(alternatingSamples, mimirpb.Sample{TimestampMs: beforeEpochStart - i, Value: 1}, mimirpb.Sample{TimestampMs: epochStart + i, Value: 1})
 	}
 
 	testCases := map[string]struct {
 		routers           *compartments.EpochRouters
 		numCrossingSeries int
+		crossingSamples   []mimirpb.Sample
 	}{
 		"one compartment epoch": {
 			routers: compartmentsTestStaticRouters(2),
@@ -480,14 +497,20 @@ func BenchmarkSplitSeriesByReadCompartment(b *testing.B) {
 		"many compartment epochs, 1% of the series cross an epoch start": {
 			routers:           epochRouters,
 			numCrossingSeries: numSeriesPerRequest / 100,
+			crossingSamples:   twoSamples,
 		},
 		"many compartment epochs, all the series cross an epoch start": {
 			routers:           epochRouters,
 			numCrossingSeries: numSeriesPerRequest,
+			crossingSamples:   twoSamples,
+		},
+		"many compartment epochs, the samples of all the series alternate between two compartment epochs": {
+			routers:           epochRouters,
+			numCrossingSeries: numSeriesPerRequest,
+			crossingSamples:   alternatingSamples,
 		},
 	}
 
-	crossingSamples := []mimirpb.Sample{{TimestampMs: beforeEpochStart, Value: 1}, {TimestampMs: epochStart, Value: 1}}
 	for testName, testData := range testCases {
 		b.Run(testName, func(b *testing.B) {
 			// The crossing series are spread evenly over the request.
@@ -495,12 +518,12 @@ func BenchmarkSplitSeriesByReadCompartment(b *testing.B) {
 				return testData.numCrossingSeries > 0 && i%(numSeriesPerRequest/testData.numCrossingSeries) == 0
 			}
 			req := &mimirpb.WriteRequest{}
-			for i, metricName := range metricNames {
-				sampleTimestamps := []int64{epochStart, afterEpochStart}
+			for i, lbls := range seriesLabels {
+				samples := []mimirpb.Sample{{TimestampMs: epochStart, Value: 1}, {TimestampMs: afterEpochStart, Value: 1}}
 				if isCrossing(i) {
-					sampleTimestamps = []int64{beforeEpochStart, epochStart}
+					samples = slices.Clone(testData.crossingSamples)
 				}
-				req.Timeseries = append(req.Timeseries, seriesItems{metricName: metricName, sampleTimestamps: sampleTimestamps}.timeseries())
+				req.Timeseries = append(req.Timeseries, mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{Labels: lbls, Samples: samples}})
 			}
 
 			for b.Loop() {
@@ -521,7 +544,7 @@ func BenchmarkSplitSeriesByReadCompartment(b *testing.B) {
 					series := splitSeries[0]
 					splitSeries = splitSeries[1:]
 					if isCrossing(i) {
-						series.Samples = append(series.Samples[:0], crossingSamples...)
+						series.Samples = append(series.Samples[:0], testData.crossingSamples...)
 						mimirpb.ReusePreallocTimeseries(&splitSeries[0])
 						splitSeries = splitSeries[1:]
 					}
