@@ -40,22 +40,29 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 	// timeseries is the new req.Timeseries, in which the additional parts of a split series are directly
 	// after that series. next is the index of the first series of req.Timeseries that is not in timeseries
 	// yet. Inserting the parts into req.Timeseries instead would move all the later series again for each
-	// split series.
+	// split series. additionalParts has the additional parts of the current series, and is reused for each
+	// series.
 	var (
-		timeseries     []mimirpb.PreallocTimeseries
-		next           int
-		numSplitSeries int
+		timeseries      []mimirpb.PreallocTimeseries
+		next            int
+		additionalParts []mimirpb.PreallocTimeseries
+		numSplitSeries  int
 	)
 
 	// Loop over the series that have timestamps in more than one compartment epochs.
 	// In the vast majority of cases, all the timestamps of a request are in one compartment epoch, so
 	// this loop has zero iterations.
-	for _, i := range seriesInMoreThanOneCompartmentEpoch(routers, req) {
-		additionalParts := splitSeries(routers, userID, &req.Timeseries[i])
+	crossingSeries := seriesInMoreThanOneCompartmentEpoch(routers, req)
+	for _, i := range crossingSeries {
+		additionalParts = splitSeries(additionalParts[:0], routers, userID, &req.Timeseries[i])
 		if len(additionalParts) == 0 {
 			continue
 		}
 		numSplitSeries++
+		if timeseries == nil {
+			// A split series usually has one additional part.
+			timeseries = make([]mimirpb.PreallocTimeseries, 0, len(req.Timeseries)+len(crossingSeries))
+		}
 
 		// Put the parts directly after the original series. It would be simpler to append them to the end of
 		// the request, but that can lose samples. The request can have a later series with the same labels
@@ -75,13 +82,13 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 }
 
 // splitSeries splits series into one part for each read compartment that its samples, histograms and
-// exemplars belong to. The original series is one of the parts, and splitSeries returns the additional
-// parts. It returns nil and does not change series when all the items belong to one read compartment.
-// series must have at least one sample, histogram or exemplar.
+// exemplars belong to. The original series is one of the parts. splitSeries appends the additional parts to
+// additionalParts, and returns it. It appends nothing and does not change series when all the items belong
+// to one read compartment. series must have at least one sample, histogram or exemplar.
 // The original series keeps its created timestamp and the items of the read compartment that uses the
 // created timestamp, see firstTimestampAfterCreated. For each other read compartment, a copy of the
 // series without the created timestamp and the start timestamps gets the items of that read compartment.
-func splitSeries(routers *compartments.EpochRouters, userID string, series *mimirpb.PreallocTimeseries) (additionalParts []mimirpb.PreallocTimeseries) {
+func splitSeries(additionalParts []mimirpb.PreallocTimeseries, routers *compartments.EpochRouters, userID string, series *mimirpb.PreallocTimeseries) []mimirpb.PreallocTimeseries {
 	// Hashing the labels is the most expensive step, so route the series once for each compartment epoch of
 	// its time range, instead of for each item. The capacity is sufficient for almost all time ranges, so
 	// that epochCompartments stays on the stack.
@@ -93,7 +100,7 @@ func splitSeries(routers *compartments.EpochRouters, userID string, series *mimi
 	// All the compartment epochs can route the series to the same read compartment, because a migration
 	// moves only some of the series. Then there is nothing to split.
 	if slices.Min(epochCompartments) == slices.Max(epochCompartments) {
-		return nil
+		return additionalParts
 	}
 
 	// compartmentAt returns the read compartment of the series at the timestamp t.
