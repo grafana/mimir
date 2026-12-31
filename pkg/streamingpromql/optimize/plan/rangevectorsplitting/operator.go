@@ -70,7 +70,8 @@ type FunctionOverRangeVectorSplit[T any] struct {
 	seriesToSplits      [][]SplitSeries
 	seriesToSplitsBytes uint64 // Memory consumption tracked for seriesToSplits.
 	currentSeriesIdx    int
-	pieces              []T // Reused for each series.
+	// piecesBuffer is reused by NextSeries to collect the intermediate results.
+	piecesBuffer []T
 
 	metadataConsumed      bool
 	finishedReadingCalled bool
@@ -429,19 +430,19 @@ func (m *FunctionOverRangeVectorSplit[T]) NextSeries(ctx context.Context) (types
 
 	splitSeriesList := m.seriesToSplits[m.currentSeriesIdx]
 
-	if m.pieces == nil {
+	if m.piecesBuffer == nil {
 		// A series has at most one intermediate result for each range.
 		pieces := make([]T, 0, len(m.splitRanges))
 		if err := m.MemoryConsumptionTracker.IncreaseMemoryConsumption(types.SliceSize(pieces), limiter.RangeVectorSplittingIntermediateResults); err != nil {
 			return types.InstantVectorSeriesData{}, err
 		}
-		m.pieces = pieces
+		m.piecesBuffer = pieces
 	}
 
-	pieces := m.pieces
+	pieces := m.piecesBuffer
 	piecesReferencedBytes := uint64(0)
 	defer func() {
-		// Do not clear all of m.pieces, because a series can have results for only a few of many ranges.
+		// Do not clear all of m.piecesBuffer, because a series can have results for only a few of many ranges.
 		clear(pieces)
 		m.MemoryConsumptionTracker.DecreaseMemoryConsumption(piecesReferencedBytes, limiter.RangeVectorSplittingIntermediateResults)
 	}()
@@ -676,8 +677,8 @@ func (m *FunctionOverRangeVectorSplit[T]) Close() {
 		split.Close()
 	}
 
-	m.MemoryConsumptionTracker.DecreaseMemoryConsumption(types.SliceSize(m.pieces), limiter.RangeVectorSplittingIntermediateResults)
-	m.pieces = nil
+	m.MemoryConsumptionTracker.DecreaseMemoryConsumption(types.SliceSize(m.piecesBuffer), limiter.RangeVectorSplittingIntermediateResults)
+	m.piecesBuffer = nil
 
 	m.MemoryConsumptionTracker.DecreaseMemoryConsumption(m.seriesToSplitsBytes, limiter.RangeVectorSplittingSeriesMetadata)
 	m.seriesToSplits = nil
@@ -922,7 +923,7 @@ func (p *UncachedSplit[T]) SeriesMetadata(ctx context.Context, _ types.Matchers)
 	}
 
 	hasCacheableRange := slices.ContainsFunc(p.ranges, func(r Range) bool { return r.Cacheable })
-	size := uint64(len(seriesMetadata)) * types.IntSize
+	size := uint64(len(seriesMetadata)) * types.IntSize // For localToMergedIdx.
 	if hasCacheableRange {
 		// p.seriesMetadata keeps the label names and values in memory after the returned metadata is released, so include
 		// their size. Until then, the estimate includes them twice.

@@ -110,7 +110,7 @@ type SplitCodec[T any] interface {
 
 	// EstimateReferencedMemory returns the estimated size in bytes of the data that result points to.
 	// It does not include the size of T itself, because callers count it as part of the slice that holds the results.
-   // It returns 0 if T does not point to any data.
+	// It returns 0 if T does not point to any data.
 	EstimateReferencedMemory(result *T) uint64
 }
 

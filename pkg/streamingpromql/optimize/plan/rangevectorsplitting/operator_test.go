@@ -308,8 +308,8 @@ func TestFunctionOverRangeVectorSplit_ResultsMemoryConsumption(t *testing.T) {
 	for range seriesCount {
 		_, err := parent.NextSeries(ctx)
 		require.NoError(t, err)
-		require.Equal(t, types.SliceSize(parent.pieces)+cacheableBytes(), trackedBytes(), "results of ranges that are not cacheable should be released after each series")
-		require.Equal(t, make([]SumOverTimeIntermediate, 3), parent.pieces[:cap(parent.pieces)], "released results should not be kept in memory")
+		require.Equal(t, types.SliceSize(parent.piecesBuffer)+cacheableBytes(), trackedBytes(), "results of ranges that are not cacheable should be released after each series")
+		require.Equal(t, make([]SumOverTimeIntermediate, 3), parent.piecesBuffer[:cap(parent.piecesBuffer)], "released results should not be kept in memory")
 		require.Empty(t, parent.splits[0].(*UncachedSplit[SumOverTimeIntermediate]).rangeResults[0], "results of ranges that are not cacheable should not be kept in memory")
 	}
 
