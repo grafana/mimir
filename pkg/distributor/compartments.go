@@ -33,9 +33,9 @@ func removeSeriesWithoutTimestamps(req *mimirpb.WriteRequest) {
 // timestamp only with the first sample or histogram after it, never with an exemplar. So the original
 // series keeps the items of the read compartment of its earliest sample or histogram that is not older
 // than the created timestamp.
-// For each other read compartment, a copy of the series without the created timestamp gets the items
-// of that read compartment. The copies are directly after the original series in req.Timeseries. It
-// returns the number of series that it split.
+// For each other read compartment, a copy of the series without the created timestamp and the start
+// timestamps gets the items of that read compartment. The copies are directly after the original series in
+// req.Timeseries. It returns the number of series that it split.
 func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID string, req *mimirpb.WriteRequest) int {
 	// With one compartment epoch, all the timestamps route a series to the same read compartment.
 	if routers.NumEpochs() <= 1 {
@@ -128,8 +128,9 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		}
 
 		// For each other read compartment, make a copy of the series with only the items of that read
-		// compartment. Only the original series keeps the created timestamp, so only one read compartment
-		// gets it.
+		// compartment. Only the original series keeps the created timestamp and the start timestamps, so
+		// only one read compartment gets them. The start timestamp of a sample or histogram is usually the
+		// created timestamp of the series.
 		parts = parts[:0]
 		for _, c := range readCompartments {
 			if c == seriesCompartment {
@@ -138,6 +139,12 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 			part := mimirpb.DeepCopyTimeseries(mimirpb.PreallocTimeseries{}, req.Timeseries[i], true, true)
 			part.CreatedTimestamp = 0
 			keepItemsOfReadCompartment(part.TimeSeries, c, compartmentAt)
+			for j := range part.Samples {
+				part.Samples[j].StartTimestamp = 0
+			}
+			for j := range part.Histograms {
+				part.Histograms[j].StartTimestamp = 0
+			}
 			parts = append(parts, part)
 		}
 		// Keep only the items of seriesCompartment in the original series.

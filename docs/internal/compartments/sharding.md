@@ -68,9 +68,10 @@ epoch. If the distributor routed all the samples of the series by one timestamp,
 a read compartment that the queries of their time range do not read. Histograms and exemplars are routed
 by their own timestamps in the same way.
 
-Only one part keeps the created timestamp of the series. The ingesters and the block-builders use the
-created timestamp only with the first sample or histogram after it, never with an exemplar. So the part
-with the earliest sample or histogram that is not older than the created timestamp keeps it.
+Only one part keeps the created timestamp of the series and the start timestamps of its samples and
+histograms. The ingesters and the block-builders use them only to write a zero sample before a sample or
+histogram, never before an exemplar. So the part with the earliest sample or histogram that is not older
+than the created timestamp keeps them.
 
 The max series limit counts the series once in each read compartment that it goes to. When the max series
 limit of one read compartment rejects the series, only the part in that read compartment is dropped.

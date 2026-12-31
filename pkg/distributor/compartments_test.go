@@ -605,15 +605,18 @@ type seriesItems struct {
 }
 
 // timeseries returns a series with the metric name, the created timestamp, and samples, histograms and
-// exemplars at the timestamps of s.
+// exemplars at the timestamps of s. Like in the OTLP conversion, the created timestamp is also the start
+// timestamp of each sample and histogram.
 func (s seriesItems) timeseries() mimirpb.PreallocTimeseries {
 	ts := makeTimeseries([]string{model.MetricNameLabel, s.metricName}, nil, nil, nil)
 	ts.CreatedTimestamp = s.createdTimestamp
 	for _, t := range s.sampleTimestamps {
-		ts.Samples = append(ts.Samples, mimirpb.Sample{TimestampMs: t, Value: 1})
+		ts.Samples = append(ts.Samples, mimirpb.Sample{TimestampMs: t, Value: 1, StartTimestamp: s.createdTimestamp})
 	}
 	for _, t := range s.histogramTimestamps {
-		ts.Histograms = append(ts.Histograms, mimirpb.FromHistogramToHistogramProto(t, util_test.GenerateTestHistogram(1)))
+		h := mimirpb.FromHistogramToHistogramProto(t, util_test.GenerateTestHistogram(1))
+		h.StartTimestamp = s.createdTimestamp
+		ts.Histograms = append(ts.Histograms, h)
 	}
 	for _, t := range s.exemplarTimestamps {
 		ts.Exemplars = append(ts.Exemplars, mimirpb.Exemplar{Labels: []mimirpb.LabelAdapter{{Name: "trace_id", Value: "1"}}, Value: 1, TimestampMs: t})
@@ -622,7 +625,8 @@ func (s seriesItems) timeseries() mimirpb.PreallocTimeseries {
 }
 
 // seriesItemsOf returns the metric name of ts, its created timestamp, and the timestamps of its
-// samples, histograms and exemplars.
+// samples, histograms and exemplars. It requires that the created timestamp is also the start timestamp of
+// each sample and histogram.
 func seriesItemsOf(t testing.TB, ts *mimirpb.TimeSeries) seriesItems {
 	t.Helper()
 
@@ -630,9 +634,11 @@ func seriesItemsOf(t testing.TB, ts *mimirpb.TimeSeries) seriesItems {
 	require.NoError(t, err)
 	s := seriesItems{metricName: strings.Clone(string(metricName)), createdTimestamp: ts.CreatedTimestamp}
 	for _, sample := range ts.Samples {
+		require.Equal(t, ts.CreatedTimestamp, sample.StartTimestamp)
 		s.sampleTimestamps = append(s.sampleTimestamps, sample.TimestampMs)
 	}
 	for _, h := range ts.Histograms {
+		require.Equal(t, ts.CreatedTimestamp, h.StartTimestamp)
 		s.histogramTimestamps = append(s.histogramTimestamps, h.Timestamp)
 	}
 	for _, e := range ts.Exemplars {
