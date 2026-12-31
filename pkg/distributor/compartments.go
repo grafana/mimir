@@ -77,12 +77,9 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 // splitSeries splits series into one part for each read compartment that its samples, histograms and
 // exemplars belong to. The original series is one of the parts, and splitSeries returns the additional
 // parts. It returns nil and does not change series when all the items belong to one read compartment.
-// The original series keeps its created timestamp. The ingesters and the block-builders use the created
-// timestamp only with the first sample or histogram after it, never with an exemplar. So the original
-// series keeps the items of the read compartment of its earliest sample or histogram that is not older
-// than the created timestamp.
-// For each other read compartment, a copy of the series without the created timestamp and the start
-// timestamps gets the items of that read compartment.
+// The original series keeps its created timestamp and the items of the read compartment that uses the
+// created timestamp, see firstTimestampAfterCreated. For each other read compartment, a copy of the
+// series without the created timestamp and the start timestamps gets the items of that read compartment.
 func splitSeries(routers *compartments.EpochRouters, userID string, series *mimirpb.PreallocTimeseries) (additionalParts []mimirpb.PreallocTimeseries) {
 	metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(series.Labels)
 
@@ -101,35 +98,21 @@ func splitSeries(routers *compartments.EpochRouters, userID string, series *mimi
 		return lastCompartment
 	}
 
-	// createdTimestampCompartment is the only read compartment that gets the created timestamp. It is the
-	// read compartment of the earliest sample or histogram that is not older than the created timestamp.
-	// The original series keeps the items of this read compartment.
-	var (
-		readCompartments            []int
-		minT                        = int64(math.MaxInt64)
-		createdTimestampCompartment = -1
-	)
-	// addCompartmentAt adds the read compartment of the timestamp t to readCompartments, if it is not
-	// there yet. It also keeps the read compartment of the earliest timestamp for which
-	// canKeepCreatedTimestamp is true in createdTimestampCompartment.
-	addCompartmentAt := func(t int64, canKeepCreatedTimestamp bool) {
-		c := compartmentAt(t)
-		if canKeepCreatedTimestamp && t < minT {
-			minT, createdTimestampCompartment = t, c
-		}
-		if !slices.Contains(readCompartments, c) {
+	// Find the read compartments of all the items of the series.
+	var readCompartments []int
+	addCompartmentAt := func(t int64) {
+		if c := compartmentAt(t); !slices.Contains(readCompartments, c) {
 			readCompartments = append(readCompartments, c)
 		}
 	}
-	// Find the read compartments of all the items of the series.
 	for _, s := range series.Samples {
-		addCompartmentAt(s.TimestampMs, s.TimestampMs >= series.CreatedTimestamp)
+		addCompartmentAt(s.TimestampMs)
 	}
 	for _, h := range series.Histograms {
-		addCompartmentAt(h.Timestamp, h.Timestamp >= series.CreatedTimestamp)
+		addCompartmentAt(h.Timestamp)
 	}
 	for _, e := range series.Exemplars {
-		addCompartmentAt(e.TimestampMs, false)
+		addCompartmentAt(e.TimestampMs)
 	}
 	// The series has timestamps in more than one compartment epoch, but all these epochs can route it to
 	// the same read compartment, because a migration moves only some of the series. Then there is nothing
@@ -137,9 +120,13 @@ func splitSeries(routers *compartments.EpochRouters, userID string, series *mimi
 	if len(readCompartments) <= 1 {
 		return nil
 	}
-	// No sample or histogram can use the created timestamp, so it does not matter which part keeps it.
-	if createdTimestampCompartment < 0 {
-		createdTimestampCompartment = readCompartments[0]
+
+	// createdTimestampCompartment is the only read compartment that gets the created timestamp. The
+	// original series keeps the items of this read compartment. When no sample or histogram can use the
+	// created timestamp, it does not matter which part keeps it.
+	createdTimestampCompartment := readCompartments[0]
+	if t, ok := firstTimestampAfterCreated(series.TimeSeries); ok {
+		createdTimestampCompartment = compartmentAt(t)
 	}
 
 	// For each other read compartment, make a copy of the series with only the items of that read
@@ -167,6 +154,25 @@ func splitSeries(routers *compartments.EpochRouters, userID string, series *mimi
 	series.SamplesUpdated()
 	series.HistogramsUpdated()
 	return additionalParts
+}
+
+// firstTimestampAfterCreated returns the timestamp of the earliest sample or histogram of series that is
+// not older than the created timestamp of series. The ingesters and the block-builders use the created
+// timestamp only with this sample or histogram, never with an exemplar. It returns false when series has
+// no such sample or histogram.
+func firstTimestampAfterCreated(series *mimirpb.TimeSeries) (first int64, ok bool) {
+	first = math.MaxInt64
+	for _, s := range series.Samples {
+		if s.TimestampMs >= series.CreatedTimestamp && s.TimestampMs <= first {
+			first, ok = s.TimestampMs, true
+		}
+	}
+	for _, h := range series.Histograms {
+		if h.Timestamp >= series.CreatedTimestamp && h.Timestamp <= first {
+			first, ok = h.Timestamp, true
+		}
+	}
+	return first, ok
 }
 
 // seriesInMoreThanOneCompartmentEpoch returns the indexes of the series of req that have samples,
