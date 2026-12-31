@@ -100,8 +100,8 @@ func clearSlots(idx *index, d *data, x, remove uint64) int {
 	return bits.OnesCount64(remove)
 }
 
-// firstMatch returns the slot index [0, groupSize) of the first set byte in b,
-// or 0 when b is zero.
+// firstMatch is like nextMatch, but leaves b unmodified and is safe to call
+// when b is zero (returning 0).
 //
 // Each matched slot s in [0, groupSize) sets bit (7 + 8*s) in b, so shifting
 // TrailingZeros64 right by 3 yields s, or 8 when b == 0. Masking with last (7)
