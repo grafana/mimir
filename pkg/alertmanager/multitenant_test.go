@@ -176,6 +176,18 @@ func TestMultitenantAlertmanagerConfig_Validate(t *testing.T) {
 			},
 			expected: errEmptyExternalURL,
 		},
+		"should fail if poll interval is 0": {
+			setup: func(_ *testing.T, cfg *MultitenantAlertmanagerConfig) {
+				cfg.PollInterval = 0
+			},
+			expected: errInvalidPollInterval,
+		},
+		"should fail if poll interval is negative": {
+			setup: func(_ *testing.T, cfg *MultitenantAlertmanagerConfig) {
+				cfg.PollInterval = -time.Second
+			},
+			expected: errInvalidPollInterval,
+		},
 		"should fail if persistent interval is 0": {
 			setup: func(_ *testing.T, cfg *MultitenantAlertmanagerConfig) {
 				cfg.Persister.Interval = 0
