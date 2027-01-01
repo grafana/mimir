@@ -93,8 +93,9 @@ type execution[R any] struct {
 	// Per execution state
 	attemptStartTime time.Time
 	isHedge          bool
-	lastResult       R     // The last error that occurred, else the zero value for R.
-	lastError        error // The last error that occurred, else nil.
+	lastResult       R      // The last error that occurred, else the zero value for R.
+	lastError        error  // The last error that occurred, else nil.
+	discardFn        func() // Releases resources held by this attempt's result, if any.
 }
 
 var _ Execution[any] = &execution[any]{}
@@ -205,7 +206,10 @@ func (e *execution[R]) Cancel(result *common.PolicyResult[R]) {
 	}
 
 	if result != nil {
-		*e.canceledResult = result
+		// The result belongs to whoever canceled the execution, so the execution must not discard it
+		canceled := *result
+		canceled.DiscardFn = nil
+		*e.canceledResult = &canceled
 		e.lastResult = result.Result
 		e.lastError = result.Error
 	}
@@ -242,6 +246,10 @@ func (e *execution[R]) isCanceledWithResult() (bool, *common.PolicyResult[R]) {
 		return true, *e.canceledResult
 	}
 	return false, nil
+}
+
+func (e *execution[R]) SetDiscardFn(fn func()) {
+	e.discardFn = fn
 }
 
 func (e *execution[R]) CopyWithResult(result *common.PolicyResult[R]) Execution[R] {
@@ -355,6 +363,7 @@ func resultToAny[R any](result *common.PolicyResult[R]) *common.PolicyResult[any
 		Done:       result.Done,
 		Success:    result.Success,
 		SuccessAll: result.SuccessAll,
+		DiscardFn:  result.DiscardFn,
 	}
 }
 
@@ -372,5 +381,6 @@ func resultFromAny[R any](anyResult *common.PolicyResult[any]) *common.PolicyRes
 		Done:       anyResult.Done,
 		Success:    anyResult.Success,
 		SuccessAll: anyResult.SuccessAll,
+		DiscardFn:  anyResult.DiscardFn,
 	}
 }

@@ -27,6 +27,10 @@ type ExecutionInternal[R any] interface {
 	// IsCanceledWithResult returns whether the execution is canceled, along with the cancellation result, if any.
 	IsCanceledWithResult() (bool, *common.PolicyResult[R])
 
+	// SetDiscardFn sets a func that releases resources held by the result of the current attempt, such as an HTTP
+	// response body.
+	SetDiscardFn(fn func())
+
 	// CopyWithResult returns a copy of the failsafe.Execution with the result. If the result is nil, this will preserve a
 	// copy of the lastResult and lastError. This is useful before passing the execution to an event listener, otherwise
 	// these may be changed if the execution is canceled.

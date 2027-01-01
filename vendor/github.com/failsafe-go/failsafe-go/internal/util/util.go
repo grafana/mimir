@@ -88,6 +88,8 @@ func MergeContexts(ctx1, ctx2 context.Context) (context.Context, context.CancelC
 	}
 	go func() {
 		select {
+		case <-ctx.Done():
+			return
 		case <-ctx1.Done():
 			cancel(ctx1.Err())
 		case <-ctx2.Done():
@@ -139,6 +141,14 @@ func AppliesToAny[A any, B any](biPredicates []func(A, B) bool, value1 A, value2
 		}
 	}
 	return false
+}
+
+// IsSame returns whether a and b are the same comparable value, such as the same pointer. Values that aren't comparable,
+// such as slices, are never the same.
+func IsSame[T any](a, b T) bool {
+	av, bv := any(a), any(b)
+	t := reflect.TypeOf(av)
+	return t != nil && t == reflect.TypeOf(bv) && t.Comparable() && av == bv
 }
 
 // RoundDown returns the input rounded down to the nearest interval.
@@ -236,4 +246,17 @@ func (s *wallClockStopwatch) Reset() {
 
 func Round(v float64) float64 {
 	return math.Round(v*100) / 100
+}
+
+// ReleaseOnPanic returns the result of fn, calling release first if fn panics. The panic is not recovered.
+func ReleaseOnPanic[T any](fn func() T, release func()) T {
+	returned := false
+	defer func() {
+		if !returned {
+			release()
+		}
+	}()
+	result := fn()
+	returned = true
+	return result
 }

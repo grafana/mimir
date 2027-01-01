@@ -240,7 +240,14 @@ func (e *executor[R]) execute(fn func(exec Execution[R]) (R, error), outerExec *
 		}
 		result, err := fn(execForUser)
 		execInternal.record()
+
+		var discard func()
+		if userExec, ok := execForUser.(*execution[R]); ok {
+			discard = userExec.discardFn
+		}
+
 		return &common.PolicyResult[R]{
+			DiscardFn:  discard,
 			Result:     result,
 			Error:      err,
 			Done:       true,
@@ -287,7 +294,7 @@ func (pe *policyExecutorAnyWrapper[R]) Apply(innerFn func(Execution[R]) *common.
 	return func(exec Execution[R]) *common.PolicyResult[R] {
 		// Adapt func(Execution[any]) *PolicyResult[any] to func(Execution[R]) *PolicyResult[R]
 		anyFn := pe.inner.Apply(func(anyExec Execution[any]) *common.PolicyResult[any] {
-			result := innerFn(exec)
+			result := innerFn(anyExec.(*executionAnyWrapper[R]).execution)
 			return resultToAny(result)
 		})
 		anyResult := anyFn(&executionAnyWrapper[R]{exec.(*execution[R])})

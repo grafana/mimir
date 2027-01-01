@@ -1,3 +1,23 @@
+## 0.9.9
+
+### Bug Fixes
+
+- Fixed #147 - `failsafehttp` should close response bodies that policies discard. Responses that a `RetryPolicy` retries, that a `HedgePolicy` or `Timeout` doesn't return, or that a `Fallback` replaces, previously leaked their connections. Discarded bodies are now drained, up to 4KB, and closed, so their connections can be reused. Retried bodies are released before the retry delay.
+- Fixed #144 - Canceling a merged context now stops its watcher goroutine. Previously, each request that merged a request context with an executor context left a goroutine running until one of those contexts ended. Thanks to @2748109647 for the report and fix in #145.
+- Fixed #146 - `failsafehttp` now closes request bodies that it buffers for retries, including when reading them fails.
+- Fixed #150 - `WithAny` and `ComposeAny` now pass the inner policy's execution to the user function, so cancellation from a `Timeout` reaches `exec.Canceled()`.
+- Fixed #148 - A `CircuitBreaker` now ignores results from executions that were admitted in an earlier state. Previously, a late result could release a half-open permit it never took, allowing extra trial executions, and count toward the half-open thresholds.
+- Fixed #155 - A bursty `RateLimiter` no longer accumulates more than one period's permits after a deficit. Thanks to @RajivRanganath for the fix.
+- Fixed #149 - An `AdaptiveThrottler` now counts the executions it rejects, so it no longer admits more than `1 / (1 - failureRateThreshold)` executions per accepted one. A `PriorityThrottler` also now records the levels of rejected executions. Thanks to @nicdumz for the report and fix.
+- A prioritized `AdaptiveLimiter` now records the levels of rejected executions while it's full, not just admitted ones, so its `Prioritizer`'s rejection threshold reflects the traffic offered rather than only what was admitted. This is the same issue that #149 fixed for `PriorityThrottler`.
+- Fixed #153 - Executions that panic now release their `Bulkhead`, `AdaptiveLimiter`, `CircuitBreaker`, and retry budget permits, and stop their `Timeout` timer. Thanks to @susheelg1197 for the fix for `Bulkhead` and `AdaptiveLimiter`.
+
+### Changes
+
+- An `AdaptiveThrottler` now rejects more aggressively under sustained overload, since rejected executions count toward its failure rate. See #149.
+- When retries are exceeded, the response in `retrypolicy.ExceededError.LastResult` now has a closed body. Use `ReturnLastFailure` to receive the last response with its body intact.
+- `OnRetry` listeners now receive a response whose body has already been closed. `OnRetryScheduled` and `OnRetriesExceeded` listeners may still read the body.
+
 ## 0.9.8
 
 ### Improvements
