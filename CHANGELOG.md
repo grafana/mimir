@@ -51,6 +51,8 @@
 * [BUGFIX] Distributor: `cortex_distributor_received_bytes_total` now also counts write requests whose series are all rejected because of the active series limit, and write requests that fail because the call to the usage-tracker fails. Previously, a request was counted in full if only some of its series were rejected because of the active series limit, but not at all if all of them were rejected, although how clients batch series into requests is mostly arbitrary. Similarly, a request whose usage-tracker call failed was counted when the tenant was far enough from its limit for the call to be asynchronous, but not otherwise. #17898
 * [BUGFIX] Ruler: Fix the `<prometheus-http-prefix>/api/v1/rules` endpoint returning the same page forever when paginating with `group_limit` and `group_next_token`. This happened when a namespace name was a prefix of another namespace name followed by a character that sorts before `/`, for example `team` and `team-dev`, or when namespace names that need URL escaping, for example names with spaces or non-ASCII characters, sorted differently when escaped. The pagination tokens of namespaces that need URL escaping have a different format. While rulers of different versions run together, for example during a rolling update, pagination can return incomplete results or loop for those namespaces. #17989
 
+* [BUGFIX] Compactor: Return an error naming the invalid parameter when the planned-jobs endpoint receives a non-numeric `merge_shards`, `ooo_merge_shards` or `split_groups` value, instead of silently treating it as 0. #17998
+
 ### Mixin
 
 * [CHANGE] Alerts: Split `MimirBucketIndexNotUpdated` into a `warning` and a `critical` alert. The `warning` alert keeps the previous 35m threshold. The `critical` alert now fires only after the bucket index hasn't been updated for 45m, which is three missed updates with the default cleanup interval and still before queriers reject the bucket index at the default 1h `-blocks-storage.bucket-store.bucket-index.max-stale-period`. Previously the alert paged after two missed updates, which commonly happens after a single failed object storage request or a compactor restart, and recovers on the next cleanup run. #17536
@@ -307,6 +309,10 @@
 * [BUGFIX] Usage-tracker: Don't fail start-up when Kafka reports lost records while loading the snapshot or events. The usage-tracker logs a warning, loads the newest remaining snapshot record if it's recent enough, and stops waiting for events that Kafka lost. #17564
 * [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
 * [BUGFIX] MQE: Return the input series unchanged from the experimental `info()` function on the query-frontend when the first argument has no metric selectors after optimization and produces no `job` or `instance` labels, as in `info(vector(1))` or `info(metric{a="1", a="2"} or vector(1))`. #17643
+
+* [BUGFIX] Compactor: Return an error naming the invalid parameter when the planned-jobs endpoint receives a non-numeric `merge_shards`, `ooo_merge_shards` or `split_groups` value, instead of silently treating it as 0. #17998
+
+* [BUGFIX] Compactor: Return an error naming the invalid parameter when the planned-jobs endpoint receives a non-numeric `merge_shards`, `ooo_merge_shards` or `split_groups` value, instead of silently treating it as 0. #17998
 
 ### Mixin
 
@@ -595,6 +601,7 @@
 * [BUGFIX] Packaging: Fix the DEB/RPM packages shipping the `mimir`, `mimirtool`, `metaconvert`, and `query-tee` binaries without the executable bit set, which caused `mimir.service` to fail to start. #16166
 * [BUGFIX] Query-frontend: Fix a goroutine leak when a querier's streaming response arrives just as the query is cancelled: the goroutine handling the response could stay blocked forever writing a response body that would never be read. #16151
 * [BUGFIX] MQE: Fix issue where a sentinel value was inadvertently returned to a pool where it could be mutated by multiple threads at once. #16205
+* [BUGFIX] Compactor: Return an error naming the invalid parameter when the planned-jobs endpoint receives a non-numeric `merge_shards`, `ooo_merge_shards` or `split_groups` value, instead of silently treating it as 0. #17998
 
 ### Mixin
 
