@@ -144,3 +144,21 @@ func TestPlannedJobsHandler(t *testing.T) {
 		require.Contains(t, resp.Body.String(), `"key":"0@17241709254077376921-merge-2_of_3-86400000-172800000"`)
 	})
 }
+
+
+func TestMultitenantCompactor_PlannedJobsHandler_InvalidParams(t *testing.T) {
+	user := "testuser"
+	bucketClient := prepareBucketClient(t, "fixtures/planned-jobs", user)
+	cfg := prepareConfig(t)
+	c, _, _, _, _ := prepare(t, cfg, bucketClient)
+	c.bucketClient = bucketClient
+
+	for _, param := range []string{"merge_shards", "ooo_merge_shards", "split_groups"} {
+		t.Run(param, func(t *testing.T) {
+			resp := httptest.NewRecorder()
+			req := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/?"+param+"=invalid", nil), map[string]string{"tenant": user})
+			c.PlannedJobsHandler(resp, req)
+			require.Contains(t, resp.Body.String(), "Invalid "+param+" parameter")
+		})
+	}
+}
