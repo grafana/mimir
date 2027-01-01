@@ -38,23 +38,14 @@ func ParseInfluxLineReader(_ context.Context, r *http.Request, maxSize int) ([]m
 	}
 
 	encoding := r.Header.Get("Content-Encoding")
-	// Track whether the body is read to a clean EOF so a decompression
-	// failure on a fully received body is marked as a malformed payload,
-	// not a body-read failure.
-	var bodyReader *util.EOFReader
-	body := r.Body
-	if encoding == "gzip" || encoding == "x-gzip" {
-		bodyReader = &util.EOFReader{Reader: r.Body}
-		body = io.NopCloser(bodyReader)
-	}
-	reader, err := batchReadCloser(body, encoding, int64(maxSize))
+	reader, err := batchReadCloser(r.Body, encoding, int64(maxSize))
 	if err != nil {
-		return nil, 0, util.MarkDecompressError(bodyReader, fmt.Errorf("gzip compression error: %w", err))
+		return nil, 0, fmt.Errorf("gzip compression error: %w", err)
 	}
 	data, err := io.ReadAll(reader)
 	dataLen := len(data) // In case if something is read despite an error.
 	if err != nil {
-		return nil, dataLen, util.MarkDecompressError(bodyReader, fmt.Errorf("can't read body: %w", err))
+		return nil, dataLen, fmt.Errorf("can't read body: %w", err)
 	}
 
 	err = reader.Close()

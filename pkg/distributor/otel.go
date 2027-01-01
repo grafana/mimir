@@ -327,19 +327,11 @@ func newOTLPParser(
 					sz += bytes.MinRead
 				}
 				buf := buffers.Get(sz)
-				// Track whether the body is read to a clean EOF so a
-				// decompression failure on a fully received body is marked
-				// as a malformed payload, not a body-read failure.
-				var bodyReader *util.EOFReader
-				if compression != util.NoCompression {
-					bodyReader = &util.EOFReader{Reader: reader}
-					reader = bodyReader
-				}
 				switch compression {
 				case util.Gzip:
 					gzReader, err := gzip.NewReader(reader)
 					if err != nil {
-						return exportReq, 0, util.MarkDecompressError(bodyReader, errors.Wrap(err, "create gzip reader"))
+						return exportReq, 0, errors.Wrap(err, "create gzip reader")
 					}
 					defer runutil.CloseWithLogOnErr(logger, gzReader, "close gzip reader")
 					reader = gzReader
@@ -348,7 +340,7 @@ func newOTLPParser(
 				case util.Zstd:
 					zstdReader, err := zstd.NewReader(reader)
 					if err != nil {
-						return exportReq, 0, util.MarkDecompressError(bodyReader, errors.Wrap(err, "create zstd reader"))
+						return exportReq, 0, errors.Wrap(err, "create zstd reader")
 					}
 					defer zstdReader.Close()
 					reader = zstdReader
@@ -363,7 +355,7 @@ func newOTLPParser(
 						}.Error())
 					}
 
-					return exportReq, 0, util.MarkDecompressError(bodyReader, errors.Wrap(err, "read write request"))
+					return exportReq, 0, errors.Wrap(err, "read write request")
 				}
 
 				return exportReq, buf.Len(), exportReq.UnmarshalJSON(buf.Bytes())
@@ -560,10 +552,11 @@ func applyTranslationHeaders(strategyHeader, suffixesHeader string, limits OTLPH
 func toOtlpGRPCHTTPStatus(pushErr error) (codes.Code, int, bool) {
 	// A body-read failure classified by wrapParserError keeps its HTTP
 	// status (499 or 408), not a 503: it must take precedence over the
-	// generic deadline handling below. The gRPC code must match the HTTP
-	// status: cancellation inferred only from the request context does not
-	// put context.Canceled in the error chain, so it cannot be detected
-	// from pushErr here.
+	// generic deadline handling below, which would otherwise turn a
+	// body-read deadline (408) into a 503. The gRPC code must match the
+	// HTTP status. (A 499 normally never reaches here: it carries
+	// context.Canceled in its chain, so the handler's cancellation branch
+	// replies first.)
 	var bodyErr requestBodyError
 	if errors.As(pushErr, &bodyErr) {
 		grpcCode := codes.DeadlineExceeded

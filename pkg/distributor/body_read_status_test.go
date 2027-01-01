@@ -20,10 +20,11 @@ import (
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/httpgrpc"
 	"github.com/grafana/dskit/user"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 
-	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
@@ -45,7 +46,8 @@ func (timeoutNetError) Timeout() bool   { return true }
 func (timeoutNetError) Temporary() bool { return true }
 
 // bufferedBody is a request body that is already fully buffered in memory,
-// as supplied by httpgrpc.ToHTTPRequest for HTTP-over-gRPC requests.
+// as supplied by httpgrpc.ToHTTPRequest for HTTP-over-gRPC requests. The
+// embedded *bytes.Buffer also provides Bytes() []byte and Len() int.
 type bufferedBody struct {
 	*bytes.Buffer
 }
@@ -53,42 +55,84 @@ type bufferedBody struct {
 func (b bufferedBody) Close() error               { return nil }
 func (b bufferedBody) BytesBuffer() *bytes.Buffer { return b.Buffer }
 
-// TestTrackRequestBodyPreservesBytesBuffer checks that wrapping a buffered
-// body for read-error tracking does not hide its BytesBuffer() interface:
-// util.ParseProtoReader relies on it to reuse the buffered payload instead
-// of copying it into another request buffer. A plain body must not gain the
-// interface, as the fast path would then receive a nil buffer.
-func TestTrackRequestBodyPreservesBytesBuffer(t *testing.T) {
-	buffer := bytes.NewBufferString("payload")
-	req := httptest.NewRequest(http.MethodPost, "http://localhost/", bufferedBody{Buffer: buffer})
-	tracker := trackRequestBody(req)
-	require.NotNil(t, tracker)
-
-	buffered, ok := req.Body.(interface{ BytesBuffer() *bytes.Buffer })
-	require.True(t, ok, "tracked buffered body must keep the BytesBuffer() interface")
-	assert.Same(t, buffer, buffered.BytesBuffer())
-
-	// Reads through the wrapper are still tracked.
-	_, err := io.ReadAll(req.Body)
-	require.NoError(t, err)
-	assert.NoError(t, tracker.err)
-
-	plain := httptest.NewRequest(http.MethodPost, "http://localhost/", io.NopCloser(bytes.NewReader([]byte("payload"))))
-	require.NotNil(t, trackRequestBody(plain))
-	_, ok = plain.Body.(interface{ BytesBuffer() *bytes.Buffer })
-	assert.False(t, ok, "tracked plain body must not gain the BytesBuffer() interface")
+// nilBufferedBody implements BytesBuffer() but returns nil, so it is not an
+// already-buffered body and must still be tracked.
+type nilBufferedBody struct {
+	io.ReadCloser
 }
 
-func canceledContext() context.Context {
-	ctx, cancel := context.WithCancel(context.Background())
+func (nilBufferedBody) BytesBuffer() *bytes.Buffer { return nil }
+
+// TestTrackRequestBody checks that an already-buffered body is left
+// untouched (no tracker), preserving both the BytesBuffer() fast path
+// util.ParseProtoReader relies on and the Bytes()/Len() interface the zstd
+// decoder uses for synchronous DecodeAll, while a plain body is wrapped for
+// read-error tracking and must not gain the BytesBuffer() interface (the
+// fast path would then receive a nil buffer).
+func TestTrackRequestBody(t *testing.T) {
+	buffer := bytes.NewBufferString("payload")
+	body := bufferedBody{Buffer: buffer}
+	req := httptest.NewRequest(http.MethodPost, "http://localhost/", body)
+	assert.Nil(t, trackRequestBody(req), "already-buffered body must not be tracked")
+	assert.Equal(t, io.ReadCloser(body), req.Body, "already-buffered body must be left untouched")
+
+	buffered, ok := req.Body.(interface{ BytesBuffer() *bytes.Buffer })
+	require.True(t, ok, "buffered body must keep the BytesBuffer() interface")
+	assert.Same(t, buffer, buffered.BytesBuffer())
+
+	byter, ok := req.Body.(interface {
+		Bytes() []byte
+		Len() int
+	})
+	require.True(t, ok, "buffered body must keep the Bytes()/Len() interface used by the zstd decoder")
+	assert.Equal(t, []byte("payload"), byter.Bytes())
+	assert.Equal(t, len("payload"), byter.Len())
+
+	nilBuffered := httptest.NewRequest(http.MethodPost, "http://localhost/", nilBufferedBody{ReadCloser: io.NopCloser(bytes.NewReader([]byte("payload")))})
+	assert.NotNil(t, trackRequestBody(nilBuffered), "a body whose BytesBuffer() is nil must still be tracked")
+
+	plain := httptest.NewRequest(http.MethodPost, "http://localhost/", errReader{err: syscall.ECONNRESET})
+	tracker := trackRequestBody(plain)
+	require.NotNil(t, tracker)
+	_, ok = plain.Body.(interface{ BytesBuffer() *bytes.Buffer })
+	assert.False(t, ok, "tracked plain body must not gain the BytesBuffer() interface")
+
+	_, err := io.ReadAll(plain.Body)
+	require.ErrorIs(t, err, syscall.ECONNRESET)
+	assert.ErrorIs(t, tracker.readErr(), syscall.ECONNRESET)
+
+	assert.Nil(t, trackRequestBody(&http.Request{}), "a request without a body must not be tracked")
+}
+
+func canceledContext(parent context.Context) context.Context {
+	ctx, cancel := context.WithCancel(parent)
 	cancel()
 	return ctx
 }
 
-func expiredContext() context.Context {
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-	defer cancel()
+func expiredContext(t *testing.T, parent context.Context) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithDeadline(parent, time.Now().Add(-time.Second))
+	t.Cleanup(cancel)
+	<-ctx.Done()
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 	return ctx
+}
+
+// trackerWithReadErr returns a bodyReadTracker that has recorded err as a
+// body-read failure.
+func trackerWithReadErr(err error) *bodyReadTracker {
+	tracker := &bodyReadTracker{body: errReader{err: err}}
+	_, _ = tracker.Read(make([]byte, 1))
+	return tracker
+}
+
+// trackerWithoutReadErr returns a bodyReadTracker whose body was read to a
+// clean EOF: the payload was received in full.
+func trackerWithoutReadErr() *bodyReadTracker {
+	tracker := &bodyReadTracker{body: io.NopCloser(bytes.NewReader([]byte("payload")))}
+	_, _ = io.ReadAll(tracker)
+	return tracker
 }
 
 func TestWrapParserError(t *testing.T) {
@@ -96,105 +140,156 @@ func TestWrapParserError(t *testing.T) {
 		name           string
 		ctx            context.Context
 		err            error
+		bodyTracker    *bodyReadTracker
 		expectedStatus int
+		// unchanged means wrapParserError must return err as-is.
+		unchanged bool
 		// expectedIs, when set, must remain matchable via errors.Is on the
-		// wrapped error: classification must not flatten the error chain.
+		// wrapped error: classification must not flatten the error chain,
+		// and a 499 must carry context.Canceled even when it was inferred.
 		expectedIs error
+		// expectedNotIs, when set, must not be matchable via errors.Is.
+		expectedNotIs error
 	}{
+		// The body read itself failed: classification is gated on the
+		// recorded read error and, failing that, the request context state.
 		{
-			name:           "canceled request maps to 499",
-			err:            fmt.Errorf("read body: %w", context.Canceled),
+			name:           "body read failed with context.Canceled maps to 499 with context.Canceled in the chain",
+			err:            errors.New("read body: stream error"),
+			bodyTracker:    trackerWithReadErr(context.Canceled),
 			expectedStatus: statusClientClosedRequest,
 			expectedIs:     context.Canceled,
 		},
 		{
-			name:           "context deadline exceeded maps to 408",
-			err:            fmt.Errorf("read body: %w", context.DeadlineExceeded),
-			expectedStatus: http.StatusRequestTimeout,
-			expectedIs:     context.DeadlineExceeded,
-		},
-		{
-			name:           "OS read deadline exceeded maps to 408",
-			err:            fmt.Errorf("read body: %w", os.ErrDeadlineExceeded),
-			expectedStatus: http.StatusRequestTimeout,
-			expectedIs:     os.ErrDeadlineExceeded,
-		},
-		{
-			name:           "network timeout maps to 408",
-			err:            fmt.Errorf("read body: %w", timeoutNetError{}),
-			expectedStatus: http.StatusRequestTimeout,
-		},
-		{
-			name:           "client disconnect surfacing as unexpected EOF with canceled request context maps to 499",
-			ctx:            canceledContext(),
+			name:           "body read failed with wrapped context.Canceled maps to 499",
 			err:            fmt.Errorf("read body: %w", io.ErrUnexpectedEOF),
+			bodyTracker:    trackerWithReadErr(fmt.Errorf("read tcp: %w", context.Canceled)),
 			expectedStatus: statusClientClosedRequest,
-			expectedIs:     io.ErrUnexpectedEOF,
+			expectedIs:     context.Canceled,
 		},
 		{
-			name:           "connection reset with canceled request context maps to 499",
-			ctx:            canceledContext(),
+			name:           "body read timed out maps to 408 ahead of canceled request context",
+			ctx:            canceledContext(t.Context()),
+			err:            errors.New("read body: i/o timeout"),
+			bodyTracker:    trackerWithReadErr(timeoutNetError{}),
+			expectedStatus: http.StatusRequestTimeout,
+			expectedNotIs:  context.Canceled,
+		},
+		{
+			name:           "body read OS deadline exceeded maps to 408 ahead of canceled request context",
+			ctx:            canceledContext(t.Context()),
+			err:            errors.New("read body: i/o timeout"),
+			bodyTracker:    trackerWithReadErr(os.ErrDeadlineExceeded),
+			expectedStatus: http.StatusRequestTimeout,
+			expectedNotIs:  context.Canceled,
+		},
+		{
+			name:           "body read context deadline exceeded maps to 408",
+			err:            errors.New("read body: context deadline exceeded"),
+			bodyTracker:    trackerWithReadErr(context.DeadlineExceeded),
+			expectedStatus: http.StatusRequestTimeout,
+		},
+		{
+			name:           "disconnect during body read with canceled request context maps to 499 with context.Canceled in the chain",
+			ctx:            canceledContext(t.Context()),
+			err:            fmt.Errorf("read body: %w", io.ErrUnexpectedEOF),
+			bodyTracker:    trackerWithReadErr(io.ErrUnexpectedEOF),
+			expectedStatus: statusClientClosedRequest,
+			expectedIs:     context.Canceled,
+		},
+		{
+			name:           "connection reset during body read with canceled request context maps to 499",
+			ctx:            canceledContext(t.Context()),
 			err:            fmt.Errorf("read body: %w", syscall.ECONNRESET),
+			bodyTracker:    trackerWithReadErr(syscall.ECONNRESET),
 			expectedStatus: statusClientClosedRequest,
-			expectedIs:     syscall.ECONNRESET,
+			expectedIs:     context.Canceled,
 		},
 		{
-			name:           "unexpected EOF with expired request context maps to 408",
-			ctx:            expiredContext(),
-			err:            fmt.Errorf("read body: %w", io.ErrUnexpectedEOF),
+			name:           "unknown body read error with expired request context maps to 408",
+			ctx:            expiredContext(t, t.Context()),
+			err:            errors.New("stream error: stream ID 1; CANCEL"),
+			bodyTracker:    trackerWithReadErr(errors.New("stream error: stream ID 1; CANCEL")),
 			expectedStatus: http.StatusRequestTimeout,
-			expectedIs:     io.ErrUnexpectedEOF,
 		},
 		{
-			name:           "malformed payload maps to 400",
-			err:            errors.New("decompress snappy: corrupt input"),
+			name:           "unknown body read error without context cancellation or expiry maps to 400",
+			err:            errors.New("stream error: stream ID 1; CANCEL"),
+			bodyTracker:    trackerWithReadErr(errors.New("stream error: stream ID 1; CANCEL")),
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "error already carrying an HTTP status is returned unchanged even when the body read failed",
+			err:            httpgrpc.Error(http.StatusRequestEntityTooLarge, "request too large"),
+			bodyTracker:    trackerWithReadErr(context.Canceled),
+			expectedStatus: http.StatusRequestEntityTooLarge,
+			unchanged:      true,
+		},
+
+		// The body was received in full: post-read failures must not be
+		// reclassified from the request context state, and post-read
+		// cancellations/deadlines keep their existing handling.
+		{
+			name:        "post-read context.Canceled is returned unchanged",
+			err:         fmt.Errorf("convert: %w", context.Canceled),
+			bodyTracker: trackerWithoutReadErr(),
+			unchanged:   true,
+			expectedIs:  context.Canceled,
+		},
+		{
+			name:        "post-read context.DeadlineExceeded is returned unchanged, not 408",
+			err:         fmt.Errorf("middleware: %w", context.DeadlineExceeded),
+			bodyTracker: trackerWithoutReadErr(),
+			unchanged:   true,
+			expectedIs:  context.DeadlineExceeded,
+		},
+		{
+			name:           "post-read network timeout maps to 400, not 408",
+			err:            fmt.Errorf("middleware: %w", timeoutNetError{}),
+			bodyTracker:    trackerWithoutReadErr(),
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
 			name:           "malformed payload with canceled request context still maps to 400",
-			ctx:            canceledContext(),
+			ctx:            canceledContext(t.Context()),
 			err:            errors.New("decompress snappy: corrupt input"),
+			bodyTracker:    trackerWithoutReadErr(),
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "unexpected EOF from decoding a fully received body with canceled request context still maps to 400",
+			ctx:            canceledContext(t.Context()),
+			err:            fmt.Errorf("decompress gzip: %w", io.ErrUnexpectedEOF),
+			bodyTracker:    trackerWithoutReadErr(),
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "unexpected EOF from decoding a fully received body with expired request context still maps to 400",
+			ctx:            expiredContext(t, t.Context()),
+			err:            fmt.Errorf("decompress zstd: %w", io.ErrUnexpectedEOF),
+			bodyTracker:    trackerWithoutReadErr(),
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
 			name:           "malformed payload with expired request context still maps to 400",
-			ctx:            expiredContext(),
+			ctx:            expiredContext(t, t.Context()),
 			err:            errors.New("proto: cannot parse invalid wire-format data"),
+			bodyTracker:    trackerWithoutReadErr(),
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
-			name:           "unexpected EOF from decoding maps to 400, not 408",
-			err:            io.ErrUnexpectedEOF,
+			name:           "already-buffered body (nil tracker) malformed payload with canceled request context still maps to 400",
+			ctx:            canceledContext(t.Context()),
+			err:            errors.New("decompress snappy: corrupt input"),
+			bodyTracker:    nil,
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
-			name:           "truncated proto message with canceled request context still maps to 400",
-			ctx:            canceledContext(),
-			err:            util.UnmarshalError{Err: io.ErrUnexpectedEOF},
-			expectedStatus: http.StatusBadRequest,
-		},
-		{
-			name:           "truncated proto message with expired request context still maps to 400",
-			ctx:            expiredContext(),
-			err:            util.UnmarshalError{Err: io.ErrUnexpectedEOF},
-			expectedStatus: http.StatusBadRequest,
-		},
-		{
-			name:           "truncated gzip trailer with canceled request context still maps to 400",
-			ctx:            canceledContext(),
-			err:            util.DecompressError{Err: fmt.Errorf("decompress gzip: %w", io.ErrUnexpectedEOF)},
-			expectedStatus: http.StatusBadRequest,
-		},
-		{
-			name:           "truncated gzip trailer with expired request context still maps to 400",
-			ctx:            expiredContext(),
-			err:            util.DecompressError{Err: fmt.Errorf("decompress gzip: %w", io.ErrUnexpectedEOF)},
-			expectedStatus: http.StatusBadRequest,
-		},
-		{
-			name:           "error already carrying an HTTP status is returned unchanged",
-			err:            httpgrpc.Error(http.StatusUnsupportedMediaType, "unsupported content type"),
-			expectedStatus: http.StatusUnsupportedMediaType,
+			name:        "already-buffered body (nil tracker) post-read context.DeadlineExceeded is returned unchanged",
+			err:         context.DeadlineExceeded,
+			bodyTracker: nil,
+			unchanged:   true,
+			expectedIs:  context.DeadlineExceeded,
 		},
 	}
 
@@ -202,26 +297,84 @@ func TestWrapParserError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := tt.ctx
 			if ctx == nil {
-				ctx = context.Background()
+				ctx = t.Context()
 			}
-			wrapped := wrapParserError(ctx, tt.err, nil)
+			wrapped := wrapParserError(ctx, tt.err, tt.bodyTracker)
 			require.Error(t, wrapped)
 
-			if resp, ok := httpgrpc.HTTPResponseFromError(wrapped); ok {
+			if tt.unchanged {
+				assert.Equal(t, tt.err, wrapped, "error must be returned unchanged")
+			} else if resp, ok := httpgrpc.HTTPResponseFromError(wrapped); ok {
 				assert.Equal(t, tt.expectedStatus, int(resp.Code))
 			} else {
 				var bodyErr requestBodyError
 				require.ErrorAs(t, wrapped, &bodyErr)
 				assert.Equal(t, tt.expectedStatus, bodyErr.HTTPStatusCode())
+				assert.Equal(t, tt.err.Error(), wrapped.Error(), "classification must not change the error message")
 			}
 
 			if tt.expectedIs != nil {
 				assert.ErrorIs(t, wrapped, tt.expectedIs)
 			}
+			if tt.expectedNotIs != nil {
+				assert.NotErrorIs(t, wrapped, tt.expectedNotIs)
+			}
 		})
 	}
 
-	assert.NoError(t, wrapParserError(context.Background(), nil, nil))
+	assert.NoError(t, wrapParserError(t.Context(), nil, trackerWithReadErr(context.Canceled)))
+	assert.NoError(t, wrapParserError(t.Context(), nil, trackerWithoutReadErr()))
+	assert.NoError(t, wrapParserError(t.Context(), nil, nil))
+}
+
+type bodyReadHandlerCase struct {
+	name        string
+	handler     http.Handler
+	contentType string
+	malformed   []byte
+}
+
+// bodyReadHandlerCases returns the remote-write, OTLP (protobuf and JSON)
+// and Influx handlers, all sharing the given logger.
+func bodyReadHandlerCases(t *testing.T, logger log.Logger) []bodyReadHandlerCase {
+	t.Helper()
+	return []bodyReadHandlerCase{
+		{
+			name:        "remote write",
+			handler:     Handler(100000, nil, nil, false, false, validation.MockDefaultOverrides(), RetryConfig{}, readBodyPushFunc(t), nil, logger),
+			contentType: "application/x-protobuf",
+			malformed:   []byte("invalid"),
+		},
+		{
+			name:        "OTLP protobuf",
+			handler:     OTLPHandler(100000, nil, nil, false, otlpLimitsMock{}, nil, nil, RetryConfig{}, nil, readBodyPushFunc(t), nil, nil, logger),
+			contentType: pbContentType,
+			malformed:   []byte("invalid"),
+		},
+		{
+			name:        "OTLP JSON",
+			handler:     OTLPHandler(100000, nil, nil, false, otlpLimitsMock{}, nil, nil, RetryConfig{}, nil, readBodyPushFunc(t), nil, nil, logger),
+			contentType: jsonContentType,
+			malformed:   []byte("invalid"),
+		},
+		{
+			name:        "Influx",
+			handler:     InfluxHandler(1<<20, nil, nil, RetryConfig{}, readBodyPushFunc(t), nil, logger),
+			contentType: "",
+			malformed:   []byte("measurement,t1=v1 f1= 1465839830100400200"),
+		},
+	}
+}
+
+func newBodyReadRequest(t *testing.T, body io.ReadCloser, contentType string) *http.Request {
+	t.Helper()
+	const tenantID = "test"
+	req := httptest.NewRequest(http.MethodPost, "http://localhost/", body)
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	req.Header.Set("X-Scope-OrgID", tenantID)
+	return req.WithContext(user.InjectOrgID(t.Context(), tenantID))
 }
 
 // TestHandlers_BodyReadErrorStatus checks that the remote-write, OTLP and
@@ -229,134 +382,155 @@ func TestWrapParserError(t *testing.T) {
 // canceled request is a 499, a body that cannot be read in time is a 408,
 // and a malformed payload stays a 400.
 func TestHandlers_BodyReadErrorStatus(t *testing.T) {
-	const tenantID = "test"
-
-	newRequest := func(body io.ReadCloser, contentType string) *http.Request {
-		req := httptest.NewRequest(http.MethodPost, "http://localhost/", body)
-		if contentType != "" {
-			req.Header.Set("Content-Type", contentType)
-		}
-		req.Header.Set("X-Scope-OrgID", tenantID)
-		return req.WithContext(user.InjectOrgID(context.Background(), tenantID))
-	}
-
-	handlers := []struct {
-		name        string
-		handler     http.Handler
-		contentType string
-		malformed   []byte
-	}{
-		{
-			name:        "remote write",
-			handler:     Handler(100000, nil, nil, false, false, validation.MockDefaultOverrides(), RetryConfig{}, readBodyPushFunc(t), nil, log.NewNopLogger()),
-			contentType: "application/x-protobuf",
-			malformed:   []byte("invalid"),
-		},
-		{
-			name:        "OTLP protobuf",
-			handler:     OTLPHandler(100000, nil, nil, false, otlpLimitsMock{}, nil, nil, RetryConfig{}, nil, readBodyPushFunc(t), nil, nil, log.NewNopLogger()),
-			contentType: pbContentType,
-			malformed:   []byte("invalid"),
-		},
-		{
-			name:        "OTLP JSON",
-			handler:     OTLPHandler(100000, nil, nil, false, otlpLimitsMock{}, nil, nil, RetryConfig{}, nil, readBodyPushFunc(t), nil, nil, log.NewNopLogger()),
-			contentType: jsonContentType,
-			malformed:   []byte("invalid"),
-		},
-		{
-			name:        "Influx",
-			handler:     InfluxHandler(1<<20, nil, nil, RetryConfig{}, readBodyPushFunc(t), nil, log.NewNopLogger()),
-			contentType: "",
-			malformed:   []byte("measurement,t1=v1 f1= 1465839830100400200"),
-		},
-	}
-
-	for _, h := range handlers {
+	for _, h := range bodyReadHandlerCases(t, log.NewNopLogger()) {
 		t.Run(h.name, func(t *testing.T) {
 			t.Run("canceled body read returns 499", func(t *testing.T) {
 				resp := httptest.NewRecorder()
-				h.handler.ServeHTTP(resp, newRequest(errReader{err: fmt.Errorf("read body: %w", context.Canceled)}, h.contentType))
+				h.handler.ServeHTTP(resp, newBodyReadRequest(t, errReader{err: fmt.Errorf("read body: %w", context.Canceled)}, h.contentType))
 				assert.Equal(t, statusClientClosedRequest, resp.Code)
 			})
 
 			t.Run("timed out body read returns 408", func(t *testing.T) {
 				resp := httptest.NewRecorder()
-				h.handler.ServeHTTP(resp, newRequest(errReader{err: fmt.Errorf("read body: %w", os.ErrDeadlineExceeded)}, h.contentType))
+				h.handler.ServeHTTP(resp, newBodyReadRequest(t, errReader{err: fmt.Errorf("read body: %w", os.ErrDeadlineExceeded)}, h.contentType))
 				assert.Equal(t, http.StatusRequestTimeout, resp.Code)
 			})
 
 			t.Run("malformed payload returns 400", func(t *testing.T) {
 				resp := httptest.NewRecorder()
-				h.handler.ServeHTTP(resp, newRequest(io.NopCloser(bytes.NewReader(h.malformed)), h.contentType))
+				h.handler.ServeHTTP(resp, newBodyReadRequest(t, io.NopCloser(bytes.NewReader(h.malformed)), h.contentType))
 				assert.Equal(t, http.StatusBadRequest, resp.Code)
 			})
 
 			t.Run("malformed payload with canceled request context returns 400", func(t *testing.T) {
-				req := newRequest(io.NopCloser(bytes.NewReader(h.malformed)), h.contentType)
-				ctx, cancel := context.WithCancel(req.Context())
-				cancel()
+				req := newBodyReadRequest(t, io.NopCloser(bytes.NewReader(h.malformed)), h.contentType)
 				resp := httptest.NewRecorder()
-				h.handler.ServeHTTP(resp, req.WithContext(ctx))
+				h.handler.ServeHTTP(resp, req.WithContext(canceledContext(req.Context())))
 				assert.Equal(t, http.StatusBadRequest, resp.Code)
 			})
 
 			t.Run("malformed payload with expired request context returns 400", func(t *testing.T) {
-				req := newRequest(io.NopCloser(bytes.NewReader(h.malformed)), h.contentType)
-				ctx, cancel := context.WithDeadline(req.Context(), time.Now().Add(-time.Second))
-				defer cancel()
+				req := newBodyReadRequest(t, io.NopCloser(bytes.NewReader(h.malformed)), h.contentType)
 				resp := httptest.NewRecorder()
-				h.handler.ServeHTTP(resp, req.WithContext(ctx))
+				h.handler.ServeHTTP(resp, req.WithContext(expiredContext(t, req.Context())))
 				assert.Equal(t, http.StatusBadRequest, resp.Code)
 			})
 
 			t.Run("disconnect during body read with canceled request context returns 499", func(t *testing.T) {
-				req := newRequest(errReader{err: fmt.Errorf("read body: %w", io.ErrUnexpectedEOF)}, h.contentType)
-				ctx, cancel := context.WithCancel(req.Context())
-				cancel()
+				req := newBodyReadRequest(t, errReader{err: fmt.Errorf("read body: %w", io.ErrUnexpectedEOF)}, h.contentType)
 				resp := httptest.NewRecorder()
-				h.handler.ServeHTTP(resp, req.WithContext(ctx))
+				h.handler.ServeHTTP(resp, req.WithContext(canceledContext(req.Context())))
 				assert.Equal(t, statusClientClosedRequest, resp.Code)
 			})
 
 			// An HTTP/2 stream reset makes the body reader return an
-			// http2.StreamError, whose type matches none of the checks in
-			// isBodyReadError. The failure recorded at the body-read
-			// boundary must still classify by request context state.
+			// http2.StreamError, whose type cannot be enumerated. The
+			// failure recorded at the body-read boundary must still
+			// classify by request context state.
 			t.Run("unknown body read error with canceled request context returns 499", func(t *testing.T) {
-				req := newRequest(errReader{err: errors.New("stream error: stream ID 1; CANCEL")}, h.contentType)
-				ctx, cancel := context.WithCancel(req.Context())
-				cancel()
+				req := newBodyReadRequest(t, errReader{err: errors.New("stream error: stream ID 1; CANCEL")}, h.contentType)
 				resp := httptest.NewRecorder()
-				h.handler.ServeHTTP(resp, req.WithContext(ctx))
+				h.handler.ServeHTTP(resp, req.WithContext(canceledContext(req.Context())))
 				assert.Equal(t, statusClientClosedRequest, resp.Code)
 			})
 
 			t.Run("unknown body read error with expired request context returns 408", func(t *testing.T) {
-				req := newRequest(errReader{err: errors.New("stream error: stream ID 1; CANCEL")}, h.contentType)
-				ctx, cancel := context.WithDeadline(req.Context(), time.Now().Add(-time.Second))
-				defer cancel()
+				req := newBodyReadRequest(t, errReader{err: errors.New("stream error: stream ID 1; CANCEL")}, h.contentType)
 				resp := httptest.NewRecorder()
-				h.handler.ServeHTTP(resp, req.WithContext(ctx))
+				h.handler.ServeHTTP(resp, req.WithContext(expiredContext(t, req.Context())))
 				assert.Equal(t, http.StatusRequestTimeout, resp.Code)
 			})
 
 			t.Run("unknown body read error without context cancellation returns 400", func(t *testing.T) {
 				resp := httptest.NewRecorder()
-				h.handler.ServeHTTP(resp, newRequest(errReader{err: errors.New("stream error: stream ID 1; CANCEL")}, h.contentType))
+				h.handler.ServeHTTP(resp, newBodyReadRequest(t, errReader{err: errors.New("stream error: stream ID 1; CANCEL")}, h.contentType))
 				assert.Equal(t, http.StatusBadRequest, resp.Code)
 			})
 		})
 	}
 }
 
+// TestHandlers_ContextInferred499Logging checks that a 499 inferred from the
+// request context (the parser error itself does not contain
+// context.Canceled) takes each handler's existing cancellation logging path:
+// a level=warn "push request canceled" log, not the main error path with
+// insight=true.
+func TestHandlers_ContextInferred499Logging(t *testing.T) {
+	cases := bodyReadHandlerCases(t, log.NewNopLogger())
+	for i, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			h := bodyReadHandlerCases(t, log.NewLogfmtLogger(&logs))[i]
+
+			req := newBodyReadRequest(t, errReader{err: io.ErrUnexpectedEOF}, h.contentType)
+			resp := httptest.NewRecorder()
+			h.handler.ServeHTTP(resp, req.WithContext(canceledContext(req.Context())))
+
+			assert.Equal(t, statusClientClosedRequest, resp.Code)
+			assert.Contains(t, logs.String(), "level=warn")
+			assert.Contains(t, logs.String(), `msg="push request canceled"`)
+			assert.NotContains(t, logs.String(), "insight=true")
+			assert.NotContains(t, logs.String(), "detected an error while ingesting")
+			if h.name != "Influx" {
+				// The Influx parser logs every parse failure at
+				// level=error before classification (pre-existing);
+				// the other handlers must not log this at all.
+				assert.NotContains(t, logs.String(), "level=error")
+			}
+		})
+	}
+}
+
+// TestOTLPHandler_PushMiddlewareError checks that an error returned by an
+// OTLPPushMiddleware, which runs after the body has been read in full, is
+// not reclassified as a body-read timeout: a post-read
+// context.DeadlineExceeded keeps its existing 503 handling (408 is
+// non-retryable for OTLP clients) and a timed-out net.Error stays 400.
+func TestOTLPHandler_PushMiddlewareError(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		err            error
+		expectedStatus int
+	}{
+		{
+			name:           "context.DeadlineExceeded returns 503, not 408",
+			err:            context.DeadlineExceeded,
+			expectedStatus: http.StatusServiceUnavailable,
+		},
+		{
+			name:           "timed out net.Error returns 400, not 408",
+			err:            timeoutNetError{},
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "context.Canceled returns 499",
+			err:            context.Canceled,
+			expectedStatus: statusClientClosedRequest,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			middleware := func(context.Context, *pmetricotlp.ExportRequest) error {
+				return tt.err
+			}
+			handler := OTLPHandler(100000, nil, nil, false, otlpLimitsMock{}, nil, nil, RetryConfig{}, []OTLPPushMiddleware{middleware}, readBodyPushFunc(t), nil, nil, log.NewNopLogger())
+
+			req := createOTLPProtoRequest(t, pmetricotlp.NewExportRequest(), "")
+			req = req.WithContext(user.InjectOrgID(t.Context(), "test"))
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, req)
+
+			assert.Equal(t, tt.expectedStatus, resp.Code)
+			assert.NotEqual(t, http.StatusRequestTimeout, resp.Code)
+		})
+	}
+}
+
 // TestHandlers_TruncatedGzipStatus checks that a gzip payload received in
 // full but with a truncated trailer is a malformed payload (400), even when
-// the request context is canceled or expired: the decompression
-// io.ErrUnexpectedEOF must not be reclassified as a body-read failure.
+// the request context is canceled or expired: the body read records no
+// failure, so the decompression io.ErrUnexpectedEOF must not be
+// reclassified as a body-read failure.
 func TestHandlers_TruncatedGzipStatus(t *testing.T) {
-	const tenantID = "test"
-
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	_, err := gz.Write([]byte("measurement,t1=v1 f1=1 1465839830100400200"))
@@ -388,29 +562,71 @@ func TestHandlers_TruncatedGzipStatus(t *testing.T) {
 	for _, h := range handlers {
 		for _, tc := range []struct {
 			name string
-			ctx  func(context.Context) context.Context
+			ctx  func(*testing.T, context.Context) context.Context
 		}{
-			{"canceled request context", func(ctx context.Context) context.Context {
-				ctx, cancel := context.WithCancel(ctx)
-				cancel()
-				return ctx
+			{"canceled request context", func(_ *testing.T, ctx context.Context) context.Context {
+				return canceledContext(ctx)
 			}},
-			{"expired request context", func(ctx context.Context) context.Context {
-				ctx, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
-				t.Cleanup(cancel)
-				return ctx
+			{"expired request context", func(t *testing.T, ctx context.Context) context.Context {
+				return expiredContext(t, ctx)
 			}},
 		} {
 			t.Run(h.name+" with "+tc.name+" returns 400", func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodPost, "http://localhost/", io.NopCloser(bytes.NewReader(truncated)))
-				if h.contentType != "" {
-					req.Header.Set("Content-Type", h.contentType)
-				}
+				req := newBodyReadRequest(t, io.NopCloser(bytes.NewReader(truncated)), h.contentType)
 				req.Header.Set("Content-Encoding", "gzip")
-				req.Header.Set("X-Scope-OrgID", tenantID)
-				ctx := tc.ctx(user.InjectOrgID(context.Background(), tenantID))
 				resp := httptest.NewRecorder()
-				h.handler.ServeHTTP(resp, req.WithContext(ctx))
+				h.handler.ServeHTTP(resp, req.WithContext(tc.ctx(t, req.Context())))
+				assert.Equal(t, http.StatusBadRequest, resp.Code)
+			})
+		}
+	}
+}
+
+// TestOTLPHandler_MalformedZstdWithTrailingBytesStatus checks that a
+// malformed zstd payload with trailing bytes in the body stays 400 under a
+// canceled or expired request context. A corrupt compressed block returns
+// io.ErrUnexpectedEOF from the decoder's internal block decoding while
+// bytes remain in the body, but the body itself was received without a
+// transport failure, so it must not be reclassified as 499/408.
+func TestOTLPHandler_MalformedZstdWithTrailingBytesStatus(t *testing.T) {
+	var buf bytes.Buffer
+	zw, err := zstd.NewWriter(&buf)
+	require.NoError(t, err)
+	_, err = zw.Write(bytes.Repeat([]byte("hello world, this is a test payload for zstd compression. "), 20))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	corrupted := append([]byte{}, buf.Bytes()...)
+	require.Greater(t, len(corrupted), 24)
+	corrupted[24] ^= 0xff // Corrupt a compressed block.
+	corrupted = append(corrupted, []byte("trailing-bytes")...)
+
+	handlers := []struct {
+		name        string
+		contentType string
+	}{
+		{name: "OTLP protobuf", contentType: pbContentType},
+		{name: "OTLP JSON", contentType: jsonContentType},
+	}
+
+	for _, h := range handlers {
+		for _, tc := range []struct {
+			name string
+			ctx  func(*testing.T, context.Context) context.Context
+		}{
+			{"canceled request context", func(_ *testing.T, ctx context.Context) context.Context {
+				return canceledContext(ctx)
+			}},
+			{"expired request context", func(t *testing.T, ctx context.Context) context.Context {
+				return expiredContext(t, ctx)
+			}},
+		} {
+			t.Run(h.name+" with "+tc.name+" returns 400", func(t *testing.T) {
+				handler := OTLPHandler(100000, nil, nil, false, otlpLimitsMock{}, nil, nil, RetryConfig{}, nil, readBodyPushFunc(t), nil, nil, log.NewNopLogger())
+				req := newBodyReadRequest(t, io.NopCloser(bytes.NewReader(corrupted)), h.contentType)
+				req.Header.Set("Content-Encoding", "zstd")
+				resp := httptest.NewRecorder()
+				handler.ServeHTTP(resp, req.WithContext(tc.ctx(t, req.Context())))
 				assert.Equal(t, http.StatusBadRequest, resp.Code)
 			})
 		}
@@ -419,10 +635,10 @@ func TestHandlers_TruncatedGzipStatus(t *testing.T) {
 
 // TestHandler_HTTP2StreamResetReturns499 is a regression test for an HTTP/2
 // client stream reset mid-body: the reset cancels the request context, but
-// the body reader returns an http2.StreamError, which matches none of the
-// error types in isBodyReadError. The handler must still reply 499, not 400.
-// The client cannot observe the response on a reset stream, so the status
-// code is captured server-side.
+// the body reader returns an http2.StreamError, whose type cannot be
+// enumerated. The handler must still reply 499, not 400. The client cannot
+// observe the response on a reset stream, so the status code is captured
+// server-side.
 func TestHandler_HTTP2StreamResetReturns499(t *testing.T) {
 	const tenantID = "test"
 
@@ -450,7 +666,7 @@ func TestHandler_HTTP2StreamResetReturns499(t *testing.T) {
 	defer srv.Close()
 
 	bodyReader, bodyWriter := io.Pipe()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, bodyReader)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/x-protobuf")
