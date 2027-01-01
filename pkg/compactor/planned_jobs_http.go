@@ -98,7 +98,12 @@ func (c *MultitenantCompactor) PlannedJobsHandler(w http.ResponseWriter, req *ht
 
 	mergeShards := tenantMergeShards
 	if sc := req.Form.Get("merge_shards"); sc != "" {
-		mergeShards, _ = strconv.Atoi(sc)
+		var err error
+		mergeShards, err = strconv.Atoi(sc)
+		if err != nil {
+			util.WriteTextResponse(w, fmt.Sprintf("Invalid merge_shards parameter: %s", err))
+			return
+		}
 		if mergeShards < 0 {
 			mergeShards = 0
 		}
@@ -106,7 +111,12 @@ func (c *MultitenantCompactor) PlannedJobsHandler(w http.ResponseWriter, req *ht
 
 	oooMergeShards := tenantOOOMergeShards
 	if sc := req.Form.Get("ooo_merge_shards"); sc != "" {
-		oooMergeShards, _ = strconv.Atoi(sc)
+		var err error
+		oooMergeShards, err = strconv.Atoi(sc)
+		if err != nil {
+			util.WriteTextResponse(w, fmt.Sprintf("Invalid ooo_merge_shards parameter: %s", err))
+			return
+		}
 		if oooMergeShards < 0 {
 			oooMergeShards = 0
 		}
@@ -114,7 +124,12 @@ func (c *MultitenantCompactor) PlannedJobsHandler(w http.ResponseWriter, req *ht
 
 	splitGroups := tenantSplitGroups
 	if sc := req.Form.Get("split_groups"); sc != "" {
-		splitGroups, _ = strconv.Atoi(sc)
+		var err error
+		splitGroups, err = strconv.Atoi(sc)
+		if err != nil {
+			util.WriteTextResponse(w, fmt.Sprintf("Invalid split_groups parameter: %s", err))
+			return
+		}
 		if splitGroups < 0 {
 			splitGroups = 0
 		}
