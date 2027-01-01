@@ -141,7 +141,11 @@ type bodyReadTracker struct {
 func (t *bodyReadTracker) Read(p []byte) (int, error) {
 	n, err := t.body.Read(p)
 	if err != nil && err != io.EOF {
-		t.err.CompareAndSwap(nil, &err)
+		// Copy err into a variable declared inside the failure branch so
+		// taking its address does not make it escape to the heap on
+		// successful reads.
+		recorded := err
+		t.err.CompareAndSwap(nil, &recorded)
 	}
 	return n, err
 }
@@ -241,11 +245,11 @@ func wrapParserError(ctx context.Context, err error, bodyTracker *bodyReadTracke
 	case errors.Is(bodyReadErr, context.Canceled):
 		return requestBodyError{err: err, cause: context.Canceled, statusCode: statusClientClosedRequest}
 	case isRequestTimeoutError(bodyReadErr):
-		return requestBodyError{err: err, statusCode: http.StatusRequestTimeout}
+		return requestBodyError{err: err, cause: bodyReadErr, statusCode: http.StatusRequestTimeout}
 	case errors.Is(ctx.Err(), context.Canceled):
 		return requestBodyError{err: err, cause: context.Canceled, statusCode: statusClientClosedRequest}
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		return requestBodyError{err: err, statusCode: http.StatusRequestTimeout}
+		return requestBodyError{err: err, cause: bodyReadErr, statusCode: http.StatusRequestTimeout}
 	default:
 		return httpgrpc.Error(http.StatusBadRequest, err.Error())
 	}

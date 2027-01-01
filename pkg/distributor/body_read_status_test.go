@@ -181,13 +181,18 @@ func TestWrapParserError(t *testing.T) {
 			err:            errors.New("read body: i/o timeout"),
 			bodyTracker:    trackerWithReadErr(os.ErrDeadlineExceeded),
 			expectedStatus: http.StatusRequestTimeout,
-			expectedNotIs:  context.Canceled,
+			// The parser error does not contain the deadline (a decoder
+			// may have flattened it), so the recorded read error must
+			// stay matchable in the chain.
+			expectedIs:    os.ErrDeadlineExceeded,
+			expectedNotIs: context.Canceled,
 		},
 		{
 			name:           "body read context deadline exceeded maps to 408",
 			err:            errors.New("read body: context deadline exceeded"),
 			bodyTracker:    trackerWithReadErr(context.DeadlineExceeded),
 			expectedStatus: http.StatusRequestTimeout,
+			expectedIs:     context.DeadlineExceeded,
 		},
 		{
 			name:           "disconnect during body read with canceled request context maps to 499 with context.Canceled in the chain",
