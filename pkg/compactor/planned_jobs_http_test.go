@@ -148,7 +148,8 @@ func TestPlannedJobsHandler(t *testing.T) {
 
 func TestMultitenantCompactor_PlannedJobsHandler_InvalidParams(t *testing.T) {
 	user := "testuser"
-	bucketClient := prepareBucketClient(t, "fixtures/planned-jobs", user)
+	bucketClient, _ := mimir_testutil.PrepareFilesystemBucket(t)
+	bucketClient = block.BucketWithGlobalMarkers(bucketClient)
 	cfg := prepareConfig(t)
 	c, _, _, _, _ := prepare(t, cfg, bucketClient)
 	c.bucketClient = bucketClient
