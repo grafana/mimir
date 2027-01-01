@@ -3,6 +3,7 @@
 package distributor
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -136,13 +137,36 @@ func (t *bodyReadTracker) Close() error {
 	return t.body.Close()
 }
 
+// bufferedBodyReadTracker is a bodyReadTracker for a body that is already
+// fully buffered in memory, as supplied by httpgrpc.ToHTTPRequest for
+// HTTP-over-gRPC requests. It preserves the BytesBuffer() interface that
+// util.ParseProtoReader uses to reuse the buffered payload instead of
+// copying it into another request buffer.
+type bufferedBodyReadTracker struct {
+	*bodyReadTracker
+	buffer *bytes.Buffer
+}
+
+func (t bufferedBodyReadTracker) BytesBuffer() *bytes.Buffer {
+	return t.buffer
+}
+
 // trackRequestBody replaces r.Body with a bodyReadTracker and returns it, so
-// the handler can pass it to wrapParserError once the parser has run.
+// the handler can pass it to wrapParserError once the parser has run. A body
+// that is already fully buffered keeps its BytesBuffer() fast path (see
+// bufferedBodyReadTracker); a plain body must not gain that interface, as
+// the fast path would then receive a nil buffer.
 func trackRequestBody(r *http.Request) *bodyReadTracker {
 	if r.Body == nil {
 		return nil
 	}
 	tracker := &bodyReadTracker{body: r.Body}
+	if buffered, ok := r.Body.(interface{ BytesBuffer() *bytes.Buffer }); ok {
+		if buffer := buffered.BytesBuffer(); buffer != nil {
+			r.Body = bufferedBodyReadTracker{bodyReadTracker: tracker, buffer: buffer}
+			return tracker
+		}
+	}
 	r.Body = tracker
 	return tracker
 }

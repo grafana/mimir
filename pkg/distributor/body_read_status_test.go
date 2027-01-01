@@ -44,6 +44,41 @@ func (timeoutNetError) Error() string   { return "read tcp: i/o timeout" }
 func (timeoutNetError) Timeout() bool   { return true }
 func (timeoutNetError) Temporary() bool { return true }
 
+// bufferedBody is a request body that is already fully buffered in memory,
+// as supplied by httpgrpc.ToHTTPRequest for HTTP-over-gRPC requests.
+type bufferedBody struct {
+	*bytes.Buffer
+}
+
+func (b bufferedBody) Close() error               { return nil }
+func (b bufferedBody) BytesBuffer() *bytes.Buffer { return b.Buffer }
+
+// TestTrackRequestBodyPreservesBytesBuffer checks that wrapping a buffered
+// body for read-error tracking does not hide its BytesBuffer() interface:
+// util.ParseProtoReader relies on it to reuse the buffered payload instead
+// of copying it into another request buffer. A plain body must not gain the
+// interface, as the fast path would then receive a nil buffer.
+func TestTrackRequestBodyPreservesBytesBuffer(t *testing.T) {
+	buffer := bytes.NewBufferString("payload")
+	req := httptest.NewRequest(http.MethodPost, "http://localhost/", bufferedBody{Buffer: buffer})
+	tracker := trackRequestBody(req)
+	require.NotNil(t, tracker)
+
+	buffered, ok := req.Body.(interface{ BytesBuffer() *bytes.Buffer })
+	require.True(t, ok, "tracked buffered body must keep the BytesBuffer() interface")
+	assert.Same(t, buffer, buffered.BytesBuffer())
+
+	// Reads through the wrapper are still tracked.
+	_, err := io.ReadAll(req.Body)
+	require.NoError(t, err)
+	assert.NoError(t, tracker.err)
+
+	plain := httptest.NewRequest(http.MethodPost, "http://localhost/", io.NopCloser(bytes.NewReader([]byte("payload"))))
+	require.NotNil(t, trackRequestBody(plain))
+	_, ok = plain.Body.(interface{ BytesBuffer() *bytes.Buffer })
+	assert.False(t, ok, "tracked plain body must not gain the BytesBuffer() interface")
+}
+
 func canceledContext() context.Context {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
