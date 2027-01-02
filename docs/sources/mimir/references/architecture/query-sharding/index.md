@@ -148,6 +148,21 @@ parallel by the query-frontend, multiplying the previously set value of
 `-querier.max-query-parallelism` by
 `-query-frontend.query-sharding-total-shards`.
 
+### Check aggregations that mix float and native histogram samples
+
+If a group contains both float and native histogram samples at the same evaluation step, `sum` and `avg` should omit that group and return a warning.
+With query sharding enabled, [a known issue](https://github.com/grafana/mimir/issues/11056) can cause the query to return a partial result along with the warning.
+For example, if one shard omits a mixed group and a second shard returns only floats for that group, the final sum can include just the floats from the second shard.
+
+To check the result, repeat the same query at the same evaluation time or over the same time range with both of these HTTP request headers.
+
+- `Sharding-Control: 0` disables query sharding for this request.
+- `Cache-Control: no-store` bypasses the query results cache for this request.
+
+Compare the groups present at each step.
+The warning alone doesn't identify which groups to omit.
+An unsharded query can require more memory on a single querier.
+
 ## Cardinality estimation for query sharding (experimental)
 
 When the number of parallel sharded queries increases, so does the load on the queriers and their dependencies. Therefore, to balance the tradeoff, only use shard queries as much as necessary.
