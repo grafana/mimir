@@ -288,6 +288,7 @@ The following features are currently experimental:
   - Separate query sharding limit for cardinality API requests (active series and active native histogram metrics): `-query-frontend.cardinality-sharding-max-sharded-queries`
   - [Mimir query engine](https://grafana.com/docs/mimir/<MIMIR_VERSION>/references/architecture/mimir-query-engine) (`-query-frontend.query-engine` and `-query-frontend.enable-query-engine-fallback`)
   - Remote execution of queries in queriers: `-query-frontend.enable-remote-execution=true`
+  - Executing the remote read middleware chain separately for each query and merging the results in the query-frontend: `-query-frontend.use-remote-read-round-tripper-v2=true`
   - Waiting for the querier ring to be populated during startup before reporting the query-frontend as ready: `-query-frontend.wait-for-querier-ring-on-startup` (enabled by default, and only used when remote execution is enabled)
   - Performing query sharding within MQE: `-query-frontend.use-mimir-query-engine-for-sharding=true`
   - Sharding eligible queries by a subset of labels, such as the grouping labels of an aggregation, instead of by all labels of each series (`-query-frontend.query-sharding-subset-labels-enabled` and the `query_sharding_subset_labels_enabled` per-tenant limit). Requires query sharding within MQE.
