@@ -157,11 +157,11 @@ func (b *TSDBBuilder) PushToStorageAndReleaseRequest(ctx context.Context, req *m
 		// TODO(krajorama): Series mixing float and histogram samples are intentionally not handled, because they
 		// are not compliant with the Remote Write 2.0 specification. We are considering rejecting such input.
 		// See https://github.com/grafana/mimir/pull/17777.
-		var highestPreviousTimestamp int64
+		highestPreviousTimestamp := int64(math.MinInt64)
 
 		for _, s := range ts.Samples {
 			startTimestamp := mimirpb.StartTimestamp(s.StartTimestamp, ts.CreatedTimestamp)
-			if startTimestamp > highestPreviousTimestamp && startTimestamp < s.TimestampMs {
+			if startTimestamp != 0 && startTimestamp > highestPreviousTimestamp && startTimestamp < s.TimestampMs {
 				if ref != 0 {
 					// If the cached reference exists, we try to use it.
 					_, err = app.Append(ref, copiedLabels, 0, startTimestamp, 0, nil, nil, zeroSampleOptions)
@@ -223,7 +223,7 @@ func (b *TSDBBuilder) PushToStorageAndReleaseRequest(ctx context.Context, req *m
 			}
 
 			startTimestamp := mimirpb.StartTimestamp(h.StartTimestamp, ts.CreatedTimestamp)
-			if startTimestamp > highestPreviousTimestamp && startTimestamp < h.Timestamp {
+			if startTimestamp != 0 && startTimestamp > highestPreviousTimestamp && startTimestamp < h.Timestamp {
 				zih, zfh := mimir_tsdb.ZeroHistogramFor(ih, fh)
 				if ref != 0 {
 					_, err = app.Append(ref, copiedLabels, 0, startTimestamp, 0, zih, zfh, zeroSampleOptions)

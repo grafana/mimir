@@ -13728,6 +13728,100 @@ func TestIngesterXOR2EncodingRuntimeToggle(t *testing.T) {
 	}
 }
 
+func TestIngester_PushZeroSampleForNegativeStartTimestamp(t *testing.T) {
+	limits := defaultLimitsTestConfig()
+	limits.NativeHistogramsIngestionEnabled = true
+	override := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+		*defaults = limits
+	})
+
+	cfg := defaultIngesterTestConfig(t)
+	i, r, err := prepareIngesterWithBlockStorageAndOverrides(t, cfg, override, nil, "", "", prometheus.NewRegistry())
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	const (
+		floatMetricName     = "test_negative_start_timestamp_float"
+		histogramMetricName = "test_negative_start_timestamp_histogram"
+		noStartMetricName   = "test_no_start_timestamp"
+	)
+	ctx := user.InjectOrgID(t.Context(), "user1")
+
+	_, err = i.Push(ctx, mimirpb.NewWriteRequest(nil, mimirpb.API).AddFloatSeries(
+		[][]mimirpb.LabelAdapter{{{Name: model.MetricNameLabel, Value: floatMetricName}}},
+		[]mimirpb.Sample{{TimestampMs: -1000, Value: 1, StartTimestamp: -2000}},
+		nil,
+	))
+	require.NoError(t, err)
+
+	histogram := mimirpb.FromHistogramToHistogramProto(-1000, util_test.GenerateTestHistogram(1))
+	histogram.StartTimestamp = -2000
+	_, err = i.Push(ctx, mimirpb.NewWriteRequest(nil, mimirpb.API).AddHistogramSeries(
+		[][]mimirpb.LabelAdapter{{{Name: model.MetricNameLabel, Value: histogramMetricName}}},
+		[]mimirpb.Histogram{histogram},
+		nil,
+	))
+	require.NoError(t, err)
+
+	_, err = i.Push(ctx, mimirpb.NewWriteRequest(nil, mimirpb.API).AddFloatSeries(
+		[][]mimirpb.LabelAdapter{{{Name: model.MetricNameLabel, Value: noStartMetricName}}},
+		[]mimirpb.Sample{{TimestampMs: 1000, Value: 1}},
+		nil,
+	))
+	require.NoError(t, err)
+
+	db := i.getTSDB("user1")
+	require.NotNil(t, db)
+
+	tests := map[string]struct {
+		metricName         string
+		expectedTimestamps []int64
+	}{
+		"float sample": {
+			metricName:         floatMetricName,
+			expectedTimestamps: []int64{-2000, -1000},
+		},
+		"histogram sample": {
+			metricName:         histogramMetricName,
+			expectedTimestamps: []int64{-2000, -1000},
+		},
+		"unset start timestamp": {
+			metricName:         noStartMetricName,
+			expectedTimestamps: []int64{1000},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			q, err := db.Querier(math.MinInt64, math.MaxInt64)
+			require.NoError(t, err)
+			defer q.Close()
+
+			ss := q.Select(context.Background(), false, nil, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, tc.metricName))
+			require.True(t, ss.Next())
+			it := ss.At().Iterator(nil)
+			var actualTimestamps []int64
+			for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
+				switch typ {
+				case chunkenc.ValFloat:
+					ts, _ := it.At()
+					actualTimestamps = append(actualTimestamps, ts)
+				case chunkenc.ValHistogram:
+					ts, _ := it.AtHistogram(nil)
+					actualTimestamps = append(actualTimestamps, ts)
+				case chunkenc.ValFloatHistogram:
+					ts, _ := it.AtFloatHistogram(nil)
+					actualTimestamps = append(actualTimestamps, ts)
+				default:
+					t.Fatalf("unexpected sample type %v", typ)
+				}
+			}
+			require.NoError(t, it.Err())
+			require.Equal(t, tc.expectedTimestamps, actualTimestamps)
+		})
+	}
+}
+
 func TestIngesterHistogramSTEncoding(t *testing.T) {
 	tests := map[string]struct {
 		encoding               string
