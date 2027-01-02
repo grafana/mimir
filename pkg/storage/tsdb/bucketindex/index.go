@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,21 +52,10 @@ func (idx *Index) GetUpdatedAt() time.Time {
 	return time.Unix(idx.UpdatedAt, 0)
 }
 
-// RemoveBlock removes block and its deletion mark (if any) from index.
-func (idx *Index) RemoveBlock(id ulid.ULID) {
-	for i := 0; i < len(idx.Blocks); i++ {
-		if idx.Blocks[i].ID == id {
-			idx.Blocks = append(idx.Blocks[:i], idx.Blocks[i+1:]...)
-			break
-		}
-	}
-
-	for i := 0; i < len(idx.BlockDeletionMarks); i++ {
-		if idx.BlockDeletionMarks[i].ID == id {
-			idx.BlockDeletionMarks = append(idx.BlockDeletionMarks[:i], idx.BlockDeletionMarks[i+1:]...)
-			break
-		}
-	}
+// RemoveBlockFunc removes blocks, and their deletion marks (if any), for which fn returns true.
+func (idx *Index) RemoveBlockFunc(fn func(id ulid.ULID) bool) {
+	idx.Blocks = slices.DeleteFunc(idx.Blocks, func(b *Block) bool { return fn(b.ID) })
+	idx.BlockDeletionMarks = slices.DeleteFunc(idx.BlockDeletionMarks, func(m *BlockDeletionMark) bool { return fn(m.ID) })
 }
 
 // Metadata contains metadata about the bucket index.
