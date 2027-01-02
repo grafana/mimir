@@ -20,6 +20,7 @@ import (
 	"github.com/go-kit/log/level"
 	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
+	"github.com/grafana/dskit/user"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/api"
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
@@ -55,14 +56,15 @@ type LoadgenCommand struct {
 	queryTimeout     time.Duration
 	queryDuration    time.Duration
 
+	tenantsCount   int
+	tenantIDPrefix string
+
 	metricsListenAddress string
 
 	logger log.Logger
 
 	// Runtime stuff.
-	wg          sync.WaitGroup
-	writeClient remote.WriteClient
-	queryClient v1.API
+	wg sync.WaitGroup
 
 	// Metrics.
 	writeRequestDuration *prometheus.HistogramVec
@@ -78,11 +80,11 @@ func (c *LoadgenCommand) Register(app *kingpin.Application, _ EnvVarNames, logCo
 		Default("").StringVar(&c.writeURL)
 	cmd.Flag("series-name", "name of the metric that will be generated").
 		Default("node_cpu_seconds_total").StringVar(&c.metricName)
-	cmd.Flag("active-series", "number of active series to send").
+	cmd.Flag("active-series", "number of active series to send, for each tenant").
 		Default("1000").IntVar(&c.activeSeries)
 	cmd.Flag("scrape-interval", "period to send metrics").
 		Default("15s").DurationVar(&c.scrapeInterval)
-	cmd.Flag("parallelism", "how many metrics to send simultaneously").
+	cmd.Flag("parallelism", "how many write requests to send simultaneously, for each tenant").
 		Default("10").IntVar(&c.parallelism)
 	cmd.Flag("batch-size", "how big a batch to send").
 		Default("100").IntVar(&c.batchSize)
@@ -93,12 +95,17 @@ func (c *LoadgenCommand) Register(app *kingpin.Application, _ EnvVarNames, logCo
 		Default("").StringVar(&c.queryURL)
 	cmd.Flag("query", "query to run").
 		Default("sum(node_cpu_seconds_total)").StringVar(&c.query)
-	cmd.Flag("query-parallelism", "number of queries to run in parallel").
+	cmd.Flag("query-parallelism", "number of queries to run in parallel, for each tenant").
 		Default("10").IntVar(&c.queryParallelism)
 	cmd.Flag("query-timeout", "").
 		Default("20s").DurationVar(&c.queryTimeout)
 	cmd.Flag("query-duration", "length of query").
 		Default("1h").DurationVar(&c.queryDuration)
+
+	cmd.Flag("tenants-count", "number of tenants to generate load for. If 0, requests are sent without the X-Scope-OrgID header").
+		Default("0").IntVar(&c.tenantsCount)
+	cmd.Flag("tenant-id-prefix", "prefix of the generated tenant IDs, which are \"<prefix>-1\" to \"<prefix>-<tenants-count>\"").
+		Default("load-generator").StringVar(&c.tenantIDPrefix)
 
 	cmd.Flag("metrics-listen-address", "address to serve metrics on").
 		Default("127.0.0.1:8080").StringVar(&c.metricsListenAddress)
@@ -122,6 +129,20 @@ func (c *LoadgenCommand) run(_ *kingpin.ParseContext) error {
 	if c.writeURL == "" && c.queryURL == "" {
 		return errors.New("either a -write-url or -query-url flag must be provided to run the loadgen command")
 	}
+	if c.writeURL != "" && (c.activeSeries < 1 || c.parallelism < 1 || c.batchSize < 1) {
+		return errors.New("-active-series, -parallelism and -batch-size must be greater than 0")
+	}
+	if c.tenantsCount < 0 {
+		return errors.New("-tenants-count must not be negative")
+	}
+
+	tenantIDs := []string{""}
+	if c.tenantsCount > 0 {
+		tenantIDs = make([]string, c.tenantsCount)
+		for i := range tenantIDs {
+			tenantIDs[i] = fmt.Sprintf("%s-%d", c.tenantIDPrefix, i+1)
+		}
+	}
 
 	http.Handle("/metrics", promhttp.Handler())
 	go func() {
@@ -136,29 +157,11 @@ func (c *LoadgenCommand) run(_ *kingpin.ParseContext) error {
 	}()
 
 	if c.writeURL != "" {
-		stdlog.Printf("setting up write load gen:\n  url=%s\n  parallelism: %v\n  active_series: %d\n interval: %v\n", c.writeURL, c.parallelism, c.activeSeries, c.scrapeInterval)
-		writeURL, err := url.Parse(c.writeURL)
-		if err != nil {
-			return err
-		}
-
-		writeClient, err := remote.NewWriteClient("loadgen", &remote.ClientConfig{
-			URL:     &config.URL{URL: writeURL},
-			Timeout: model.Duration(c.writeTimeout),
-			Headers: map[string]string{
-				"User-Agent": client.UserAgent(),
-			},
-		})
-		if err != nil {
-			return err
-		}
-		c.writeClient = writeClient
-
-		c.wg.Add(c.parallelism)
-
-		metricsPerShard := c.activeSeries / c.parallelism
-		for i := 0; i < c.activeSeries; i += metricsPerShard {
-			go c.runWriteShard(i, i+metricsPerShard)
+		stdlog.Printf("setting up write load gen:\n  url=%s\n  parallelism: %v\n  active_series: %d\n  interval: %v\n  tenants: %d\n", c.writeURL, c.parallelism, c.activeSeries, c.scrapeInterval, c.tenantsCount)
+		for _, tenantID := range tenantIDs {
+			if err := c.startWrites(tenantID); err != nil {
+				return err
+			}
 		}
 	} else {
 		stdlog.Println("write load generation is disabled, -write-url flag has not been set")
@@ -166,18 +169,10 @@ func (c *LoadgenCommand) run(_ *kingpin.ParseContext) error {
 
 	if c.queryURL != "" {
 		stdlog.Printf("setting up query load gen:\n  url=%s\n  parallelism: %v\n  query: %s", c.queryURL, c.queryParallelism, c.query)
-		queryClient, err := api.NewClient(api.Config{
-			Address: c.queryURL,
-		})
-		if err != nil {
-			return err
-		}
-		c.queryClient = v1.NewAPI(queryClient)
-
-		c.wg.Add(c.queryParallelism)
-
-		for i := 0; i < c.queryParallelism; i++ {
-			go c.runQueryShard()
+		for _, tenantID := range tenantIDs {
+			if err := c.startQueries(tenantID); err != nil {
+				return err
+			}
 		}
 	} else {
 		stdlog.Println("query load generation is disabled, -query-url flag has not been set")
@@ -187,25 +182,76 @@ func (c *LoadgenCommand) run(_ *kingpin.ParseContext) error {
 	return nil
 }
 
-func (c *LoadgenCommand) runWriteShard(from, to int) {
-	defer c.wg.Done()
+// startWrites starts the write shards for a tenant. An empty tenantID means no tenant header is sent.
+func (c *LoadgenCommand) startWrites(tenantID string) error {
+	writeURL, err := url.Parse(c.writeURL)
+	if err != nil {
+		return err
+	}
+
+	headers := map[string]string{"User-Agent": client.UserAgent()}
+	if tenantID != "" {
+		headers[user.OrgIDHeaderName] = tenantID
+	}
+
+	writeClient, err := remote.NewWriteClient("loadgen", &remote.ClientConfig{
+		URL:     &config.URL{URL: writeURL},
+		Timeout: model.Duration(c.writeTimeout),
+		Headers: headers,
+	})
+	if err != nil {
+		return err
+	}
+
+	// Round up, so that there are never more shards than the configured parallelism.
+	seriesPerShard := (c.activeSeries + c.parallelism - 1) / c.parallelism
+	for from := 0; from < c.activeSeries; from += seriesPerShard {
+		to := min(from+seriesPerShard, c.activeSeries)
+		c.wg.Go(func() { c.runWriteShard(writeClient, from, to) })
+	}
+	return nil
+}
+
+// startQueries starts the query shards for a tenant. An empty tenantID means no tenant header is sent.
+func (c *LoadgenCommand) startQueries(tenantID string) error {
+	headers := &config.Headers{}
+	if tenantID != "" {
+		headers.Headers = map[string]config.Header{user.OrgIDHeaderName: {Values: []string{tenantID}}}
+	}
+
+	queryClient, err := api.NewClient(api.Config{
+		Address:      c.queryURL,
+		RoundTripper: config.NewHeadersRoundTripper(headers, api.DefaultRoundTripper),
+	})
+	if err != nil {
+		return err
+	}
+
+	queryAPI := v1.NewAPI(queryClient)
+	for range c.queryParallelism {
+		c.wg.Go(func() { c.runQueryShard(queryAPI) })
+	}
+	return nil
+}
+
+func (c *LoadgenCommand) runWriteShard(writeClient remote.WriteClient, from, to int) {
 	ticker := time.NewTicker(c.scrapeInterval)
-	c.runScrape(from, to)
+	c.runScrape(writeClient, from, to)
 	for range ticker.C {
-		c.runScrape(from, to)
+		c.runScrape(writeClient, from, to)
 	}
 }
 
-func (c *LoadgenCommand) runScrape(from, to int) {
+func (c *LoadgenCommand) runScrape(writeClient remote.WriteClient, from, to int) {
 	for i := from; i < to; i += c.batchSize {
-		if err := c.runBatch(i, i+c.batchSize); err != nil {
+		if err := c.runBatch(writeClient, i, min(i+c.batchSize, to)); err != nil {
 			stdlog.Printf("error sending batch: %v", err)
 		}
 	}
-	fmt.Printf("sent %d samples\n", to-from)
+	level.Debug(c.logger).Log("msg", "sent samples", "count", to-from)
 }
 
-func (c *LoadgenCommand) runBatch(from, to int) error {
+func (c *LoadgenCommand) runBatch(writeClient remote.WriteClient, from, to int) error {
 	var (
 		req = prompb.WriteRequest{
 			Timeseries: make([]prompb.TimeSeries, 0, to-from),
@@ -238,7 +284,7 @@ func (c *LoadgenCommand) runBatch(from, to int) error {
 	compressed := snappy.Encode(nil, data)
 
 	start := time.Now()
-	if _, err := c.writeClient.Store(context.Background(), compressed, 0); err != nil {
+	if _, err := writeClient.Store(context.Background(), compressed, 0); err != nil {
 		c.writeRequestDuration.WithLabelValues("error").Observe(time.Since(start).Seconds())
 		return err
 	}
@@ -247,14 +293,13 @@ func (c *LoadgenCommand) runBatch(from, to int) error {
 	return nil
 }
 
-func (c *LoadgenCommand) runQueryShard() {
-	defer c.wg.Done()
+func (c *LoadgenCommand) runQueryShard(queryClient v1.API) {
 	for {
-		c.runQuery()
+		c.runQuery(queryClient)
 	}
 }
 
-func (c *LoadgenCommand) runQuery() {
+func (c *LoadgenCommand) runQuery(queryClient v1.API) {
 	ctx, cancel := context.WithTimeout(context.Background(), c.queryTimeout)
 	defer cancel()
 	r := v1.Range{
@@ -263,7 +308,7 @@ func (c *LoadgenCommand) runQuery() {
 		Step:  time.Minute,
 	}
 	start := time.Now()
-	_, _, _, err := c.queryClient.QueryRange(ctx, c.query, r)
+	_, _, _, err := queryClient.QueryRange(ctx, c.query, r)
 	if err != nil {
 		c.queryRequestDuration.WithLabelValues("error").Observe(time.Since(start).Seconds())
 		stdlog.Printf("error doing query: %v", err)
