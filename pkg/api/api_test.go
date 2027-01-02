@@ -27,7 +27,9 @@ import (
 	"github.com/grafana/dskit/server"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
+	"github.com/grafana/mimir/pkg/alertmanager"
 	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/ingester"
 	"github.com/grafana/mimir/pkg/querier/tenantfederation"
@@ -609,4 +611,51 @@ func TestSearchPublicRoutes(t *testing.T) {
 		}
 	}
 	require.Equal(t, wantPaths, paths)
+}
+
+// TestRegisterAlertmanagerConfigRoutes exercises the actual route registration used by Mimir.
+// A prefixed config request must not fall through to the embedded Alertmanager's retired v1 API.
+func TestRegisterAlertmanagerConfigRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prefix  string
+		enabled bool
+	}{
+		{name: "default prefix enabled", prefix: "/alertmanager", enabled: true},
+		{name: "custom prefix enabled", prefix: "/custom-alertmanager", enabled: true},
+		{name: "default prefix disabled", prefix: "/alertmanager", enabled: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &server.Server{HTTP: mux.NewRouter(), GRPC: grpc.NewServer()}
+			api, err := New(Config{AlertmanagerHTTPPrefix: tc.prefix, GzipCompressionLevel: gzip.DefaultCompression}, tenantfederation.Config{}, server.Config{}, srv, log.NewNopLogger(), nil)
+			require.NoError(t, err)
+			api.RegisterAlertmanager(&alertmanager.MultitenantAlertmanager{}, tc.enabled, http.NotFoundHandler())
+
+			for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+				for _, requestPath := range []string{"/api/v1/alerts", tc.prefix + "/api/v1/alerts"} {
+					match := &mux.RouteMatch{}
+					matched := srv.HTTP.Match(httptest.NewRequest(method, requestPath, nil), match)
+					if !tc.enabled && requestPath == "/api/v1/alerts" {
+						require.False(t, matched, "%s %s", method, requestPath)
+						continue
+					}
+					require.True(t, matched, "%s %s", method, requestPath)
+					require.NoError(t, match.MatchErr)
+					template, err := match.Route.GetPathTemplate()
+					require.NoError(t, err)
+					if !tc.enabled {
+						require.Equal(t, tc.prefix, template, "%s %s", method, requestPath)
+					} else {
+						require.Equal(t, requestPath, template, "%s %s", method, requestPath)
+					}
+				}
+			}
+
+			match := &mux.RouteMatch{}
+			require.True(t, srv.HTTP.Match(httptest.NewRequest(http.MethodGet, tc.prefix+"/api/v2/alerts", nil), match))
+			template, err := match.Route.GetPathTemplate()
+			require.NoError(t, err)
+			require.Equal(t, tc.prefix, template)
+		})
+	}
 }

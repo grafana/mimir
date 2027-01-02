@@ -251,6 +251,16 @@ func (a *API) RegisterAlertmanager(am *alertmanager.MultitenantAlertmanager, api
 	a.RegisterRoute("/multitenant_alertmanager/delete_tenant_config", http.HandlerFunc(am.DeleteUserConfig), true, true, "POST")
 	a.RegisterRoute(path.Join(a.cfg.AlertmanagerHTTPPrefix, "/api/v1/status/buildinfo"), buildInfoHandler, false, true, "GET")
 
+	// The tenant config API is also reachable beneath the Alertmanager HTTP prefix.
+	// Register these routes before the embedded Alertmanager prefix handler so
+	// mimirtool does not reach Alertmanager's removed v1 alerts API.
+	if apiEnabled {
+		configPath := path.Join(a.cfg.AlertmanagerHTTPPrefix, "/api/v1/alerts")
+		a.RegisterRoute(configPath, http.HandlerFunc(am.GetUserConfig), true, true, "GET")
+		a.RegisterRoute(configPath, http.HandlerFunc(am.SetUserConfig), true, true, "POST")
+		a.RegisterRoute(configPath, http.HandlerFunc(am.DeleteUserConfig), true, true, "DELETE")
+	}
+
 	// UI components lead to a large number of routes to support, utilize a path prefix instead
 	a.RegisterRoutesWithPrefix(a.cfg.AlertmanagerHTTPPrefix, am, true, true, 0)
 	level.Debug(a.logger).Log("msg", "api: registering alertmanager", "path_prefix", a.cfg.AlertmanagerHTTPPrefix)
