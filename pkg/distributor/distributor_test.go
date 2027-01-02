@@ -6399,6 +6399,12 @@ type prepConfig struct {
 	// listed in compartmentActivePartitions[compartmentID].
 	numCompartments             int
 	compartmentActivePartitions map[int][]int32
+	// compartmentInactivePartitions lists, per compartment, partitions that have been INACTIVE for longer than
+	// the lookback period, so that they are filtered out of queries.
+	compartmentInactivePartitions map[int][]int32
+	// compartmentPendingPartitions lists, per compartment, partitions that are PENDING, so that they are
+	// not queried.
+	compartmentPendingPartitions map[int][]int32
 }
 
 // totalIngesters takes into account ingesterStateByZone and numIngesters.
@@ -6625,7 +6631,7 @@ func prepareRingInstances(cfg prepConfig, ingesters []*mockIngester) *ring.Desc 
 
 // prepareCompartmentPartitionRing builds a partition ring desc with the given partitions set ACTIVE,
 // used to seed a single read compartment's partition ring in tests.
-func prepareCompartmentPartitionRing(activePartitions []int32, ingesters []*mockIngester) *ring.PartitionRingDesc {
+func prepareCompartmentPartitionRing(activePartitions, inactivePartitions, pendingPartitions []int32, ingesters []*mockIngester) *ring.PartitionRingDesc {
 	desc := ring.NewPartitionRingDesc()
 	timeBeforeShuffleShardingLookbackPeriod := time.Now().Add(-2 * time.Hour)
 
@@ -6633,6 +6639,12 @@ func prepareCompartmentPartitionRing(activePartitions []int32, ingesters []*mock
 	for _, partitionID := range activePartitions {
 		desc.AddPartition(partitionID, ring.PartitionActive, timeBeforeShuffleShardingLookbackPeriod)
 		active[partitionID] = struct{}{}
+	}
+	for _, partitionID := range inactivePartitions {
+		desc.AddPartition(partitionID, ring.PartitionInactive, timeBeforeShuffleShardingLookbackPeriod)
+	}
+	for _, partitionID := range pendingPartitions {
+		desc.AddPartition(partitionID, ring.PartitionPending, time.Now())
 	}
 
 	// Add the ingesters owning this compartment's active partitions as owners, so the query path can
@@ -6754,8 +6766,10 @@ func prepare(t testing.TB, cfg prepConfig) ([]*Distributor, []*mockIngester, []*
 			for c := 0; c < cfg.numCompartments; c++ {
 				key := compartments.WithReadCompartmentSuffix(ingester.PartitionRingKey, c)
 				activePartitions := cfg.compartmentActivePartitions[c]
+				inactivePartitions := cfg.compartmentInactivePartitions[c]
+				pendingPartitions := cfg.compartmentPendingPartitions[c]
 				require.NoError(t, partitionsStore.CAS(ctx, key, func(_ interface{}) (interface{}, bool, error) {
-					return prepareCompartmentPartitionRing(activePartitions, ingesters), true, nil
+					return prepareCompartmentPartitionRing(activePartitions, inactivePartitions, pendingPartitions, ingesters), true, nil
 				}))
 			}
 		} else {
