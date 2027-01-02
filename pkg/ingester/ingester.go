@@ -601,7 +601,7 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 
 		var readerOpts []ingest.PusherConsumerOption
 		if i.engineFactory.SupportsDirectIngest() {
-			readerOpts = append(readerOpts, ingest.WithRecordIngester(i))
+			readerOpts = append(readerOpts, ingest.WithRecordIngester(i), ingest.WithByteLimitRetry(errMaxInflightRequestsBytesReached))
 		}
 
 		// The offset file is always stored in the TSDB directory alongside the ingester's data.

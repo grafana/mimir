@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/tenant"
@@ -29,6 +31,31 @@ type directIngestPusherFunc struct {
 
 func (p directIngestPusherFunc) IngestRecord(ctx context.Context, content []byte, version int) error {
 	return p.ingest(ctx, content, version)
+}
+
+func TestPusherConsumer_DirectIngestRetriesByteLimitSerially(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limit := errors.New("inflight byte limit")
+		var busy atomic.Bool
+		var pushed []string
+		p := directIngestPusherFunc{ingest: func(ctx context.Context, _ []byte, _ int) error {
+			if !busy.CompareAndSwap(false, true) {
+				return limit
+			}
+			defer busy.Store(false)
+			// Fake time advances only after the other worker has tried to push.
+			time.Sleep(time.Second)
+			id, err := tenant.TenantID(ctx)
+			pushed = append(pushed, id)
+			return err
+		}}
+		c := NewPusherConsumer(p, KafkaConfig{IngestionConcurrencyMax: 8}, NewPusherConsumerMetrics(prometheus.NewPedanticRegistry()), log.NewNopLogger(),
+			WithRecordIngester(p), WithByteLimitRetry(limit))
+		records := []testRecord{{tenantID: "t1"}, {tenantID: "t2"}}
+		require.NoError(t, c.Consume(t.Context(), kafkaRecordsAll(t, records)))
+		require.Len(t, pushed, 3)
+		require.Equal(t, []string{"t1", "t2"}, pushed[1:])
+	})
 }
 
 // A pusher that accepts records gets each of them as it is, a tenant's in order and with its tenant, and the consumer
