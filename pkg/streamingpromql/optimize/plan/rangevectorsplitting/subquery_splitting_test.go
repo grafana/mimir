@@ -114,8 +114,9 @@ func TestQuerySplitting_InsertDuplicatesAcrossSplitBlocks(t *testing.T) {
 					- FunctionCall: sum_over_time(...)
 						- Subquery: [5h0m0s:1h0m0s]
 							- Duplicate
-								- FunctionCall: max_over_time(...)
-									- MatrixSelector: {__name__="test_metric"}[10m0s]
+								- DeduplicateAndMerge
+									- FunctionCall: max_over_time(...)
+										- MatrixSelector: {__name__="test_metric"}[10m0s]
 			`,
 		},
 		"subquery nested one level below the split target": {
@@ -128,8 +129,9 @@ func TestQuerySplitting_InsertDuplicatesAcrossSplitBlocks(t *testing.T) {
 								- FunctionCall: sum_over_time(...)
 									- Subquery: [20h0m0s:2h0m0s]
 										- Duplicate
-											- FunctionCall: min_over_time(...)
-												- MatrixSelector: {__name__="test_metric"}[2h0m0s]
+											- DeduplicateAndMerge
+												- FunctionCall: min_over_time(...)
+													- MatrixSelector: {__name__="test_metric"}[2h0m0s]
 			`,
 		},
 		"binary expression with a constant nested below the split target": {
@@ -161,8 +163,9 @@ func TestQuerySplitting_InsertDuplicatesAcrossSplitBlocks(t *testing.T) {
 											- FunctionCall: avg_over_time(...)
 												- Subquery: [3h0m0s:30m0s]
 													- Duplicate
-														- FunctionCall: min_over_time(...)
-															- MatrixSelector: {__name__="test_metric"}[1h0m0s]
+														- DeduplicateAndMerge
+															- FunctionCall: min_over_time(...)
+																- MatrixSelector: {__name__="test_metric"}[1h0m0s]
 			`,
 		},
 		"step-invariant expression nested below the split target": {
@@ -182,16 +185,17 @@ func TestQuerySplitting_InsertDuplicatesAcrossSplitBlocks(t *testing.T) {
 		"step-invariant expression (vector(1)) as one operand of a binary expression": {
 			expr: `sum_over_time((vector(1) + on() test_metric)[5h:1h])`,
 			expectedPlan: `
-				- SplitFunctionCall
-					- FunctionCall: sum_over_time(...)
-						- Subquery: [5h0m0s:1h0m0s]
-							- Duplicate
-								- BinaryExpression: LHS + on () RHS
-									- LHS: StepInvariantExpression
-										- Duplicate
-											- FunctionCall: vector(...)
-												- NumberLiteral: 1
-									- RHS: VectorSelector: {__name__="test_metric"}
+				- DeduplicateAndMerge
+					- SplitFunctionCall
+						- FunctionCall: sum_over_time(...)
+							- Subquery: [5h0m0s:1h0m0s]
+								- Duplicate
+									- BinaryExpression: LHS + on () RHS
+										- LHS: StepInvariantExpression
+											- Duplicate
+												- FunctionCall: vector(...)
+													- NumberLiteral: 1
+										- RHS: VectorSelector: {__name__="test_metric"}
 			`,
 		},
 		"nested subquery shared by subset selector elimination: its child is still wrapped exactly once": {
@@ -207,8 +211,9 @@ func TestQuerySplitting_InsertDuplicatesAcrossSplitBlocks(t *testing.T) {
 											- ref#1 Duplicate
 												- Subquery: [5h0m0s:1h0m0s]
 													- Duplicate
-														- FunctionCall: max_over_time(...)
-															- MatrixSelector: {__name__="dedupe_filter_metric"}[1h0m0s], subsets: {a="1"} ({__name__="dedupe_filter_metric", a="1"})
+														- DeduplicateAndMerge
+															- FunctionCall: max_over_time(...)
+																- MatrixSelector: {__name__="dedupe_filter_metric"}[1h0m0s], subsets: {a="1"} ({__name__="dedupe_filter_metric", a="1"})
 									- RHS: FunctionCall: min_over_time(...)
 										- ref#1 Duplicate ...
 			`,
@@ -222,8 +227,9 @@ func TestQuerySplitting_InsertDuplicatesAcrossSplitBlocks(t *testing.T) {
 							- ref#1 Duplicate
 								- Subquery: [5h0m0s:1h0m0s]
 									- Duplicate
-										- FunctionCall: max_over_time(...)
-											- MatrixSelector: {__name__="test_metric"}[10m0s]
+										- DeduplicateAndMerge
+											- FunctionCall: max_over_time(...)
+												- MatrixSelector: {__name__="test_metric"}[10m0s]
 					- RHS: FunctionCall: stddev_over_time(...)
 						- ref#1 Duplicate ...
 			`,
@@ -256,9 +262,10 @@ func TestQuerySplitting_MinimumRequiredPlanVersion(t *testing.T) {
 		"selector, no CSE duplication": {
 			expr: `sum_over_time(test_metric[5h])`,
 			expectedPlan: `
-				- SplitFunctionCall
-					- FunctionCall: sum_over_time(...)
-						- MatrixSelector: {__name__="test_metric"}[5h0m0s]
+				- DeduplicateAndMerge
+					- SplitFunctionCall
+						- FunctionCall: sum_over_time(...)
+							- MatrixSelector: {__name__="test_metric"}[5h0m0s]
 			`,
 			expectedVersion: planning.QueryPlanV18,
 		},
@@ -266,13 +273,15 @@ func TestQuerySplitting_MinimumRequiredPlanVersion(t *testing.T) {
 			expr: `sum_over_time(test_metric[5h]) / count_over_time(test_metric[5h])`,
 			expectedPlan: `
 				- BinaryExpression: LHS / RHS, hints exclude ()
-					- LHS: SplitFunctionCall
-						- FunctionCall: sum_over_time(...)
-							- ref#1 Duplicate
-								- MatrixSelector: {__name__="test_metric"}[5h0m0s]
-					- RHS: SplitFunctionCall
-						- FunctionCall: count_over_time(...)
-							- ref#1 Duplicate ...
+					- LHS: DeduplicateAndMerge
+						- SplitFunctionCall
+							- FunctionCall: sum_over_time(...)
+								- ref#1 Duplicate
+									- MatrixSelector: {__name__="test_metric"}[5h0m0s]
+					- RHS: DeduplicateAndMerge
+						- SplitFunctionCall
+							- FunctionCall: count_over_time(...)
+								- ref#1 Duplicate ...
 			`,
 			expectedVersion: planning.QueryPlanV18,
 		},
@@ -283,8 +292,9 @@ func TestQuerySplitting_MinimumRequiredPlanVersion(t *testing.T) {
 					- FunctionCall: sum_over_time(...)
 						- Subquery: [5h0m0s:1h0m0s]
 							- Duplicate
-								- FunctionCall: max_over_time(...)
-									- MatrixSelector: {__name__="test_metric"}[10m0s]
+								- DeduplicateAndMerge
+									- FunctionCall: max_over_time(...)
+										- MatrixSelector: {__name__="test_metric"}[10m0s]
 			`,
 			expectedVersion: planning.QueryPlanV21,
 		},
@@ -297,8 +307,9 @@ func TestQuerySplitting_MinimumRequiredPlanVersion(t *testing.T) {
 							- ref#1 Duplicate
 								- Subquery: [5h0m0s:1h0m0s]
 									- Duplicate
-										- FunctionCall: max_over_time(...)
-											- MatrixSelector: {__name__="test_metric"}[10m0s]
+										- DeduplicateAndMerge
+											- FunctionCall: max_over_time(...)
+												- MatrixSelector: {__name__="test_metric"}[10m0s]
 					- RHS: SplitFunctionCall
 						- FunctionCall: count_over_time(...)
 							- ref#1 Duplicate ...
@@ -314,8 +325,9 @@ func TestQuerySplitting_MinimumRequiredPlanVersion(t *testing.T) {
 							- FunctionCall: sum_over_time(...)
 								- Subquery: [5h0m0s:1h0m0s]
 									- Duplicate
-										- FunctionCall: max_over_time(...)
-											- MatrixSelector: {__name__="test_metric"}[10m0s]
+										- DeduplicateAndMerge
+											- FunctionCall: max_over_time(...)
+												- MatrixSelector: {__name__="test_metric"}[10m0s]
 					- RHS: ref#1 Duplicate ...
 			`,
 			expectedVersion: planning.QueryPlanV21,

@@ -2628,7 +2628,8 @@ cardinality_estimation_cache:
 [use_mimir_query_engine_for_sharding: <boolean> | default = true]
 
 # (experimental) Set to true to enable rewriting histogram queries for a more
-# efficient order of execution.
+# efficient order of execution. The rewrite assumes that series with the same
+# metric name don't differ in their __type__ or __unit__ labels.
 # CLI flag: -query-frontend.rewrite-histogram-queries
 [rewrite_histogram_queries: <boolean> | default = false]
 

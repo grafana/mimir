@@ -449,13 +449,15 @@ func TestQuerySplitting_WithCSE(t *testing.T) {
 
 	expectedPlan := `
 		- BinaryExpression: LHS / RHS, hints exclude ()
-			- LHS: SplitFunctionCall
-				- FunctionCall: sum_over_time(...)
-					- ref#1 Duplicate
-						- MatrixSelector: {__name__="test_metric"}[5h0m0s]
-			- RHS: SplitFunctionCall
-				- FunctionCall: count_over_time(...)
-					- ref#1 Duplicate ...
+			- LHS: DeduplicateAndMerge
+				- SplitFunctionCall
+					- FunctionCall: sum_over_time(...)
+						- ref#1 Duplicate
+							- MatrixSelector: {__name__="test_metric"}[5h0m0s]
+			- RHS: DeduplicateAndMerge
+				- SplitFunctionCall
+					- FunctionCall: count_over_time(...)
+						- ref#1 Duplicate ...
 	`
 	require.Equal(t, testutils.TrimIndent(expectedPlan), plan.String())
 
@@ -542,9 +544,10 @@ func TestQuerySplitting_DuplicateAboveSplitFunctionCall(t *testing.T) {
 			- BinaryExpression: LHS / RHS, hints exclude ()
 				- LHS: DuplicateFilter: {a="1"}, subset index: 0
 					- ref#1 Duplicate
-						- SplitFunctionCall
-							- FunctionCall: rate(...)
-								- MatrixSelector: {__name__="foo"}[3h0m0s], subsets: {a="1"} ({__name__="foo", a="1"})
+						- DeduplicateAndMerge
+							- SplitFunctionCall
+								- FunctionCall: rate(...)
+									- MatrixSelector: {__name__="foo"}[3h0m0s], subsets: {a="1"} ({__name__="foo", a="1"})
 				- RHS: ref#1 Duplicate ...
 		`), p.String())
 	})
@@ -554,9 +557,10 @@ func TestQuerySplitting_DuplicateAboveSplitFunctionCall(t *testing.T) {
 		require.Equal(t, testutils.TrimIndent(`
 			- BinaryExpression: LHS + RHS, hints exclude ()
 				- LHS: ref#1 Duplicate
-					- SplitFunctionCall
-						- FunctionCall: rate(...)
-							- MatrixSelector: {__name__="foo"}[3h0m0s]
+					- DeduplicateAndMerge
+						- SplitFunctionCall
+							- FunctionCall: rate(...)
+								- MatrixSelector: {__name__="foo"}[3h0m0s]
 				- RHS: ref#1 Duplicate ...
 		`), p.String())
 	})
@@ -651,9 +655,10 @@ func TestQuerySplitting_SkipHistogramBucketsNotApplied(t *testing.T) {
 
 	require.Equal(t, testutils.TrimIndent(`
 		- FunctionCall: histogram_count(...)
-			- SplitFunctionCall
-				- FunctionCall: rate(...)
-					- MatrixSelector: {__name__="some_metric"}[5h0m0s]
+			- DeduplicateAndMerge
+				- SplitFunctionCall
+					- FunctionCall: rate(...)
+						- MatrixSelector: {__name__="some_metric"}[5h0m0s]
 	`), p.String())
 }
 
@@ -770,9 +775,10 @@ func TestQuerySplitting_ProjectionNotApplied(t *testing.T) {
 	// Checking there's no include annotation on MatrixSelector
 	require.Equal(t, testutils.TrimIndent(`
 		- AggregateExpression: sum by (job)
-			- SplitFunctionCall
-				- FunctionCall: rate(...)
-					- MatrixSelector: {__name__="some_metric"}[5h0m0s]
+			- DeduplicateAndMerge
+				- SplitFunctionCall
+					- FunctionCall: rate(...)
+						- MatrixSelector: {__name__="some_metric"}[5h0m0s]
 	`), p.String())
 }
 
