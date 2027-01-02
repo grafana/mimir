@@ -36,7 +36,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     CGO_ENABLED=0 go install gvisor.dev/gvisor/tools/checklocks/cmd/checklocks@${CHECKLOCKS_VERSION}
 
 # renovate: datasource=github-releases depName=containers/skopeo
-ENV SKOPEO_VERSION=v1.22.2
+ENV SKOPEO_VERSION=v1.25.2
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     go install github.com/containers/skopeo/cmd/skopeo@${SKOPEO_VERSION}
 
