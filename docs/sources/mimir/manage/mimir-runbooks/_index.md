@@ -21,7 +21,7 @@ This document contains runbooks, or at least a checklist of what to look for, fo
 
 ### MimirIngesterRestarts
 
-First, check if the alert is for a single ingester or multiple. Even if the alert is only for one ingester, it's best to follow up by checking `kubectl get pods --namespace=<prod/staging/etc.>` every few minutes, or looking at the query `rate(kube_pod_container_status_restarts_total{container="ingester"}[30m]) > 0` just until you're sure there isn't a larger issue causing multiple restarts.
+First, check if the alert is for a single ingester or multiple. Even if the alert is only for one ingester, it's best to follow up by checking `kubectl get pods --namespace=<prod/staging/etc.>` every few minutes, or looking at the query `rate(kube_pod_container_status_restarts_total{namespace="<namespace>", container="ingester"}[30m]) > 0` just until you're sure there isn't a larger issue causing multiple restarts.
 
 Next, check `kubectl get events`, with and without the addition of the `--namespace` flag, to look for node restarts or other related issues. Grep or something similar to filter the output can be useful here. The most common cause of this alert is a single cloud providers node restarting and causing the ingester on that node to be rescheduled somewhere else.
 
@@ -237,7 +237,7 @@ How the limit is **configured**:
       max_inflight_push_requests: <int>
   ```
 - These changes are applied with a distributor restart.
-- The configured limit can be queried via `cortex_distributor_instance_limits{limit="max_inflight_push_requests"})`
+- The configured limit can be queried via `cortex_distributor_instance_limits{limit="max_inflight_push_requests"}`
 
 How to **fix** it:
 
@@ -712,8 +712,11 @@ _Compare this count to the configured `store_gateway_tenant_shard_size` for your
 
 ```promql
 # Shows the configured shard size per tenant. 0 = tenant is sharded across all store-gateways.
-cortex_limits_overrides{namespace="<namespace>", limit_name="store_gateway_tenant_shard_size"}
+# Zone-aware setups configure store_gateway_tenant_shard_size_per_zone instead.
+cortex_limits_overrides{namespace="<namespace>", limit_name=~"store_gateway_tenant_shard_size.*"}
 ```
+
+_If the tenant uses `store_gateway_tenant_shard_size_per_zone`, compare it to the number of store-gateways per zone instead._
 
 **Step 4: Check store-gateway logs for sync errors** (only if the idle pod count is unexpected)
 
@@ -2244,7 +2247,7 @@ How it **works**:
 
 How to **investigate**:
 
-- Query `cortex_ingest_storage_writer_buffered_produce_bytes{quantile="1.0"}` metrics to see the actual buffer utilization peaks.
+- Query `cortex_ingest_storage_writer_buffered_produce_bytes_distribution{quantile="1.0"}` (`cortex_ingest_storage_writer_buffered_produce_bytes{quantile="1.0"}` in older versions) metrics to see the actual buffer utilization peaks.
   - If the high buffer utilization is isolated to a small set of pods, then there might be an issue in the client pods.
   - If the high buffer utilization is spread across all or most pods, then there might be an issue in Kafka.
 
@@ -4178,13 +4181,13 @@ Useful PromQL references include;
 
 ```promql
 # Look for changes in the tenants making the most requests
-topk(10, sum by(user) (rate(cortex_query_frontend_queries_total{namespace="my-mimir-cluster"}[$__rate_interval])))
+topk(10, sum by(user) (rate(cortex_query_frontend_queries_total{namespace="<namespace>"}[$__rate_interval])))
 
 # Look for a change in the number of requests made to ingesters by queriers and ruler-queriers. See also cortex_ingester_client_request_duration_seconds_bucket
-sum by (container)(rate(cortex_ingester_client_request_duration_seconds_count{namespace="my-mimir-cluster"}[$__rate_interval]))
+sum by (container)(rate(cortex_ingester_client_request_duration_seconds_count{namespace="<namespace>"}[$__rate_interval]))
 
 # Find the number of queries queued by tenant
-sum by (user) (cortex_query_scheduler_queue_length{namespace="my-mimir-cluster"}) > 0
+sum by (user) (cortex_query_scheduler_queue_length{namespace="<namespace>"}) > 0
 ```
 
 ### How to investigate
