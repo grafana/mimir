@@ -534,6 +534,10 @@ func (h *defaultHaTracker) cleanupOldReplicas(ctx context.Context, deadline time
 		if desc.DeletedAt == 0 && timestamp.Time(desc.ReceivedAt).Before(deadline) {
 			marked := false
 			err := h.client.CAS(ctx, key, func(in interface{}) (out interface{}, retry bool, err error) {
+				// The client can call this again after a conflict, so start each attempt
+				// from "not marked" and only report the attempt that actually returns.
+				marked = false
+
 				d, ok := in.(*ReplicaDesc)
 				// Check the value we are about to replace, not the one read before the CAS:
 				// another distributor may have refreshed the replica in between.
