@@ -220,7 +220,7 @@ func (d *Distributor) readCompartmentsForQuery(userID string, from, to model.Tim
 	// that start after it have no samples yet. Without this limit, a query without a time range,
 	// which passes model.Latest, would also read their compartments.
 	maxT = min(maxT, now.Add(d.limits.CreationGracePeriod(userID)).UnixMilli())
-	return d.compartmentQueryRouters().CompartmentsForMatchers(userID, minT, maxT, matchers)
+	return d.compartmentRouters().CompartmentsForMatchers(userID, minT, maxT, matchers)
 }
 
 // mergeExemplarSets merges and dedupes two sets of already sorted exemplar pairs.

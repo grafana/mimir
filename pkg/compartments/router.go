@@ -150,7 +150,13 @@ func (r *Router) CompartmentForMetric(userID, metricName string) int {
 // both counts by a hash of the series labels, so a metric name with many series moves step by step.
 // The strings are only hashed and never retained, so it is safe to pass unsafe (pooled) strings.
 func (r *Router) CompartmentForSeries(userID, metricName string, series []mimirpb.LabelAdapter) int {
-	slot := slotForMetric(userID, metricName)
+	return r.compartmentForSlot(slotForMetric(userID, metricName), func() uint32 { return migrationThreshold(userID, series) })
+}
+
+// compartmentForSlot returns the read compartment ID that a series in the given slot goes to. It calls
+// threshold, which returns the migrationThreshold of the series, only when the read compartment depends
+// on it, because the threshold is a hash of all the labels.
+func (r *Router) compartmentForSlot(slot uint16, threshold func() uint32) int {
 	from, to := r.from[slot], r.to[slot]
 	switch {
 	case from == to, r.migratedPercent == 0:
@@ -158,11 +164,17 @@ func (r *Router) CompartmentForSeries(userID, metricName string, series []mimirp
 	case r.migratedPercent >= 100:
 		return int(to)
 	}
-	// The threshold of each series is fixed, so a series that moves at a lower percentage also moves at a higher one.
-	if mix32(mimirpb.ShardByAllLabelAdapters(userID, series))%100 < r.migratedPercent {
+	if threshold() < r.migratedPercent {
 		return int(to)
 	}
 	return int(from)
+}
+
+// migrationThreshold returns the threshold of a series, from 0 to 99. A series of a moving slot moves when
+// the migrated percentage is greater than its threshold. The threshold of each series is fixed, so a
+// series that moves at a lower percentage also moves at a higher one.
+func migrationThreshold(userID string, series []mimirpb.LabelAdapter) uint32 {
+	return mix32(mimirpb.ShardByAllLabelAdapters(userID, series)) % 100
 }
 
 // CompartmentsForMatchers returns the read compartments that may hold series matching the given matchers
