@@ -10,11 +10,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -591,4 +594,400 @@ func BenchmarkRuntimeConfigLoader_Load(b *testing.B) {
 			}
 		})
 	}
+}
+
+// tenantOverridesForBenchmark returns the raw (not yet decoded) overrides of a tenant, with the same shape
+// the runtime config manager passes to the loader: scalars, duration strings, lists and maps.
+func tenantOverridesForBenchmark(i, version int) map[string]any {
+	o := map[string]any{
+		"ingestion_rate":                    float64(1000 + i + version),
+		"ingestion_burst_size":              200000 + i,
+		"max_global_series_per_user":        150000 + i,
+		"max_global_series_per_metric":      20000,
+		"max_label_names_per_series":        60,
+		"out_of_order_time_window":          "10m",
+		"compactor_blocks_retention_period": "30d",
+		"query_sharding_total_shards":       16,
+		"ruler_max_rule_groups_per_tenant":  70,
+		"max_fetched_chunks_per_query":      2000000,
+		"drop_labels":                       []any{"__replica__", "cluster_replica"},
+	}
+	if i%5 == 0 {
+		o["ruler_max_rule_groups_per_tenant_by_namespace"] = map[string]any{"ns-a": 5, "ns-b": 10}
+	}
+	return o
+}
+
+// runtimeConfigMapsForBenchmark returns versions of the raw runtime config in which every version differs
+// from the previous one (and the last from the first) in the overrides of exactly changedPerVersion tenants.
+func runtimeConfigMapsForBenchmark(tenants, versions, changedPerVersion int) []map[string]any {
+	maps := make([]map[string]any, 0, versions)
+	for v := 0; v < versions; v++ {
+		overrides := make(map[string]any, tenants)
+		for i := 0; i < tenants; i++ {
+			bump := 0
+			if i < changedPerVersion {
+				bump = v + 1 // Different in every version, so these tenants change in every transition.
+			}
+			overrides[fmt.Sprintf("tenant-%d", i)] = tenantOverridesForBenchmark(i, bump)
+		}
+		maps = append(maps, map[string]any{
+			"overrides":          overrides,
+			"ingester_limits":    map[string]any{"max_ingestion_rate": 100000},
+			"distributor_limits": map[string]any{"max_inflight_push_requests": 2000},
+		})
+	}
+	return maps
+}
+
+func BenchmarkRuntimeConfigLoader_LoadFromMap(b *testing.B) {
+	for _, tenants := range []int{1000, 5000, 20000} {
+		for _, changed := range []struct {
+			name  string
+			count int
+		}{
+			{"changed=2", 2},
+			{"changed=1%", tenants / 100},
+			{"changed=10%", tenants / 10},
+		} {
+			b.Run(fmt.Sprintf("tenants=%d/%s", tenants, changed.name), func(b *testing.B) {
+				versions := runtimeConfigMapsForBenchmark(tenants, 4, changed.count)
+				loader := &runtimeConfigLoader{}
+
+				// Load the first version, like a process does at start-up.
+				_, err := loader.loadFromMap(versions[0])
+				require.NoError(b, err)
+
+				b.ReportAllocs()
+				i := 0
+				for b.Loop() {
+					i++
+					if _, err := loader.loadFromMap(versions[i%len(versions)]); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// referenceLoadFromMap is loadFromMap as it was before incremental decoding: it decodes the whole config at
+// once with validation.DecodeLimitsMap, validates every tenant and keeps no state between loads.
+func referenceLoadFromMap(l *runtimeConfigLoader, m map[string]any) (any, error) {
+	overrides := &runtimeConfigValues{}
+	if err := validation.DecodeLimitsMap(m, overrides); err != nil {
+		return nil, err
+	}
+	if err := l.validateAll(overrides, nil); err != nil {
+		return nil, err
+	}
+	l.loadCompartmentEpochs(overrides)
+	return overrides, nil
+}
+
+func runtimeConfigValuesCompareOptions() []cmp.Option {
+	return append(runtimeConfigCompareOptions(),
+		cmp.AllowUnexported(runtimeConfigValues{}),
+		cmpopts.IgnoreFields(runtimeConfigValues{}, "compartmentEpochRouters"),
+	)
+}
+
+func deepCopyRawConfig(t testing.TB, m map[string]any) map[string]any {
+	t.Helper()
+	b, err := yaml.Marshal(m)
+	require.NoError(t, err)
+	var out map[string]any
+	require.NoError(t, yaml.Unmarshal(b, &out))
+	return out
+}
+
+func tenantLimitsOf(t testing.TB, cfg any) map[string]*validation.Limits {
+	t.Helper()
+	require.IsType(t, &runtimeConfigValues{}, cfg)
+	return cfg.(*runtimeConfigValues).TenantLimits
+}
+
+// TestRuntimeConfigLoader_LoadFromMap_IncrementalMatchesFullDecode checks that a loader that reuses the Limits
+// of unchanged tenants returns the same config, or the same error, as one that decodes everything every time.
+func TestRuntimeConfigLoader_LoadFromMap_IncrementalMatchesFullDecode(t *testing.T) {
+	rnd := rand.New(rand.NewSource(1))
+	incremental := &runtimeConfigLoader{}
+
+	current := map[string]any{}
+	for i := 0; i < 12; i++ {
+		current[fmt.Sprintf("tenant-%d", i)] = tenantOverridesForBenchmark(i, 0)
+	}
+
+	for step := 0; step < 400; step++ {
+		next := map[string]any{}
+		for id, o := range current {
+			if rnd.Intn(15) == 0 {
+				continue // Tenant removed.
+			}
+			if rnd.Intn(6) == 0 {
+				o = map[string]any{"ingestion_rate": float64(rnd.Intn(1000)), "out_of_order_time_window": "5m"}
+			}
+			next[id] = o
+		}
+		if rnd.Intn(4) == 0 {
+			next[fmt.Sprintf("tenant-new-%d", rnd.Intn(30))] = tenantOverridesForBenchmark(rnd.Intn(100), step)
+		}
+		switch rnd.Intn(25) {
+		case 0:
+			next["tenant-invalid"] = map[string]any{"no_such_limit": 1}
+		case 1:
+			next["tenant-invalid"] = map[string]any{"ingestion_rate": "not a number"}
+		case 2:
+			next["tenant-null"] = nil
+		}
+		current = next
+
+		raw := map[string]any{"overrides": current, "ingester_limits": map[string]any{"max_ingestion_rate": float64(step)}}
+		if rnd.Intn(30) == 0 {
+			raw["unknown_top_level_key"] = 1
+		}
+		if rnd.Intn(30) == 0 {
+			raw["overrides"] = map[string]any{}
+		}
+		input := deepCopyRawConfig(t, raw)
+
+		want, wantErr := referenceLoadFromMap(&runtimeConfigLoader{}, deepCopyRawConfig(t, raw))
+		got, gotErr := incremental.loadFromMap(input)
+
+		if wantErr != nil {
+			require.EqualError(t, gotErr, wantErr.Error(), "step %d", step)
+			continue
+		}
+		require.NoError(t, gotErr, "step %d", step)
+		require.Empty(t, cmp.Diff(want, got, runtimeConfigValuesCompareOptions()...), "step %d", step)
+		require.Equal(t, deepCopyRawConfig(t, raw), input, "step %d: the input was modified", step)
+
+		// The invalid config must not make later loads use stale or partial state.
+		_ = tenantLimitsOf(t, got)
+	}
+}
+
+func TestRuntimeConfigLoader_LoadFromMap_ReusesLimitsOfUnchangedTenants(t *testing.T) {
+	loader := &runtimeConfigLoader{}
+	raw := func(rateOfB float64) map[string]any {
+		return map[string]any{"overrides": map[string]any{
+			"a": map[string]any{"ingestion_rate": 1.0},
+			"b": map[string]any{"ingestion_rate": rateOfB},
+			"c": map[string]any{"ingestion_rate": 3.0},
+		}}
+	}
+
+	first, err := loader.loadFromMap(raw(2))
+	require.NoError(t, err)
+	second, err := loader.loadFromMap(raw(20))
+	require.NoError(t, err)
+
+	l1, l2 := tenantLimitsOf(t, first), tenantLimitsOf(t, second)
+	assert.Same(t, l1["a"], l2["a"], "unchanged tenant should reuse its Limits")
+	assert.Same(t, l1["c"], l2["c"], "unchanged tenant should reuse its Limits")
+	assert.NotSame(t, l1["b"], l2["b"], "changed tenant should be decoded again")
+	assert.Equal(t, 2.0, l1["b"].IngestionRate, "the Limits of the previous config must not change")
+	assert.Equal(t, 20.0, l2["b"].IngestionRate)
+}
+
+func TestRuntimeConfigLoader_LoadFromMap_FailedLoadsDontAffectLaterOnes(t *testing.T) {
+	failOnRate := 99.0
+	loader := &runtimeConfigLoader{validate: func(l *validation.Limits) error {
+		if l.IngestionRate == failOnRate {
+			return errors.New("rate not allowed")
+		}
+		return nil
+	}}
+	raw := func(rateOfB float64) map[string]any {
+		return map[string]any{"overrides": map[string]any{
+			"a": map[string]any{"ingestion_rate": 1.0},
+			"b": map[string]any{"ingestion_rate": rateOfB},
+		}}
+	}
+
+	first, err := loader.loadFromMap(raw(2))
+	require.NoError(t, err)
+
+	// A config rejected by the validation of a tenant.
+	_, err = loader.loadFromMap(raw(failOnRate))
+	require.ErrorContains(t, err, `tenant "b": rate not allowed`)
+
+	// A config that doesn't decode.
+	_, err = loader.loadFromMap(map[string]any{"overrides": map[string]any{"a": map[string]any{"ingestion_rate": 1.0}, "b": map[string]any{"bogus": 1}}})
+	require.ErrorContains(t, err, "bogus")
+
+	// Loading the original config again still reuses what was decoded before the failures.
+	again, err := loader.loadFromMap(raw(2))
+	require.NoError(t, err)
+	assert.Same(t, tenantLimitsOf(t, first)["a"], tenantLimitsOf(t, again)["a"])
+	assert.Same(t, tenantLimitsOf(t, first)["b"], tenantLimitsOf(t, again)["b"])
+}
+
+func TestRuntimeConfigLoader_LoadFromMap_ChangingDefaultsInvalidatesReusedLimits(t *testing.T) {
+	t.Cleanup(func() { validation.SetDefaultLimitsForYAMLUnmarshalling(getDefaultLimits()) })
+
+	loader := &runtimeConfigLoader{}
+	raw := map[string]any{"overrides": map[string]any{"a": map[string]any{"ingestion_rate": 1.0}}}
+
+	first, err := loader.loadFromMap(raw)
+	require.NoError(t, err)
+
+	defaults := getDefaultLimits()
+	defaults.MaxLabelNamesPerSeries = 12345
+	validation.SetDefaultLimitsForYAMLUnmarshalling(defaults)
+
+	second, err := loader.loadFromMap(raw)
+	require.NoError(t, err)
+
+	assert.NotSame(t, tenantLimitsOf(t, first)["a"], tenantLimitsOf(t, second)["a"])
+	assert.Equal(t, 12345, tenantLimitsOf(t, second)["a"].MaxLabelNamesPerSeries)
+	assert.NotEqual(t, 12345, tenantLimitsOf(t, first)["a"].MaxLabelNamesPerSeries)
+}
+
+func TestRuntimeConfigFingerprinter(t *testing.T) {
+	fp := newFingerprinter()
+	sum := func(v any) ([32]byte, bool) { return fp.fingerprint(v) }
+
+	same := func(a, b any) {
+		t.Helper()
+		sa, oka := sum(a)
+		sb, okb := sum(b)
+		require.True(t, oka)
+		require.True(t, okb)
+		require.Equal(t, sa, sb)
+	}
+	different := func(a, b any) {
+		t.Helper()
+		sa, oka := sum(a)
+		sb, okb := sum(b)
+		require.True(t, oka)
+		require.True(t, okb)
+		require.NotEqual(t, sa, sb)
+	}
+
+	// Map key order doesn't matter; everything else does.
+	same(map[string]any{"a": 1, "b": "x"}, map[string]any{"b": "x", "a": 1})
+	different(map[string]any{"a": 1}, map[string]any{"a": 2})
+	different(map[string]any{"a": 1}, map[string]any{"b": 1})
+	different(map[string]any{"a": 1}, map[string]any{"a": int64(1)})
+	different(map[string]any{"a": 1}, map[string]any{"a": 1.0})
+	different(map[string]any{"a": "1"}, map[string]any{"a": 1})
+	different(map[string]any{"a": nil}, map[string]any{"a": ""})
+	different(map[string]any{"a": true}, map[string]any{"a": false})
+	different(map[string]any{"a": []any{"x", "y"}}, map[string]any{"a": []any{"y", "x"}})
+
+	// Values that could blur together if lengths weren't encoded.
+	different(map[string]any{"ab": "c"}, map[string]any{"a": "bc"})
+	different([]any{"a", "bc"}, []any{"ab", "c"})
+	different(map[string]any{"a": []any{}}, map[string]any{"a": map[string]any{}})
+	different(map[string]any{"a": map[string]any{"b": "c"}}, map[string]any{"a": map[string]any{}, "b": "c"})
+
+	// Types that the parsers don't produce have no fingerprint, anywhere in the value.
+	_, ok := sum(struct{ A int }{1})
+	require.False(t, ok)
+	_, ok = sum(map[string]any{"a": []any{map[string]any{"b": time.Second}}})
+	require.False(t, ok)
+}
+
+func TestRuntimeConfigLoader_LoadFromMap_DoesNotValidateReusedLimitsAgain(t *testing.T) {
+	validated := map[*validation.Limits]int{}
+	loader := &runtimeConfigLoader{validate: func(l *validation.Limits) error {
+		validated[l]++
+		return nil
+	}}
+	raw := func(rateOfB float64) map[string]any {
+		return map[string]any{"overrides": map[string]any{
+			"a": map[string]any{"ingestion_rate": 1.0},
+			"b": map[string]any{"ingestion_rate": rateOfB},
+		}}
+	}
+
+	first, err := loader.loadFromMap(raw(2))
+	require.NoError(t, err)
+	second, err := loader.loadFromMap(raw(20))
+	require.NoError(t, err)
+
+	l1, l2 := tenantLimitsOf(t, first), tenantLimitsOf(t, second)
+	require.Same(t, l1["a"], l2["a"])
+	assert.Equal(t, 1, validated[l2["a"]], "the reused Limits are already used by readers and must not be validated, and so modified, again")
+	assert.Equal(t, 1, validated[l1["b"]])
+	assert.Equal(t, 1, validated[l2["b"]], "decoded Limits are validated once")
+}
+
+// Readers use the Limits of the published config while the next one is loaded. Loading must not write to
+// Limits that it reuses, for example by validating them again. Run with -race.
+func TestRuntimeConfigLoader_LoadFromMap_DoesNotWriteToLimitsUsedByReaders(t *testing.T) {
+	loader := &runtimeConfigLoader{validate: func(l *validation.Limits) error { return l.Validate() }}
+	raw := func(rateOfB float64) map[string]any {
+		return map[string]any{"overrides": map[string]any{
+			"a": map[string]any{"metric_relabel_configs": []any{map[string]any{
+				"action": "drop", "source_labels": []any{"le"}, "regex": ".+",
+			}}},
+			"b": map[string]any{"ingestion_rate": rateOfB},
+		}}
+	}
+
+	first, err := loader.loadFromMap(raw(1))
+	require.NoError(t, err)
+	var published atomic.Pointer[runtimeConfigValues]
+	published.Store(first.(*runtimeConfigValues))
+
+	var stop atomic.Bool
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for !stop.Load() {
+				cfgs := published.Load().TenantLimits["a"].MetricRelabelConfigs
+				for _, c := range cfgs {
+					_ = c.NameValidationScheme
+				}
+			}
+		}()
+	}
+
+	for i := 2; i < 300; i++ {
+		next, err := loader.loadFromMap(raw(float64(i)))
+		require.NoError(t, err)
+		published.Store(next.(*runtimeConfigValues))
+	}
+	stop.Store(true)
+	readers.Wait()
+}
+
+func TestRuntimeConfigLoader_LoadFromMap_ChangingExtensionDefaultsInvalidatesReusedLimits(t *testing.T) {
+	fingerprint := [32]byte{1}
+	fingerprintOK := true
+	loader := &runtimeConfigLoader{extensionDefaults: func() ([32]byte, bool) { return fingerprint, fingerprintOK }}
+	raw := func(rateOfB float64) map[string]any {
+		return map[string]any{"overrides": map[string]any{
+			"a": map[string]any{"ingestion_rate": 1.0},
+			"b": map[string]any{"ingestion_rate": rateOfB},
+		}}
+	}
+	load := func(rateOfB float64) map[string]*validation.Limits {
+		t.Helper()
+		cfg, err := loader.loadFromMap(raw(rateOfB))
+		require.NoError(t, err)
+		return tenantLimitsOf(t, cfg)
+	}
+
+	l1 := load(1)
+
+	l2 := load(2)
+	assert.Same(t, l1["a"], l2["a"], "same extension defaults: reuse")
+
+	fingerprint = [32]byte{2}
+	l3 := load(3)
+	assert.NotSame(t, l2["a"], l3["a"], "the extension defaults changed: decode again")
+
+	l4 := load(4)
+	assert.Same(t, l3["a"], l4["a"], "same extension defaults again: reuse")
+
+	fingerprintOK = false
+	l5 := load(5)
+	assert.NotSame(t, l4["a"], l5["a"], "untrackable extension defaults: decode again")
+	l6 := load(6)
+	assert.NotSame(t, l5["a"], l6["a"], "untrackable extension defaults: never reuse")
 }
