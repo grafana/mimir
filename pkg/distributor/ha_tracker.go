@@ -532,20 +532,25 @@ func (h *defaultHaTracker) cleanupOldReplicas(ctx context.Context, deadline time
 
 		// Not marked as deleted yet.
 		if desc.DeletedAt == 0 && timestamp.Time(desc.ReceivedAt).Before(deadline) {
+			marked := false
 			err := h.client.CAS(ctx, key, func(in interface{}) (out interface{}, retry bool, err error) {
 				d, ok := in.(*ReplicaDesc)
-				if !ok || d == nil || d.DeletedAt > 0 || !timestamp.Time(desc.ReceivedAt).Before(deadline) {
+				// Check the value we are about to replace, not the one read before the CAS:
+				// another distributor may have refreshed the replica in between.
+				if !ok || d == nil || d.DeletedAt > 0 || !timestamp.Time(d.ReceivedAt).Before(deadline) {
 					return nil, false, nil
 				}
 
-				d.DeletedAt = timestamp.FromTime(time.Now())
-				return d, true, nil
+				updated := *d
+				updated.DeletedAt = timestamp.FromTime(time.Now())
+				marked = true
+				return &updated, true, nil
 			})
 
 			if err != nil {
 				h.markingForDeletionsFailed.Inc()
 				level.Error(h.logger).Log("msg", "cleanup: failed to mark replica as deleted", "key", key, "err", err)
-			} else {
+			} else if marked {
 				h.replicasMarkedForDeletion.Inc()
 				level.Info(h.logger).Log("msg", "cleanup: marked replica as deleted", "key", key)
 			}

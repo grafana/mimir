@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1691,4 +1692,90 @@ func TestHATracker_UseSampleTimeForFailoverDisabled(t *testing.T) {
 	// Verify replica2 is now accepted
 	err = tracker.checkReplica(ctx, userID, cluster, replica2, now2, now2)
 	require.NoError(t, err)
+}
+
+// refreshBeforeCASClient refreshes the replica it is about to CAS on, imitating
+// another distributor renewing the entry between the cleanup's Get and its CAS.
+type refreshBeforeCASClient struct {
+	kv.Client
+	freshTime time.Time
+	armed     atomic.Bool
+}
+
+func (c *refreshBeforeCASClient) CAS(ctx context.Context, key string, f func(in interface{}) (out interface{}, retry bool, err error)) error {
+	if c.armed.CompareAndSwap(true, false) {
+		_ = c.Client.CAS(ctx, key, func(in interface{}) (interface{}, bool, error) {
+			cur, ok := in.(*ReplicaDesc)
+			if !ok || cur == nil {
+				return nil, false, nil
+			}
+
+			refreshed := *cur
+			refreshed.ReceivedAt = timestamp.FromTime(c.freshTime)
+			return &refreshed, true, nil
+		})
+	}
+
+	return c.Client.CAS(ctx, key, f)
+}
+
+// A replica that another distributor refreshed between the cleanup's Get and its CAS
+// must not be marked for deletion.
+func TestHATrackerCleanupOldReplicasKeepsReplicaRefreshedDuringCAS(t *testing.T) {
+	const (
+		userID  = "user"
+		cluster = "c1"
+		replica = "r1"
+	)
+
+	reg := prometheus.NewPedanticRegistry()
+	logger := utiltest.NewTestingLogger(t)
+
+	kvStore, closer := consul.NewInMemoryClient(GetReplicaDescCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	now := time.Now()
+	// The replica was last seen two minutes ago, so the cleanup considers it stale...
+	staleAt := now.Add(-2 * time.Minute)
+	// ...but another distributor refreshes it in, after the cleanup has read it.
+	deadline := now.Add(-1 * time.Minute)
+
+	refresher := &refreshBeforeCASClient{Client: kvStore, freshTime: now}
+	c, err := newHaTracker(HATrackerConfig{
+		EnableHATracker: true,
+		KVStore:         kv.Config{Mock: refresher},
+	}, trackerLimits{
+		maxClusters:            100,
+		updateTimeout:          10 * time.Second,
+		updateTimeoutJitterMax: 0,
+		failoverTimeout:        10 * time.Second,
+	}, reg, logger)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), c))
+	defer services.StopAndAwaitTerminated(context.Background(), c) //nolint:errcheck
+
+	require.NoError(t, c.checkReplica(context.Background(), userID, cluster, replica, staleAt, staleAt))
+	checkReplicaDeletionState(t, time.Second, c, userID, cluster, true, true, false)
+
+	refresher.armed.Store(true)
+	c.cleanupOldReplicas(context.Background(), deadline)
+
+	// The replica was renewed in the meantime, so it is neither marked nor deleted.
+	checkReplicaDeletionState(t, time.Second, c, userID, cluster, true, true, false)
+
+	val, err := c.client.Get(context.Background(), fmt.Sprintf("%s/%s", userID, cluster))
+	require.NoError(t, err)
+	desc, ok := val.(*ReplicaDesc)
+	require.True(t, ok)
+	assert.Equal(t, int64(0), desc.DeletedAt)
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP cortex_ha_tracker_replicas_cleanup_marked_for_deletion_total Number of elected replicas marked for deletion.
+		# TYPE cortex_ha_tracker_replicas_cleanup_marked_for_deletion_total counter
+		cortex_ha_tracker_replicas_cleanup_marked_for_deletion_total 0
+
+		# HELP cortex_ha_tracker_replicas_cleanup_deleted_total Number of elected replicas deleted from KV store.
+		# TYPE cortex_ha_tracker_replicas_cleanup_deleted_total counter
+		cortex_ha_tracker_replicas_cleanup_deleted_total 0
+	`), "cortex_ha_tracker_replicas_cleanup_marked_for_deletion_total", "cortex_ha_tracker_replicas_cleanup_deleted_total"))
 }
