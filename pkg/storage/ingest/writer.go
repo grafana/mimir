@@ -136,9 +136,9 @@ func NewWriter(kafkaCfg KafkaConfig, logger log.Logger, reg prometheus.Registere
 	return w
 }
 
-func (w *Writer) starting(_ context.Context) error {
+func (w *Writer) starting(ctx context.Context) error {
 	if w.kafkaCfg.AutoCreateTopicEnabled {
-		if err := CreateTopics(w.kafkaCfg, w.logger, w.autoCreateTopics...); err != nil {
+		if err := CreateTopics(ctx, w.kafkaCfg, w.logger, w.autoCreateTopics...); err != nil {
 			return err
 		}
 	}

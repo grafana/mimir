@@ -568,6 +568,15 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectedErr: ErrInvalidAutoCreateTopicParams,
 		},
+		"should fail when auto create topic max retry duration is negative": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.AutoCreateTopicMaxRetryDuration = -time.Second
+			},
+			expectedErr: ErrInvalidAutoCreateTopicMaxRetry,
+		},
 		"should pass when auto create topic default partitions is -1 (using Kafka broker's default)": {
 			setup: func(cfg *Config) {
 				cfg.Enabled = true
