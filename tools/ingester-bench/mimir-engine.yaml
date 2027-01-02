@@ -1,0 +1,7 @@
+# Both engines run the same Mimir build. Set MIMIR_DIR to a checkout with MimirEngine.
+a:
+  name: TSDB
+b:
+  name: MimirEngine
+  args:
+    blocks-storage.tsdb.engine: mimir
