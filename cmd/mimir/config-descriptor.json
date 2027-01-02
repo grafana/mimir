@@ -6302,7 +6302,7 @@
           "kind": "field",
           "name": "max_estimated_memory_consumption_per_query",
           "required": false,
-          "desc": "The maximum estimated memory a single query can consume at once, in bytes. This limit is only enforced when Mimir's query engine is in use. This limit is enforced in the querier. 0 to disable.",
+          "desc": "The maximum estimated memory a single query can consume at once, in bytes. This limit is only enforced when Mimir's query engine is in use. This limit is enforced in the querier and query-frontend. 0 to disable.",
           "fieldValue": null,
           "fieldDefaultValue": 0,
           "fieldFlag": "querier.max-estimated-memory-consumption-per-query",

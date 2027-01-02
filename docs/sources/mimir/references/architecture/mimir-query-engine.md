@@ -39,7 +39,7 @@ has an effect if fallback is enabled.
 
 MQE supports enforcing a per-query memory consumption limit. This allows you to ensure that
 a single memory-hungry query cannot monopolize a large proportion of available memory in a
-querier, or cause it to exhaust all available memory and crash.
+querier or query-frontend, or cause it to exhaust all available memory and crash.
 
 While evaluating a query, MQE estimates the memory consumed by the query, such as memory used
 for the final result and any intermediate calculations, and stops the query with an
