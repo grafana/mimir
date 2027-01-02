@@ -3,6 +3,7 @@
 package notifier
 
 import (
+	"flag"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -296,4 +297,38 @@ type fakeSecretReader struct{}
 
 func (fsr *fakeSecretReader) ReadSecret(_ string) ([]byte, error) {
 	return []byte{}, nil
+}
+
+func TestOAuth2Config_RegisterFlagsWithPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "dashed flags",
+			args: []string{
+				"-ruler.alertmanager-client.oauth.client-id=my-id",
+				"-ruler.alertmanager-client.oauth.client-secret=my-secret",
+				"-ruler.alertmanager-client.oauth.token-url=https://example.com/token",
+			},
+		},
+		{
+			name: "deprecated underscore flags",
+			args: []string{
+				"-ruler.alertmanager-client.oauth.client_id=my-id",
+				"-ruler.alertmanager-client.oauth.client_secret=my-secret",
+				"-ruler.alertmanager-client.oauth.token_url=https://example.com/token",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg OAuth2Config
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+			cfg.RegisterFlagsWithPrefix("ruler.alertmanager-client.oauth.", fs)
+			require.NoError(t, fs.Parse(tc.args))
+			require.Equal(t, "my-id", cfg.ClientID)
+			require.Equal(t, "my-secret", cfg.ClientSecret.String())
+			require.Equal(t, "https://example.com/token", cfg.TokenURL)
+		})
+	}
 }
