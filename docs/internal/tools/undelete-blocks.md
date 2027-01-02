@@ -109,3 +109,5 @@ mimirtool blocks undelete\
   --input-file undelete.lines \
   --dry-run
 ```
+
+When compartments are enabled, the blocks bucket name contains the `<read-compartment-id>` placeholder. Use `--compartment=<read compartment ID>` to replace it, and `--bucket-name-mappings` to apply the cluster's `-blocks-storage.bucket-name-mappings`.

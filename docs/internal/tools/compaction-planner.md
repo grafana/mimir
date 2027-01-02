@@ -34,3 +34,5 @@ Job No.   Start Time             End Time               Blocks   Job Key
 5         2022-02-04T04:00:00Z   2022-02-04T06:00:00Z   4        0@6672437747845546250-merge-3_of_4-1643947200000-1643954400000
 6         2022-02-04T04:00:00Z   2022-02-04T06:00:00Z   4        0@6672437747845546250-merge-4_of_4-1643947200000-1643954400000
 ```
+
+When compartments are enabled, the blocks bucket name contains the `<read-compartment-id>` placeholder. Use `-compartment=<read compartment ID>` to replace it, and `-bucket-name-mappings` to apply the cluster's `-blocks-storage.bucket-name-mappings`.

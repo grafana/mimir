@@ -14,11 +14,13 @@ import (
 	"github.com/grafana/dskit/flagext"
 	"github.com/thanos-io/objstore"
 
+	"github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 	"github.com/grafana/mimir/pkg/storage/bucket"
 )
 
 type config struct {
 	bucket      bucket.Config
+	compartment compartment.Flag
 	concurrency int
 }
 
@@ -27,6 +29,7 @@ func main() {
 
 	cfg := config{}
 	cfg.bucket.RegisterFlags(flag.CommandLine)
+	cfg.compartment.RegisterFlags(flag.CommandLine)
 	flag.IntVar(&cfg.concurrency, "concurrency", 8, "number of concurrent goroutines")
 
 	// Parse CLI arguments.
@@ -35,7 +38,11 @@ func main() {
 	}
 
 	logger := gokitlog.NewNopLogger()
-	bkt, err := bucket.NewClient(context.Background(), cfg.bucket, "bucket", logger, nil)
+	bucketCfg, err := cfg.compartment.ResolveBucket(cfg.bucket)
+	if err != nil {
+		log.Fatalln(err)
+	}
+	bkt, err := bucket.NewClient(context.Background(), bucketCfg, "bucket", logger, nil)
 	if err != nil {
 		log.Fatalln("failed to create bucket client:", err)
 	}

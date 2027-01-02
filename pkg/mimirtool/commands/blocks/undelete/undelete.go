@@ -22,6 +22,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/pkg/errors"
 
+	"github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 	"github.com/grafana/mimir/pkg/storage/bucket"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/util/objtools" //lint:ignore faillint Tools may use objtools.
@@ -29,6 +30,7 @@ import (
 
 type config struct {
 	bucketConfig       objtools.BucketConfig
+	compartment        compartment.Flag
 	blocksFrom         string
 	inputFile          string
 	includeTenants     flagext.StringSliceCSV
@@ -39,6 +41,7 @@ type config struct {
 
 func (c *config) registerFlags(f *flag.FlagSet) {
 	c.bucketConfig.RegisterFlags(f)
+	c.compartment.RegisterFlags(f)
 	f.StringVar(&c.blocksFrom, "blocks-from", "", "Accepted values are json, lines, or listing. When listing is provided --input-file is ignored and object storage listings are used to discover tenants and blocks.")
 	f.StringVar(&c.inputFile, "input-file", "-", "The file path to read when --blocks-from is json or lines, otherwise ignored. The default (\"-\") assumes reading from standard input.")
 	f.Var(&c.includeTenants, "include-tenants", "A comma separated list of what tenants to target.")
@@ -71,6 +74,9 @@ func (c *Command) Register(parent *kingpin.CmdClause, _ func() log.Logger) {
 func (c *Command) Run() error {
 	cfg := c.cfg
 	if err := cfg.bucketConfig.Validate(); err != nil {
+		return err
+	}
+	if err := cfg.bucketConfig.MapBucketName(cfg.compartment.ResolveBucketName); err != nil {
 		return err
 	}
 
