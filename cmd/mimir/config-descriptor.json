@@ -2105,6 +2105,49 @@
           ],
           "fieldValue": null,
           "fieldDefaultValue": null
+        },
+        {
+          "kind": "block",
+          "name": "push_processing_limit",
+          "required": false,
+          "desc": "",
+          "blockEntries": [
+            {
+              "kind": "field",
+              "name": "enabled",
+              "required": false,
+              "desc": "Limit how many write requests this distributor decodes and processes at the same time. The time spent waiting for the network, such as when writing to the backend, doesn't count towards the limit. Requests over the limit wait for their turn before they're decoded. Only applies when ingest storage is enabled and is the only write backend.",
+              "fieldValue": null,
+              "fieldDefaultValue": false,
+              "fieldFlag": "distributor.push-processing-limit.enabled",
+              "fieldType": "boolean",
+              "fieldCategory": "experimental"
+            },
+            {
+              "kind": "field",
+              "name": "max_concurrency",
+              "required": false,
+              "desc": "Maximum number of write requests that are decoded and processed at the same time. 0 to use GOMAXPROCS.",
+              "fieldValue": null,
+              "fieldDefaultValue": 0,
+              "fieldFlag": "distributor.push-processing-limit.max-concurrency",
+              "fieldType": "int",
+              "fieldCategory": "experimental"
+            },
+            {
+              "kind": "field",
+              "name": "max_wait",
+              "required": false,
+              "desc": "How long a write request can wait for its turn to be processed before it's rejected with a retryable error.",
+              "fieldValue": null,
+              "fieldDefaultValue": 2000000000,
+              "fieldFlag": "distributor.push-processing-limit.max-wait",
+              "fieldType": "duration",
+              "fieldCategory": "experimental"
+            }
+          ],
+          "fieldValue": null,
+          "fieldDefaultValue": null
         }
       ],
       "fieldValue": null,

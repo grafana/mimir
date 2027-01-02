@@ -1305,6 +1305,25 @@ reactive_limiter:
   # current inflight requests, after which all requests are rejected
   # CLI flag: -distributor.reactive-limiter.max-rejection-factor
   [max_rejection_factor: <float> | default = 2]
+
+push_processing_limit:
+  # (experimental) Limit how many write requests this distributor decodes and
+  # processes at the same time. The time spent waiting for the network, such as
+  # when writing to the backend, doesn't count towards the limit. Requests over
+  # the limit wait for their turn before they're decoded. Only applies when
+  # ingest storage is enabled and is the only write backend.
+  # CLI flag: -distributor.push-processing-limit.enabled
+  [enabled: <boolean> | default = false]
+
+  # (experimental) Maximum number of write requests that are decoded and
+  # processed at the same time. 0 to use GOMAXPROCS.
+  # CLI flag: -distributor.push-processing-limit.max-concurrency
+  [max_concurrency: <int> | default = 0]
+
+  # (experimental) How long a write request can wait for its turn to be
+  # processed before it's rejected with a retryable error.
+  # CLI flag: -distributor.push-processing-limit.max-wait
+  [max_wait: <duration> | default = 2s]
 ```
 
 ### ingester

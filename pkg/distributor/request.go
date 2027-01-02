@@ -3,7 +3,10 @@
 package distributor
 
 import (
+	"bytes"
 	"fmt"
+	"io"
+	"net/http"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -25,10 +28,17 @@ type Request struct {
 
 	getRequest supplierFunc
 
+	// httpRequest is the request that getRequest reads the body of, if any.
+	httpRequest *http.Request
+	maxBodySize int
+
 	request         *mimirpb.WriteRequest
 	err             error
 	requestCleanup  func()
 	requestReleased bool
+
+	// pushProcessingSlot is held until the decoded request has been released. It's nil if the request isn't limited.
+	pushProcessingSlot *pushProcessingSlot
 
 	// group is the value of the configured `group` label for the customer metrics.
 	group string
@@ -70,6 +80,43 @@ func newRequest(p supplierFunc) *Request {
 	r.cleanups = r.cleanupsArr[:0]
 	return r
 }
+
+// newHTTPRequest returns a request for a supplierFunc that reads the body of httpRequest.
+func newHTTPRequest(httpRequest *http.Request, maxBodySize int, p supplierFunc) *Request {
+	r := newRequest(p)
+	r.contentLength = httpRequest.ContentLength
+	r.httpRequest = httpRequest
+	r.maxBodySize = maxBodySize
+	return r
+}
+
+// bufferBody reads the HTTP body into memory, so that getRequest doesn't wait for the network. It does nothing if the body
+// is already in memory, like with httpgrpc, or declared as too large, because most parsers then reject it without reading it.
+func (r *Request) bufferBody() {
+	if r.httpRequest == nil || r.httpRequest.Body == nil || r.httpRequest.ContentLength > int64(r.maxBodySize) {
+		return
+	}
+	body := r.httpRequest.Body
+	if _, ok := body.(interface{ BytesBuffer() *bytes.Buffer }); ok {
+		return
+	}
+
+	buf := bytes.NewBuffer(make([]byte, 0, max(0, r.httpRequest.ContentLength)+bytes.MinRead))
+	// The parsers need one more byte than the limit to see that the body is too large. They also need the read error,
+	// because a body that was cut off could look complete.
+	_, err := buf.ReadFrom(io.LimitReader(body, int64(r.maxBodySize)+1))
+	if err == nil {
+		err = io.EOF
+	}
+	r.httpRequest.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(buf, errReader{err}), body}
+}
+
+type errReader struct{ error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.error }
 
 func NewParsedRequest(r *mimirpb.WriteRequest, uncompressedBodySize int) *Request {
 	return newRequest(func() (*mimirpb.WriteRequest, func(), int, error) {
@@ -121,6 +168,7 @@ func (r *Request) releaseWriteRequest() {
 	}
 	r.request = nil
 	r.getRequest = nil
+	r.pushProcessingSlot.addParts(-1)
 }
 
 // UncompressedBodySize returns the uncompressed request body size (wire bytes before any conversion).

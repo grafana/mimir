@@ -196,8 +196,7 @@ func handler(
 			}
 			return &req.WriteRequest, cleanup, uncompressedSize, nil
 		}
-		req := newRequest(supplier)
-		req.contentLength = r.ContentLength
+		req := newHTTPRequest(r, maxRecvMsgSize, supplier)
 		if isRW2 {
 			ctx = contextWithWriteResponseStats(ctx)
 		}

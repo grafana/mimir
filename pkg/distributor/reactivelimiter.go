@@ -11,7 +11,7 @@ import (
 	"github.com/grafana/mimir/pkg/util/reactivelimiter"
 )
 
-var errReactiveLimiterLimitExceeded = newReactiveLimiterExceededError(adaptivelimiter.ErrExceeded)
+var errReactiveLimiterLimitExceeded = newInstanceLimitExceededError(adaptivelimiter.ErrExceeded)
 
 func newDistributorReactiveLimiter(cfg reactivelimiter.Config, logger log.Logger, registerer prometheus.Registerer) reactivelimiter.ReactiveLimiter {
 	if !cfg.Enabled {

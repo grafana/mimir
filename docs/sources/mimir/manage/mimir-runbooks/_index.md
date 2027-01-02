@@ -3061,6 +3061,22 @@ How to **fix** it:
 - Check the write requests latency through the `Mimir / Writes` dashboard and come back to investigate the root cause of the increased size of requests or the increased latency (the higher the latency, the higher the number of in-flight write requests, the higher their combined size).
 - Consider scaling out the distributors.
 
+### err-mimir-distributor-max-push-processing-wait
+
+This error occurs when a distributor rejects a write request because the request waited too long for its turn to be decoded and processed.
+
+How it **works**:
+
+- When `-distributor.push-processing-limit.enabled` is set, the distributor limits how many write requests it decodes and processes at the same time, so that it doesn't run out of memory or do work that times out when it's short of CPU.
+- A write request over the limit is rejected after `-distributor.push-processing-limit.max-wait`. The client can retry it.
+- The time spent waiting for the network, for example for Kafka or the usage-tracker, doesn't count towards the limit.
+
+How to **fix** it:
+
+- Check the CPU utilization of the distributors. If it's high, scale out the distributors. Otherwise, consider increasing `-distributor.push-processing-limit.max-concurrency`.
+- Check `cortex_distributor_push_processing_wait_duration_seconds` to see how long write requests wait, and whether all distributors are affected.
+- Check `cortex_discarded_requests_total{reason="distributor_max_push_processing_wait"}` to see which tenants are affected. They aren't necessarily the ones causing the load, because write requests are processed in order of arrival.
+
 ### err-mimir-ingester-max-ingestion-rate
 
 This critical error occurs when the rate of received samples per second is exceeded in an ingester.

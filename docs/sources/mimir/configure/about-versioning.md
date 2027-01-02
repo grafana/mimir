@@ -114,6 +114,10 @@ The following features are currently experimental:
     - `-distributor.max-otlp-request-size`
   - Enforce a maximum pool buffer size for write requests
     - `-distributor.max-request-pool-buffer-size`
+  - Limit how many write requests are decoded and processed at the same time
+    - `-distributor.push-processing-limit.enabled`
+    - `-distributor.push-processing-limit.max-concurrency`
+    - `-distributor.push-processing-limit.max-wait`
   - Enable conversion of OTel start timestamps to Prometheus zero samples to mark series start
     - `-distributor.otel-created-timestamp-zero-ingestion-enabled`
   - Promote a certain set of OTel resource attributes to labels
