@@ -308,6 +308,8 @@
 * [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
 * [BUGFIX] MQE: Return the input series unchanged from the experimental `info()` function on the query-frontend when the first argument has no metric selectors after optimization and produces no `job` or `instance` labels, as in `info(vector(1))` or `info(metric{a="1", a="2"} or vector(1))`. #17643
 
+* [BUGFIX] Compactor: Return an error naming the invalid parameter when the planned-jobs endpoint receives a non-numeric `merge_shards`, `ooo_merge_shards` or `split_groups` value, instead of silently treating it as 0. #17999
+
 ### Mixin
 
 * [CHANGE] Alerts: Reduce the severity of `MimirCompactorSkippedBlocks` from `critical` to `warning`. #16594
