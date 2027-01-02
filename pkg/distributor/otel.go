@@ -111,6 +111,9 @@ func OTLPHandler(
 			}
 		}
 
+		bodyTracker := trackRequestBody(r)
+		defer bodyTracker.restore(r)
+
 		otlpConverter := newOTLPMimirConverter(otlpappender.NewCombinedAppender())
 
 		var schemeOverride *model.ValidationScheme
@@ -127,10 +130,7 @@ func OTLPHandler(
 			var req mimirpb.PreallocWriteRequest
 			uncompressedSize, err := parser(ctx, r, maxRecvMsgSize, rb, &req, logger)
 			if err != nil {
-				// Check for httpgrpc error, default to client error if parsing failed
-				if _, ok := httpgrpc.HTTPResponseFromError(err); !ok {
-					err = httpgrpc.Error(http.StatusBadRequest, err.Error())
-				}
+				err = wrapParserError(ctx, err, bodyTracker)
 
 				rb.CleanUp()
 				return nil, nil, 0, err
@@ -390,6 +390,18 @@ func newOTLPParser(
 			return 0, err
 		}
 
+		// A decoder can report success despite a body-read failure: the zstd
+		// decoder treats io.ErrUnexpectedEOF on the first frame byte as clean
+		// EOF, and an empty protobuf message is valid, so a client that
+		// disconnects before sending any body bytes would otherwise get a
+		// 200. Surface the recorded read failure for classification before
+		// running OTLP middleware or conversion.
+		if tracker, ok := r.Body.(*bodyReadTracker); ok {
+			if readErr := tracker.readErr(); readErr != nil {
+				return 0, errors.Wrap(readErr, "read request body")
+			}
+		}
+
 		level.Debug(spanLogger).Log("msg", "decoding complete, starting conversion")
 
 		for _, middleware := range OTLPPushMiddlewares {
@@ -551,6 +563,22 @@ func applyTranslationHeaders(strategyHeader, suffixesHeader string, limits OTLPH
 
 // toOtlpGRPCHTTPStatus is utilized by the OTLP endpoint.
 func toOtlpGRPCHTTPStatus(pushErr error) (codes.Code, int, bool) {
+	// A body-read failure classified by wrapParserError keeps its HTTP
+	// status (499 or 408), not a 503: it must take precedence over the
+	// generic deadline handling below, which would otherwise turn a
+	// body-read deadline (408) into a 503. The gRPC code must match the
+	// HTTP status. (A 499 normally never reaches here: it carries
+	// context.Canceled in its chain, so the handler's cancellation branch
+	// replies first.)
+	var bodyErr requestBodyError
+	if errors.As(pushErr, &bodyErr) {
+		grpcCode := codes.DeadlineExceeded
+		if bodyErr.HTTPStatusCode() == statusClientClosedRequest {
+			grpcCode = codes.Canceled
+		}
+		return grpcCode, bodyErr.HTTPStatusCode(), false
+	}
+
 	var distributorErr Error
 	if errors.Is(pushErr, context.DeadlineExceeded) || !errors.As(pushErr, &distributorErr) {
 		return codes.Internal, http.StatusServiceUnavailable, false

@@ -3,9 +3,14 @@
 package distributor
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"os"
+	"sync/atomic"
 
 	"github.com/gogo/status"
 	"github.com/grafana/dskit/grpcutil"
@@ -80,6 +85,197 @@ type Error interface {
 // to override the default HTTP status code derived from the error cause.
 type ErrorWithHTTPStatusCode interface {
 	HTTPStatusCode() int
+}
+
+// requestBodyError wraps an error encountered while reading the request
+// body, carrying the HTTP status code the handler should reply with. Unlike
+// httpgrpc.Error it preserves the wrapped error chain, so callers can still
+// match the underlying cause with errors.Is/errors.As. When the
+// classification was inferred (for example a 499 inferred from the request
+// context, where the parser error itself does not contain context.Canceled),
+// cause holds the inferred cause so it is part of the chain too: the
+// handlers' existing cancellation branch keys off errors.Is(err,
+// context.Canceled), and a context-inferred 499 must take that path (warn
+// log, no insight) rather than the main error path. Error() is unchanged.
+type requestBodyError struct {
+	err        error
+	cause      error
+	statusCode int
+}
+
+func (e requestBodyError) Error() string {
+	return e.err.Error()
+}
+
+func (e requestBodyError) Unwrap() []error {
+	if e.cause != nil {
+		return []error{e.err, e.cause}
+	}
+	return []error{e.err}
+}
+
+func (e requestBodyError) HTTPStatusCode() int {
+	return e.statusCode
+}
+
+var _ ErrorWithHTTPStatusCode = requestBodyError{}
+
+// bodyReadTracker wraps a request body and records the first non-EOF error
+// returned by reading it. It is the sole boundary check wrapParserError uses
+// to tell a body-read failure apart from a malformed payload: transport
+// error types cannot be enumerated reliably (for example, an HTTP/2 client
+// stream reset cancels the request context but makes the body reader return
+// an http2.StreamError, whose type is not importable), while a decompression
+// or decoding failure on a body that was received in full records no read
+// error here, even when it surfaces as io.ErrUnexpectedEOF.
+//
+// The recorded error is held in an atomic.Pointer because async readers (the
+// zstd decoder spawns background goroutines that read the body) may record a
+// read error concurrently with the handler goroutine consulting it.
+type bodyReadTracker struct {
+	body io.ReadCloser
+	// err is the first non-EOF error returned by Read, if any.
+	err atomic.Pointer[error]
+}
+
+func (t *bodyReadTracker) Read(p []byte) (int, error) {
+	n, err := t.body.Read(p)
+	if err != nil && err != io.EOF {
+		// Copy err into a variable declared inside the failure branch so
+		// taking its address does not make it escape to the heap on
+		// successful reads.
+		recorded := err
+		t.err.CompareAndSwap(nil, &recorded)
+	}
+	return n, err
+}
+
+func (t *bodyReadTracker) Close() error {
+	return t.body.Close()
+}
+
+// readErr returns the first non-EOF error recorded by Read, or nil if the
+// body was read without a transport failure (including when t is nil, for
+// an already-buffered body that was not tracked: see trackRequestBody).
+func (t *bodyReadTracker) readErr() error {
+	if t == nil {
+		return nil
+	}
+	if err := t.err.Load(); err != nil {
+		return *err
+	}
+	return nil
+}
+
+// restore puts the original body back on r, undoing trackRequestBody. It is
+// a no-op on a nil tracker (an already-buffered body that was not tracked).
+// Handlers defer it so the wrapper is scoped to parsing and callers reusing
+// the request after ServeHTTP returns observe the original body.
+func (t *bodyReadTracker) restore(r *http.Request) {
+	if t != nil {
+		r.Body = t.body
+	}
+}
+
+// trackRequestBody replaces r.Body with a bodyReadTracker and returns it, so
+// the handler can pass it to wrapParserError once the parser has run. The
+// handler must defer tracker.restore(r) to scope the wrapper to parsing.
+//
+// An already-buffered body is left untouched and nil is returned: if r.Body
+// implements BytesBuffer() *bytes.Buffer returning non-nil (as supplied by
+// httpgrpc.ToHTTPRequest for HTTP-over-gRPC requests), the payload is
+// already fully in memory and cannot fail with a transport error, so there
+// is nothing to track. Wrapping it would also hide the interfaces the
+// buffered fast paths rely on: util.ParseProtoReader reuses the buffer via
+// BytesBuffer(), and the zstd decoder runs synchronous DecodeAll (zero
+// goroutines) for bodies implementing Bytes() []byte / Len() int, which the
+// httpgrpc body gets from its embedded *bytes.Buffer.
+func trackRequestBody(r *http.Request) *bodyReadTracker {
+	if r.Body == nil {
+		return nil
+	}
+	if buffered, ok := r.Body.(interface{ BytesBuffer() *bytes.Buffer }); ok && buffered.BytesBuffer() != nil {
+		return nil
+	}
+	tracker := &bodyReadTracker{body: r.Body}
+	r.Body = tracker
+	return tracker
+}
+
+// wrapParserError classifies an error returned by a request parser (remote
+// write, OTLP or Influx) into the HTTP status code the handler should reply
+// with. bodyTracker is the sole boundary check (see bodyReadTracker): 408
+// and context-inferred 499 are gated strictly on the body read itself having
+// failed.
+//
+// When the body read failed (bodyReadErr != nil), in order:
+//
+//   - bodyReadErr is context.Canceled: 499 Client Closed Request, with
+//     context.Canceled in the error chain;
+//   - bodyReadErr is a read timeout (context deadline, OS deadline or a
+//     network timeout): 408 Request Timeout. This is checked ahead of the
+//     request context state, since Go's HTTP/1.1 connReader cancels the
+//     request context on read-deadline errors too;
+//   - the request context is canceled: 499, with context.Canceled in the
+//     chain. A client disconnect during a body read often surfaces only as
+//     a connection error, unexpected EOF or HTTP/2 stream reset in the
+//     chain (a decompressor may also flatten the read error), while the
+//     request context is already canceled;
+//   - the request context deadline expired: 408;
+//   - otherwise: 400 Bad Request, as before.
+//
+// When the body read did not fail (bodyReadErr == nil), the failure happened
+// after the body was received in full (malformed payload, decompression or
+// decoding error, OTLP conversion or push middleware): an err containing
+// context.Canceled or context.DeadlineExceeded is returned unchanged, so
+// post-read cancellations and deadlines keep their existing 499/500/503
+// handling (in particular a post-read deadline must not become a
+// non-retryable OTLP 408), and everything else is 400, even if the request
+// context has since been canceled or expired.
+//
+// Errors that already carry an HTTP status code (httpgrpc) are returned
+// unchanged. Classified 499/408 errors keep their error chain (see
+// requestBodyError) instead of being flattened into an httpgrpc error.
+func wrapParserError(ctx context.Context, err error, bodyTracker *bodyReadTracker) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := httpgrpc.HTTPResponseFromError(err); ok {
+		return err
+	}
+
+	bodyReadErr := bodyTracker.readErr()
+	if bodyReadErr == nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return httpgrpc.Error(http.StatusBadRequest, err.Error())
+	}
+
+	switch {
+	case errors.Is(bodyReadErr, context.Canceled):
+		return requestBodyError{err: err, cause: context.Canceled, statusCode: statusClientClosedRequest}
+	case isRequestTimeoutError(bodyReadErr):
+		return requestBodyError{err: err, cause: bodyReadErr, statusCode: http.StatusRequestTimeout}
+	case errors.Is(ctx.Err(), context.Canceled):
+		return requestBodyError{err: err, cause: context.Canceled, statusCode: statusClientClosedRequest}
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return requestBodyError{err: err, cause: bodyReadErr, statusCode: http.StatusRequestTimeout}
+	default:
+		return httpgrpc.Error(http.StatusBadRequest, err.Error())
+	}
+}
+
+// isRequestTimeoutError reports whether err was caused by a deadline or
+// timeout while reading the request body. This covers the request context
+// deadline, the connection read deadline surfaced by the HTTP server
+// (os.ErrDeadlineExceeded) and any network error reporting a timeout.
+func isRequestTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // replicasDidNotMatchError is an error stating that replicas do not match.
