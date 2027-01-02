@@ -18,12 +18,14 @@ import (
 	"github.com/pkg/errors"
 	"github.com/thanos-io/objstore"
 
+	"github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 	"github.com/grafana/mimir/pkg/storage/bucket"
 )
 
 // BucketValidationCommand is the kingpin command for bucket validation.
 type BucketValidationCommand struct {
 	cfg              bucket.Config
+	compartment      compartment.Flag
 	objectCount      int
 	testRuns         int
 	reportEvery      int
@@ -103,6 +105,7 @@ func (b *BucketValidationCommand) Register(app *kingpin.Application, _ EnvVarNam
 	bvCmd.Flag("prefix", "Path prefix to use for test objects in object store").Default("tenant").StringVar(&b.prefix)
 	bvCmd.Flag("retries-on-error", "Number of times we want to retry if object store returns error").Default("3").IntVar(&b.retriesOnError)
 	bvCmd.Flag("bucket-config", "The CLI args to configure a storage bucket").StringVar(&b.bucketConfig)
+	b.compartment.RegisterBucketKingpin(bvCmd)
 	bvCmd.Flag("bucket-config-help", "Help text explaining how to use the -bucket-config parameter").BoolVar(&b.bucketConfigHelp)
 }
 
@@ -115,6 +118,11 @@ func (b *BucketValidationCommand) validate() error {
 	err := b.parseBucketConfig()
 	if err != nil {
 		return errors.Wrap(err, "error when parsing bucket config")
+	}
+
+	b.cfg, err = b.compartment.ResolveBucket(b.cfg)
+	if err != nil {
+		return err
 	}
 
 	b.setObjectNames()
