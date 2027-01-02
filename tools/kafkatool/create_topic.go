@@ -14,6 +14,8 @@ import (
 
 // CreateTopicCommand creates a Kafka topic.
 type CreateTopicCommand struct {
+	topicResolver
+
 	getKafkaClient func() *kgo.Client
 	printer        Printer
 
@@ -32,6 +34,10 @@ func (c *CreateTopicCommand) Register(app *kingpin.Application, getKafkaClient f
 }
 
 func (c *CreateTopicCommand) createTopic(_ *kingpin.ParseContext) error {
+	if err := c.resolveTopic(&c.topic); err != nil {
+		return err
+	}
+
 	client := c.getKafkaClient()
 	adm := kadm.NewClient(client)
 

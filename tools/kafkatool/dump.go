@@ -21,6 +21,8 @@ import (
 )
 
 type DumpCommand struct {
+	topicResolver
+
 	topic             string
 	partition         int
 	skipFirst         int
@@ -68,6 +70,10 @@ const (
 )
 
 func (c *DumpCommand) doExport(*kingpin.ParseContext) error {
+	if err := c.resolveTopic(&c.topic); err != nil {
+		return err
+	}
+
 	var (
 		recordCount    = &atomic.Int64{}
 		consumedOffset = &atomic.Int64{}
@@ -123,6 +129,10 @@ func (c *DumpCommand) doExport(*kingpin.ParseContext) error {
 }
 
 func (c *DumpCommand) doImport(*kingpin.ParseContext) error {
+	if err := c.resolveTopic(&c.topic); err != nil {
+		return err
+	}
+
 	var (
 		recordCount          = &atomic.Int64{}
 		recordsTooLarge      = &atomic.Int64{}
