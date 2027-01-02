@@ -446,6 +446,7 @@ func (i *Ingester) pushWithCleanup(ctx context.Context, db *userTSDB, req pushRe
 		stats:              &stats,
 		errProcessor:       &errProcessor,
 		updateFirstPartial: updateFirstPartial,
+		idleState:          db.idleState,
 		isOTLP:             source == mimirpb.OTLP,
 	}, db.engine()); err != nil {
 		return wrapOrAnnotateWithUser(err, userID)
