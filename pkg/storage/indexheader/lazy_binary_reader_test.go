@@ -735,6 +735,10 @@ func (m mockReader) LabelValuesOffsets(context.Context, string, string, func(str
 	panic("not implemented")
 }
 
+func (m mockReader) ForEachLabelValueOffset(context.Context, string, string, func(string) bool, streamindex.LabelValueCollector) error {
+	panic("not implemented")
+}
+
 func (m mockReader) LabelNames(context.Context) ([]string, error) {
 	panic("not implemented")
 }

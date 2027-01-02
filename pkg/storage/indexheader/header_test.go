@@ -529,6 +529,19 @@ func TestReadersLabelValuesOffsets(t *testing.T) {
 							values, err := r.LabelValuesOffsets(context.Background(), lbl, tc.prefix, tc.filter)
 							require.NoError(t, err)
 							require.Equal(t, tc.expected, len(values))
+
+							// ForEachLabelValueOffset must call Collect with the label values and offsets that LabelValuesOffsets returns, in the same order.
+							var collected []streamindex.PostingListOffset
+							err = r.ForEachLabelValueOffset(t.Context(), lbl, tc.prefix, tc.filter, streamindex.LabelValueCollector{
+								Collect: func(value []byte, off index.Range) {
+									collected = append(collected, streamindex.PostingListOffset{LabelValue: string(value), Off: off})
+								},
+							})
+							require.NoError(t, err)
+							require.Len(t, collected, len(values))
+							for i := range values {
+								require.Equal(t, values[i], collected[i])
+							}
 						})
 					}
 				})
