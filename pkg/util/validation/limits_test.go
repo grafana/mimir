@@ -1588,6 +1588,21 @@ metric_relabel_configs:
 			cfg:         `ingest_storage_read_consistency: xyz`,
 			expectedErr: errInvalidIngestStorageReadConsistency.Error(),
 		},
+		"should fail on limited_queries allowed_frequency of 0": {
+			cfg: `
+limited_queries:
+  - query: up
+    allowed_frequency: 0s
+`,
+			expectedErr: errInvalidLimitedQueryAllowedFrequency.Error(),
+		},
+		"should fail on limited_queries without allowed_frequency": {
+			cfg: `
+limited_queries:
+  - query: up
+`,
+			expectedErr: errInvalidLimitedQueryAllowedFrequency.Error(),
+		},
 	}
 
 	for testName, testData := range tests {
@@ -2139,6 +2154,61 @@ inherited: {}
 
 	require.NoError(t, defaults.Validate())
 	assert.Equal(t, flagext.StringSliceCSV{"logs"}, defaults.BlockedLabelNamesForLabelValueBytes)
+}
+
+func TestLimits_ValidateLimitedQueriesAllowedFrequency(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		allowedFrequency time.Duration
+		expectedErr      string
+	}{
+		"should fail on 0": {
+			allowedFrequency: 0,
+			expectedErr:      "limited_queries[1]: allowed_frequency must be between 1s and 720h0m0s, got 0s",
+		},
+		"should fail on a negative value": {
+			allowedFrequency: -time.Second,
+			expectedErr:      "limited_queries[1]: allowed_frequency must be between 1s and 720h0m0s, got -1s",
+		},
+		"should fail below 1s": {
+			allowedFrequency: 500 * time.Millisecond,
+			expectedErr:      "limited_queries[1]: allowed_frequency must be between 1s and 720h0m0s, got 500ms",
+		},
+		"should pass on 1s": {
+			allowedFrequency: time.Second,
+		},
+		"should pass on a fraction of a second above 1s": {
+			allowedFrequency: 1500 * time.Millisecond,
+		},
+		"should pass on 30 days": {
+			allowedFrequency: 30 * 24 * time.Hour,
+		},
+		"should fail above 30 days": {
+			allowedFrequency: 30*24*time.Hour + time.Second,
+			expectedErr:      "limited_queries[1]: allowed_frequency must be between 1s and 720h0m0s, got 720h0m1s",
+		},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			t.Parallel()
+			cfg := Limits{}
+			flagext.DefaultValues(&cfg)
+			cfg.LimitedQueries = LimitedQueriesConfig{
+				{Query: "up", AllowedFrequency: time.Minute},
+				{Query: "rate(metric_counter[5m])", AllowedFrequency: testData.allowedFrequency},
+			}
+
+			err := cfg.Validate()
+			if testData.expectedErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, errInvalidLimitedQueryAllowedFrequency)
+			require.EqualError(t, err, testData.expectedErr)
+		})
+	}
 }
 
 func TestLimits_ValidateMaxActiveSeriesAdditionalCustomTrackers(t *testing.T) {

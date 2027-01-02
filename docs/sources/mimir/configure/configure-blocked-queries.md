@@ -129,7 +129,7 @@ Rate limiting requires the `query-frontend` results cache. Enable it with `-quer
 Each rule has the following attributes:
 
 - `query` - required for all rules and must be a complete PromQL query. Note that there is no support for partial expressions or regular expressions
-- `allowed_frequency` - a duration field which defines the minimum time between two runs of this query. A matching query that arrives sooner is rejected. Being rejected doesn't extend the window: the next run is allowed `allowed_frequency` after the last query that was let through, not after the last attempt
+- `allowed_frequency` - a duration field which defines the minimum time between two runs of this query. A matching query that arrives sooner is rejected. Being rejected doesn't extend the window: the next run is allowed `allowed_frequency` after the last query that was let through, not after the last attempt. The value must be between `1s` and `720h`. The query limiter ignores fractions of a second
 
 As per [block queries](#block-queries), the same optional metadata (`reason`, `expires_at`, `id`) are supported and also the same optional reference fields (`created_by`, `created_at`, `note`).
 
