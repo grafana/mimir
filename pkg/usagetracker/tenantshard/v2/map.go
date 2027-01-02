@@ -7,6 +7,7 @@ package v2
 
 import (
 	"math"
+	"math/bits"
 	"sync"
 
 	"go.uber.org/atomic"
@@ -26,6 +27,15 @@ const (
 	// 64-byte cache line. The number of groups is always a multiple of it, see numGroups.
 	// Cleanup is unrolled by hand for exactly this value.
 	groupsPerBlock = 8
+
+	// putBatchSize is how many keys PutBatch probes together to overlap cache-line misses.
+	// In BenchmarkMapPutBatch on out-of-cache maps (10M entries), 16 was ~20% faster than 8 by keeping
+	// more memory loads in flight, while 32 showed no further gain and skips batching on slices of 16-31 keys.
+	// Lower it (for example, to 8) if higher shard counts or smaller write batches leave most per-shard slices
+	// below 16 keys; raise it only if target-CPU benchmarks with larger batches show a gain (and widen fullBatch
+	// and hits in PutBatch from uint32 above 32).
+	putBatchSize        = 16
+	fullBatch    uint32 = (1 << putBatchSize) - 1
 )
 
 // Map is an open-addressing hash map based on Abseil's flat_hash_map.
@@ -186,6 +196,117 @@ func (m *Map) Put(key uint64, value clock.Minutes, series, limit *atomic.Uint64,
 			i = 0
 		}
 	}
+}
+
+// PutBatch inserts each key in keys with value, appending created and rejected keys to the given slices.
+// It has the same semantics as calling Put for each key in order.
+//
+// In steady state, almost every series is already present in its first probe group, so sequential Put calls
+// spend most of their time stalled on dependent cache misses into m.index and m.keys. PutBatch processes
+// putBatchSize keys at a time in separate loops so the CPU can keep independent memory loads in flight at once,
+// updates primary-group hits in place, and delegates misses, spilled probe chains, and prefix collisions to Put.
+func (m *Map) PutBatch(keys []uint64, value clock.Minutes, series, limit *atomic.Uint64, track bool, created, rejected []uint64) ([]uint64, []uint64) {
+	if value >= 0xfe {
+		panic("value is too large")
+	}
+	want := xor(value)
+
+	for len(keys) >= putBatchSize {
+		// Reinterpret the next putBatchSize slice elements as a fixed-size array to eliminate bounds checks,
+		// and hoist the map slice headers into locals so the compiler keeps them in registers across the probes.
+		chunk := (*[putBatchSize]uint64)(keys)
+		keys = keys[putBatchSize:]
+
+		idx, ks, ds := m.index, m.keys, m.data
+		var (
+			ps      [putBatchSize]uint32
+			matches [putBatchSize]bitset
+			slot    [putBatchSize]uint32
+			hits    uint32
+		)
+
+		// Stage 1: probe the primary index group for every key in the chunk without branching on matches.
+		// Because each iteration is independent, out-of-order execution can overlap idx[p] cache misses.
+		for w, key := range chunk {
+			pfx, sfx := splitHash(key)
+			p := probeStart(sfx, len(idx))
+			ps[w] = p
+			matches[w] = idx[p].match(pfx)
+		}
+
+		// Stage 2: check the full 64-bit key in the first slot whose 7-bit prefix matched, overlapping ks[ps[w]] loads.
+		//
+		// Since pfx >= prefixOffset (2), any matched byte is an occupied slot, never empty or a spillmark;
+		// match != 0 ignores the dummy slot 0 that firstMatch returns when no prefix matched.
+		//
+		// Checking only the first matching prefix slot keeps this loop branch-free per slot: if a second slot
+		// in the same group shares the 7-bit prefix (1-in-128 collision) or the key spilled to a later group,
+		// ks[ps[w]][s] != chunk[w] leaves its bit clear in hits so Stage 4 handles the full probe chain via Put.
+		for w, match := range matches {
+			s := firstMatch(match)
+			slot[w] = s
+			if match != 0 && ks[ps[w]][s] == chunk[w] {
+				hits |= 1 << w
+			}
+		}
+
+		// Stage 3: update timestamps in m.data for all primary-group hits.
+		//
+		// This must run before Stage 4 calls Put: existing hits never insert, change series counts, get rejected,
+		// or trigger a rehash, whereas a miss in Put can rehash the map, replacing m.index/m.keys/m.data and moving
+		// keys to new groups and slots. Writing ds[p][s] now ensures ps and slot still match ds, and any subsequent
+		// rehash copies the updated timestamps into the new arrays.
+		//
+		// Duplicate keys inside chunk also preserve Put order: if the key was already in the map, every copy hits
+		// and writes the same want value; if it was absent, every copy misses hits and runs through Put in order
+		// in Stage 4, where the first copy inserts (or is rejected) and the rest find the inserted entry.
+		for h := hits; h != 0; {
+			w := nextHit(&h)
+			p, s := ps[w], slot[w]
+			if cur := ds[p][s]; cur != want && (track || value.GreaterThan(cur.clockMinutes())) {
+				ds[p][s] = want
+			}
+		}
+
+		// Stage 4: if all putBatchSize keys hit in their primary group (the common steady-state case), we are done
+		// with this chunk. Otherwise, fall back to Put in order for misses, spilled groups, and prefix collisions.
+		if hits == fullBatch {
+			continue
+		}
+		for w, key := range chunk {
+			if wasHit(w, hits) {
+				continue
+			}
+			if c, r := m.Put(key, value, series, limit, track); c {
+				created = append(created, key)
+			} else if r {
+				rejected = append(rejected, key)
+			}
+		}
+	}
+
+	// Process any remaining keys (< putBatchSize) in order.
+	for _, key := range keys {
+		if c, r := m.Put(key, value, series, limit, track); c {
+			created = append(created, key)
+		} else if r {
+			rejected = append(rejected, key)
+		}
+	}
+
+	return created, rejected
+}
+
+func wasHit(index int, hits uint32) bool {
+	return hits&(1<<index) != 0
+}
+
+// nextHit clears and returns the chunk index of the lowest set bit in hits.
+// Like nextMatch, it assumes *hits != 0.
+func nextHit(hits *uint32) int {
+	w := bits.TrailingZeros32(*hits)
+	*hits &= *hits - 1 // clear lowest set bit
+	return w
 }
 
 func (m *Map) insert(key uint64, pfx prefix, entry xorData, i uint32, matches bitset) {

@@ -196,6 +196,101 @@ func TestMapPutUpdate(t *testing.T) {
 	})
 }
 
+func TestMapPutBatch(t *testing.T) {
+	forEachImplementation(t, func(t *testing.T, newMap Factory) {
+		runEquivalent := func(t *testing.T, initCap uint32, maxSeries uint64, setup func(m Map, series *atomic.Uint64), keys []uint64, value clock.Minutes, track bool) {
+			t.Helper()
+
+			mPut := newMap.New(initCap)
+			sPut := atomic.NewUint64(0)
+			lPut := atomic.NewUint64(maxSeries)
+			if setup != nil {
+				setup(mPut, sPut)
+			}
+			var wantCreated, wantRejected []uint64
+			for _, k := range keys {
+				if c, r := mPut.Put(k, value, sPut, lPut, track); c {
+					wantCreated = append(wantCreated, k)
+				} else if r {
+					wantRejected = append(wantRejected, k)
+				}
+			}
+
+			mBatch := newMap.New(initCap)
+			sBatch := atomic.NewUint64(0)
+			lBatch := atomic.NewUint64(maxSeries)
+			if setup != nil {
+				setup(mBatch, sBatch)
+			}
+			gotCreated, gotRejected := mBatch.PutBatch(keys, value, sBatch, lBatch, track, nil, nil)
+
+			require.Equal(t, wantCreated, gotCreated)
+			require.Equal(t, wantRejected, gotRejected)
+			require.Equal(t, sPut.Load(), sBatch.Load())
+			require.Equal(t, mPut.Stats(), mBatch.Stats())
+			require.Equal(t, itemsMap(t, mPut), itemsMap(t, mBatch))
+		}
+
+		t.Run("batch sizes and duplicates at limit", func(t *testing.T) {
+			for _, n := range []int{0, 1, 7, 15, 16, 17, 64, 100} {
+				r := rand.New(rand.NewSource(int64(n)))
+				keys := make([]uint64, n)
+				for i := range keys {
+					// Small domain forces duplicate keys inside the same 16-key chunk.
+					keys[i] = uint64(r.Intn(20)) << 8
+				}
+				runEquivalent(t, 8, 10, nil, keys, 25, true)
+			}
+		})
+
+		t.Run("rehash mid-chunk with existing hits", func(t *testing.T) {
+			setup := func(m Map, series *atomic.Uint64) {
+				for k := uint64(1); k <= 8; k++ {
+					m.Put(k, 10, series, nil, false)
+				}
+			}
+			// Interleave existing keys (hits) with new keys that force multiple rehashes inside a chunk.
+			keys := make([]uint64, 0, 200)
+			for i := uint64(0); i < 200; i++ {
+				if i%3 == 0 {
+					keys = append(keys, (i%8)+1)
+				} else {
+					keys = append(keys, 1000+i*257)
+				}
+			}
+			runEquivalent(t, 8, 10_000, setup, keys, 30, true)
+		})
+
+		t.Run("prefix collisions and spilled groups", func(t *testing.T) {
+			// Same upper 7 bits and low probing bits so keys collide on prefix and spill across groups.
+			const sharedPrefix = uint64(0x5a) << 57
+			setup := func(m Map, series *atomic.Uint64) {
+				for i := uint64(0); i < 24; i++ {
+					ts := clock.Minutes(40)
+					if i%2 == 0 {
+						ts = 10
+					}
+					m.Put(sharedPrefix|i, ts, series, nil, false)
+				}
+				series.Sub(uint64(m.Cleanup(10, nil)))
+			}
+			keys := make([]uint64, 32)
+			for i := range keys {
+				keys[i] = sharedPrefix | uint64(i)
+			}
+			runEquivalent(t, 16, 100, setup, keys, 50, true)
+			runEquivalent(t, 16, 100, setup, keys, 35, false)
+		})
+
+		t.Run("panics on invalid value", func(t *testing.T) {
+			m := newMap.New(8)
+			require.PanicsWithValue(t, "value is too large", func() {
+				m.PutBatch([]uint64{1}, 0xfe, nil, nil, true, nil, nil)
+			})
+		})
+	})
+}
+
 func TestMapCleanup(t *testing.T) {
 	forEachImplementation(t, func(t *testing.T, newMap Factory) {
 		t.Run("empty map", func(t *testing.T) {
