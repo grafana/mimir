@@ -340,6 +340,12 @@ You can find the definition of the protobuf message in [metrics.proto](https://g
 
 Requires [authentication](#authentication).
 
+{{% admonition type="note" %}}
+Mimir also has an experimental OTLP gRPC endpoint for metrics, `/opentelemetry.proto.collector.metrics.v1.MetricsService/Export`.
+It's served on the main gRPC server and disabled by default. To enable it, set `-distributor.otlp-grpc-endpoint-enabled=true`.
+Request size is limited by `-distributor.max-otlp-request-size`, and the message is also bounded by `-server.grpc-max-recv-msg-size-bytes`.
+{{% /admonition %}}
+
 ### Influx
 
 ```

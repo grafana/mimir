@@ -140,8 +140,9 @@ var _ Error = tooManyClustersError{}
 // validationError is an error, used to represent all validation errors from the validation package.
 type validationError struct {
 	error
-	rejectedSamples int64
-	soft            bool
+	// rejectedDataPoints is the number of source (OTLP) data points rejected by distributor-level validation.
+	rejectedDataPoints int64
+	soft               bool
 }
 
 // newValidationError wraps the given error into a validationError error.
@@ -149,11 +150,11 @@ func newValidationError(err error) validationError {
 	return validationError{error: err}
 }
 
-// newSoftValidationError wraps the given error as a partial rejection: Some samples
+// newSoftValidationError wraps the given error as a partial rejection: Some data points
 // were rejected by distributor-level validation while the rest of the request was
 // successfully pushed.
-func newSoftValidationError(err error, rejectedSamples int64) validationError {
-	return validationError{error: err, rejectedSamples: rejectedSamples, soft: true}
+func newSoftValidationError(err error, rejectedDataPoints int64) validationError {
+	return validationError{error: err, rejectedDataPoints: rejectedDataPoints, soft: true}
 }
 
 func (e validationError) Cause() mimirpb.ErrorCause {
@@ -195,22 +196,22 @@ func (e reactiveLimiterExceededError) IsSoft() bool {
 
 var _ Error = reactiveLimiterExceededError{}
 
-func newActiveSeriesLimitedError(totalSeriesInThisRequest, rejectedSeriesFromThisRequest, httpStatusCode int, rejectedSamples int64) activeSeriesLimitedError {
+func newActiveSeriesLimitedError(totalSeriesInThisRequest, rejectedSeriesFromThisRequest, httpStatusCode int, rejectedDataPoints int64) activeSeriesLimitedError {
 	return activeSeriesLimitedError{
 		totalSeriesInThisRequest:      totalSeriesInThisRequest,
 		rejectedSeriesFromThisRequest: rejectedSeriesFromThisRequest,
 		httpStatusCode:                httpStatusCode,
-		rejectedSamples:               rejectedSamples,
+		rejectedDataPoints:            rejectedDataPoints,
 	}
 }
 
-func newActiveSeriesLimitedInReadCompartmentsError(totalSeriesInThisRequest, rejectedSeriesFromThisRequest, httpStatusCode int, rejectedSamples int64) activeSeriesLimitedError {
+func newActiveSeriesLimitedInReadCompartmentsError(totalSeriesInThisRequest, rejectedSeriesFromThisRequest, httpStatusCode int, rejectedDataPoints int64) activeSeriesLimitedError {
 	return activeSeriesLimitedError{
 		totalSeriesInThisRequest:      totalSeriesInThisRequest,
 		rejectedSeriesFromThisRequest: rejectedSeriesFromThisRequest,
 		inReadCompartments:            true,
 		httpStatusCode:                httpStatusCode,
-		rejectedSamples:               rejectedSamples,
+		rejectedDataPoints:            rejectedDataPoints,
 	}
 }
 
@@ -219,7 +220,8 @@ type activeSeriesLimitedError struct {
 	rejectedSeriesFromThisRequest int
 	inReadCompartments            bool
 	httpStatusCode                int
-	rejectedSamples               int64
+	// rejectedDataPoints is the number of source (OTLP) data points of the rejected series.
+	rejectedDataPoints int64
 }
 
 func (e activeSeriesLimitedError) Error() string {
@@ -334,10 +336,15 @@ var _ Error = requestRateLimitedError{}
 
 // ingesterPushError is an error used to represent a failed attempt to push to the ingester.
 type ingesterPushError struct {
-	message         string
-	cause           mimirpb.ErrorCause
-	soft            bool
+	message string
+	cause   mimirpb.ErrorCause
+	soft    bool
+	// rejectedSamples is the number of samples and histograms the ingester rejected. These are Prometheus samples,
+	// which don't map one to one to source data points.
 	rejectedSamples int64
+	// rejectedDataPoints is the number of source (OTLP) data points rejected by the distributor in addition to
+	// the ingester's rejectedSamples.
+	rejectedDataPoints int64
 }
 
 // newIngesterPushError creates an ingesterPushError error representing the given status object.
