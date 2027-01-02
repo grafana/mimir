@@ -20,6 +20,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/timestamp"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -237,7 +238,7 @@ func TestDistributor_QueryStream_ShouldReturnErrorIfMaxChunksPerQueryLimitIsReac
 
 					// Since the number of series (and thus chunks) is equal to the limit (but doesn't
 					// exceed it), we expect a query running on all series to succeed.
-					queryRes, err := ds[0].QueryStream(queryCtx, queryMetrics, math.MinInt32, math.MaxInt32, allSeriesMatchers...)
+					queryRes, err := ds[0].QueryStream(queryCtx, queryMetrics, math.MinInt32, math.MaxInt32, nil, allSeriesMatchers...)
 					require.NoError(t, err)
 
 					require.Len(t, queryRes.StreamingSeries, initialSeries)
@@ -265,7 +266,7 @@ func TestDistributor_QueryStream_ShouldReturnErrorIfMaxChunksPerQueryLimitIsReac
 
 					// Since the number of series (and thus chunks) is exceeding to the limit, we expect
 					// a query running on all series to fail.
-					_, err = ds[0].QueryStream(queryCtx, queryMetrics, math.MinInt32, math.MaxInt32, allSeriesMatchers...)
+					_, err = ds[0].QueryStream(queryCtx, queryMetrics, math.MinInt32, math.MaxInt32, nil, allSeriesMatchers...)
 					require.Error(t, err)
 					require.ErrorContains(t, err, testCase.expectedError)
 
@@ -319,7 +320,7 @@ func TestDistributor_QueryStream_ShouldReturnErrorIfMaxSeriesPerQueryLimitIsReac
 			// exceed it), we expect a query running on all series to succeed.
 			queryCtx := limiter.AddQueryLimiterToContext(userCtx, limiter.NewQueryLimiter(maxSeriesLimit, 0, 0, 0, stats.NewQueryMetrics(prometheus.NewPedanticRegistry())))
 			queryCtx = limiter.ContextWithNewUnlimitedMemoryConsumptionTracker(queryCtx)
-			queryRes, err := ds[0].QueryStream(queryCtx, queryMetrics, math.MinInt32, math.MaxInt32, allSeriesMatchers...)
+			queryRes, err := ds[0].QueryStream(queryCtx, queryMetrics, math.MinInt32, math.MaxInt32, nil, allSeriesMatchers...)
 			require.NoError(t, err)
 
 			assert.Len(t, queryRes.StreamingSeries, initialSeries)
@@ -342,7 +343,7 @@ func TestDistributor_QueryStream_ShouldReturnErrorIfMaxSeriesPerQueryLimitIsReac
 
 			// Since the number of series is exceeding the limit, we expect
 			// a query running on all series to fail.
-			_, err = ds[0].QueryStream(queryCtx, queryMetrics, math.MinInt32, math.MaxInt32, allSeriesMatchers...)
+			_, err = ds[0].QueryStream(queryCtx, queryMetrics, math.MinInt32, math.MaxInt32, nil, allSeriesMatchers...)
 			require.Error(t, err)
 			assert.ErrorContains(t, err, "the query exceeded the maximum number of series")
 
@@ -384,7 +385,7 @@ func TestDistributor_QueryStream_ShouldReturnErrorIfMaxChunkBytesPerQueryLimitIs
 	assert.Nil(t, err)
 
 	queryMetrics := stats.NewQueryMetrics(reg[0])
-	chunkSizeResponse, err := ds[0].QueryStream(ctx, queryMetrics, math.MinInt32, math.MaxInt32, allSeriesMatchers...)
+	chunkSizeResponse, err := ds[0].QueryStream(ctx, queryMetrics, math.MinInt32, math.MaxInt32, nil, allSeriesMatchers...)
 	require.NoError(t, err)
 
 	_, responseChunkSize, err := countStreamingChunksAndBytes(chunkSizeResponse)
@@ -404,7 +405,7 @@ func TestDistributor_QueryStream_ShouldReturnErrorIfMaxChunkBytesPerQueryLimitIs
 
 	// Since the number of chunk bytes is equal to the limit (but doesn't
 	// exceed it), we expect a query running on all series to succeed.
-	queryRes, err := ds[0].QueryStream(ctx, queryMetrics, math.MinInt32, math.MaxInt32, allSeriesMatchers...)
+	queryRes, err := ds[0].QueryStream(ctx, queryMetrics, math.MinInt32, math.MaxInt32, nil, allSeriesMatchers...)
 	require.NoError(t, err)
 	assert.Len(t, queryRes.StreamingSeries, seriesToAdd)
 
@@ -418,7 +419,7 @@ func TestDistributor_QueryStream_ShouldReturnErrorIfMaxChunkBytesPerQueryLimitIs
 	// Since the aggregated chunk size is exceeding the limit, we expect
 	// a query running on all series to fail but only when the chunks are
 	// actually consumed from the stream.
-	finalResp, err := ds[0].QueryStream(ctx, queryMetrics, math.MinInt32, math.MaxInt32, allSeriesMatchers...)
+	finalResp, err := ds[0].QueryStream(ctx, queryMetrics, math.MinInt32, math.MaxInt32, nil, allSeriesMatchers...)
 	require.NoError(t, err)
 
 	_, _, err = countStreamingChunksAndBytes(finalResp)
@@ -491,7 +492,7 @@ func TestDistributor_QueryStream_ShouldSuccessfullyRunOnSlowIngesterWithStreamin
 				t.Run(fmt.Sprintf("Query #%d", i), func(t *testing.T) {
 					t.Parallel()
 
-					res, err := distributors[0].QueryStream(ctx, queryMetrics, math.MinInt32, math.MaxInt32, matchers)
+					res, err := distributors[0].QueryStream(ctx, queryMetrics, math.MinInt32, math.MaxInt32, nil, matchers)
 					require.NoError(t, err)
 					require.Equal(t, numSeries, len(res.StreamingSeries))
 
@@ -507,6 +508,65 @@ func TestDistributor_QueryStream_ShouldSuccessfullyRunOnSlowIngesterWithStreamin
 		})
 	}
 
+}
+
+func TestDistributor_QueryStream_Limit(t *testing.T) {
+	const (
+		numIngesters = 3
+		totalSeries  = 60
+		limit        = 2
+	)
+
+	ctx := user.InjectOrgID(t.Context(), "user")
+	ctx = limiter.ContextWithNewUnlimitedMemoryConsumptionTracker(ctx)
+
+	// Use replication factor 1 so every ingester owns a disjoint shard and all are queried.
+	ds, ingesters, reg, _ := prepare(t, prepConfig{
+		numIngesters:      numIngesters,
+		happyIngesters:    numIngesters,
+		numDistributors:   1,
+		replicationFactor: 1,
+		limits:            prepareDefaultLimits(),
+	})
+	metrics := limiter.NewSeriesDeduplicatorMetrics(reg[0])
+	ctx = limiter.ContextWithNewSeriesLabelsDeduplicator(ctx, metrics)
+
+	writeReq := makeWriteRequest(0, totalSeries, 0, false, false, "foo")
+	_, err := ds[0].Push(ctx, writeReq)
+	require.NoError(t, err)
+
+	// Verify the precondition that multiple ingesters each own more series than the limit,
+	// so the test proves the limit is applied per ingester without truncating the merged union.
+	expectedMergedSeries := 0
+	ingestersAboveLimit := 0
+	for _, ing := range ingesters {
+		owned := len(ing.series())
+		if owned > limit {
+			ingestersAboveLimit++
+		}
+		expectedMergedSeries += min(owned, limit)
+	}
+	require.GreaterOrEqual(t, ingestersAboveLimit, 2, "precondition: at least two ingesters must own more than limit series")
+	require.Greater(t, expectedMergedSeries, limit)
+
+	queryMetrics := stats.NewQueryMetrics(reg[0])
+	hints := &storage.SelectHints{Start: math.MinInt32, End: math.MaxInt32, Limit: limit}
+	matcher := labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "foo")
+
+	resp, err := ds[0].QueryStream(ctx, queryMetrics, math.MinInt32, math.MaxInt32, hints, matcher)
+	require.NoError(t, err)
+	assert.Len(t, resp.StreamingSeries, expectedMergedSeries, "merged stream must preserve the union of per-ingester capped results")
+
+	// Every queried ingester must receive the undivided limit.
+	for _, ing := range ingesters {
+		ing.Lock()
+		calls := ing.calls["QueryStream"]
+		ing.Unlock()
+		require.Len(t, calls, 1)
+		req, ok := calls[0][1].(*ingester_client.QueryRequest)
+		require.True(t, ok)
+		assert.Equal(t, int64(limit), req.Limit)
+	}
 }
 
 func TestMergeExemplars(t *testing.T) {

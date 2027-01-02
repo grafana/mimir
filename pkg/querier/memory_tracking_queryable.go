@@ -5,6 +5,7 @@ package querier
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
@@ -41,9 +42,18 @@ func (q *MemoryTrackingQueryable) Querier(mint, maxt int64) (storage.Querier, er
 	return &memoryTrackingQuerier{inner: querier, metrics: q.metrics}, nil
 }
 
+type trackedSelectLabels struct {
+	deduplicator limiter.SeriesLabelsDeduplicator
+	tracker      *limiter.MemoryConsumptionTracker
+}
+
 type memoryTrackingQuerier struct {
 	inner   storage.Querier
 	metrics *limiter.SeriesDeduplicatorMetrics
+
+	mtx           sync.Mutex
+	closed        bool
+	trackedSelect []trackedSelectLabels
 }
 
 func (q *memoryTrackingQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
@@ -52,9 +62,22 @@ func (q *memoryTrackingQuerier) Select(ctx context.Context, sortSeries bool, hin
 		return storage.ErrSeriesSet(err)
 	}
 
-	ctx = limiter.ContextWithNewSeriesLabelsDeduplicator(ctx, q.metrics)
+	deduplicator := limiter.NewSeriesLabelsDeduplicator(q.metrics)
+	q.mtx.Lock()
+	if q.closed {
+		// Querier was already closed before this Select started; prevent tracking new label bytes.
+		deduplicator.Release(memoryTracker)
+	} else {
+		q.trackedSelect = append(q.trackedSelect, trackedSelectLabels{
+			deduplicator: deduplicator,
+			tracker:      memoryTracker,
+		})
+	}
+	q.mtx.Unlock()
 
-	return series.NewMemoryTrackingSeriesSet(q.inner.Select(ctx, sortSeries, hints, matchers...), memoryTracker)
+	ctx = limiter.ContextWithSeriesLabelsDeduplicator(ctx, deduplicator)
+
+	return series.NewMemoryTrackingSeriesSetWithDeduplicator(q.inner.Select(ctx, sortSeries, hints, matchers...), memoryTracker, deduplicator)
 }
 
 func (q *memoryTrackingQuerier) LabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
@@ -97,5 +120,17 @@ func (q *memoryTrackingQuerier) FetchMetricMetadata(ctx context.Context, names [
 }
 
 func (q *memoryTrackingQuerier) Close() error {
-	return q.inner.Close()
+	err := q.inner.Close()
+
+	q.mtx.Lock()
+	q.closed = true
+	tracked := q.trackedSelect
+	q.trackedSelect = nil
+	q.mtx.Unlock()
+
+	for _, t := range tracked {
+		t.deduplicator.Release(t.tracker)
+	}
+
+	return err
 }

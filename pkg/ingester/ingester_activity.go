@@ -342,6 +342,11 @@ func queryRequestToString(sb *bytes.Buffer, req *client.QueryRequest) {
 	b = b[:0]
 	sb.WriteString("StreamingChunksBatchSize:")
 	sb.Write(strconv.AppendUint(b, req.StreamingChunksBatchSize, 10))
+	sb.WriteString(",")
+
+	b = b[:0]
+	sb.WriteString("Limit:")
+	sb.Write(strconv.AppendInt(b, req.Limit, 10))
 	sb.WriteString(",}")
 }
 

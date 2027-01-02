@@ -336,12 +336,16 @@ func (mq *multiQuerier) getQueriers(ctx context.Context, minT, maxT int64) (cont
 		return nil, nil, 0, 0, err
 	}
 
+	queryMetrics := mq.queryMetrics
+	if limiter.RejectionMetricsSuppressed(ctx) {
+		queryMetrics = nil
+	}
 	ctx = limiter.AddQueryLimiterToContext(ctx, limiter.NewQueryLimiter(
 		mq.limits.MaxFetchedSeriesPerQuery(tenantID),
 		mq.limits.MaxFetchedChunkBytesPerQuery(tenantID),
 		mq.limits.MaxChunksPerQuery(tenantID),
 		mq.limits.MaxEstimatedChunksPerQuery(tenantID),
-		mq.queryMetrics,
+		queryMetrics,
 	))
 
 	minT, maxT, err = validateQueryTimeRange(tenantID, minT, maxT, now.UnixMilli(), mq.limits, spanlogger.FromContext(ctx, mq.logger))

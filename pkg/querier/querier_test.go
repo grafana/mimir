@@ -17,6 +17,7 @@ import (
 	"github.com/grafana/dskit/user"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
+	clienttestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -1467,7 +1468,7 @@ func (m *errDistributor) LabelNamesAndValues(_ context.Context, _ []*labels.Matc
 
 var errDistributorError = fmt.Errorf("errDistributorError")
 
-func (m *errDistributor) QueryStream(context.Context, *stats.QueryMetrics, model.Time, model.Time, ...*labels.Matcher) (client.CombinedQueryStreamResponse, error) {
+func (m *errDistributor) QueryStream(context.Context, *stats.QueryMetrics, model.Time, model.Time, *storage.SelectHints, ...*labels.Matcher) (client.CombinedQueryStreamResponse, error) {
 	return client.CombinedQueryStreamResponse{}, errDistributorError
 }
 func (m *errDistributor) QueryExemplars(context.Context, model.Time, model.Time, ...[]*labels.Matcher) (*client.ExemplarQueryResponse, error) {
@@ -2132,4 +2133,54 @@ func TestConfig_QueryCostTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMultiQuerier_Select_SuppressedRejectionMetrics(t *testing.T) {
+	var limitsCfg validation.Limits
+	flagext.DefaultValues(&limitsCfg)
+	limitsCfg.MaxFetchedSeriesPerQuery = 1
+	limits := validation.NewOverrides(limitsCfg, nil)
+
+	reg := prometheus.NewPedanticRegistry()
+	queryMetrics := stats.NewQueryMetrics(reg)
+
+	// Fake distributor queryable that registers 2 distinct series with the per-Select QueryLimiter
+	// so MaxFetchedSeriesPerQuery=1 is triggered on every Select call.
+	distQueryable := storage.QueryableFunc(func(_, _ int64) (storage.Querier, error) {
+		return &deduplicatingSelectQuerier{
+			selectFn: func(ctx context.Context) storage.SeriesSet {
+				ql := limiter.QueryLimiterFromContextWithFallback(ctx)
+				if err := ql.AddSeries(labels.FromStrings("__name__", "m", "id", "1")); err != nil {
+					return storage.ErrSeriesSet(err)
+				}
+				if err := ql.AddSeries(labels.FromStrings("__name__", "m", "id", "2")); err != nil {
+					return storage.ErrSeriesSet(err)
+				}
+				return storage.EmptySeriesSet()
+			},
+		}, nil
+	})
+
+	var cfg Config
+	flagext.DefaultValues(&cfg)
+	mq := newMultiQueryable(cfg, distQueryable, nil, limits, queryMetrics, log.NewNopLogger())
+
+	q, err := mq.Querier(time.Now().Add(-time.Minute).UnixMilli(), time.Now().UnixMilli())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, q.Close()) }()
+
+	// Speculative Select with suppressed rejection metrics enforces the limit without incrementing
+	// cortex_querier_queries_rejected_total.
+	specCtx := limiter.ContextWithSuppressedRejectionMetrics(user.InjectOrgID(t.Context(), "tenant-1"))
+	ss := q.Select(specCtx, true, nil)
+	require.False(t, ss.Next())
+	require.True(t, validation.IsLimitError(ss.Err()))
+	assert.Equal(t, float64(0), clienttestutil.ToFloat64(queryMetrics.QueriesRejectedTotal.WithLabelValues(stats.RejectReasonMaxSeries)))
+
+	// Normal Select without suppression enforces the same limit and records the rejection once.
+	normalCtx := user.InjectOrgID(t.Context(), "tenant-1")
+	ss = q.Select(normalCtx, true, nil)
+	require.False(t, ss.Next())
+	require.True(t, validation.IsLimitError(ss.Err()))
+	assert.Equal(t, float64(1), clienttestutil.ToFloat64(queryMetrics.QueriesRejectedTotal.WithLabelValues(stats.RejectReasonMaxSeries)))
 }
