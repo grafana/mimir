@@ -143,6 +143,8 @@ components (both write and read compartments) across availability zones.
 - [Add write compartments](./add-write-compartments.md) — the procedure to increase the number of
   write compartments while the cell serves traffic.
 - [Read compartments](./read-compartments.md) — the read-compartment design.
+- [Add read compartments](./add-read-compartments.md) — the procedure to increase the number of
+  read compartments while the cell serves traffic.
 - [Ruler](./ruler.md) — how global rulers evaluate rules and write generated series with compartments.
 - [Naming conventions](./naming.md) — the names used for compartments and their per-compartment
   resources.

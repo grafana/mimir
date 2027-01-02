@@ -44,6 +44,7 @@ The number of read compartments can increase while the cell runs. See
 
 The number of read compartments can only increase. Data that is already stored does not move: each read
 compartment keeps its data until the data reaches the end of its retention period.
+For the procedure, see [Add read compartments](./add-read-compartments.md).
 
 A list of **compartment epochs** in the runtime configuration defines the number of read compartments
 over time. The first compartment epoch has no start time. Each other compartment epoch starts at a full
