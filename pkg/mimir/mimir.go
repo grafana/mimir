@@ -299,6 +299,24 @@ func (c *Config) Validate(log log.Logger) error {
 		return errors.Wrap(err, "invalid compartments config")
 	}
 	if c.Compartments.Enabled {
+		// The querier needs the blocks bucket name to contain the read-compartment-id placeholder, while the
+		// components that serve a single compartment need an explicit bucket name. They can't share a process,
+		// which also rules out -target=all.
+		if c.isQuerierEnabled() {
+			for _, component := range []struct {
+				name    string
+				enabled bool
+			}{
+				{StoreGateway, c.isStoreGatewayEnabled()},
+				{Compactor, c.isCompactorEnabled()},
+				{Ingester, c.isIngesterEnabled()},
+				{BlockBuilder, c.isModuleExplicitlyTargeted(BlockBuilder)},
+			} {
+				if component.enabled {
+					return fmt.Errorf("when compartments are enabled, the querier and the %s can't run in the same process", component.name)
+				}
+			}
+		}
 		if !c.IngestStorage.Enabled {
 			return errors.New("compartments require ingest storage to be enabled")
 		}

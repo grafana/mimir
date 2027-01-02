@@ -774,6 +774,24 @@ func TestConfigValidation(t *testing.T) {
 			expectAnyError: true,
 		},
 		{
+			name: "should fail if compartments are enabled and the querier runs together with the store-gateway",
+			getTestConfig: func() *Config {
+				cfg := validCompartmentsConfig()
+				cfg.Target = flagext.StringSliceCSV{Querier, StoreGateway}
+				return cfg
+			},
+			expectAnyError: true,
+		},
+		{
+			name: "should fail if compartments are enabled and the components of -target=all are targeted one by one",
+			getTestConfig: func() *Config {
+				cfg := validCompartmentsConfig()
+				cfg.Target = flagext.StringSliceCSV{QueryFrontend, QueryScheduler, Querier, Ingester, Distributor, StoreGateway, Ruler, Compactor}
+				return cfg
+			},
+			expectAnyError: true,
+		},
+		{
 			name: "should pass with a valid compartments configuration",
 			getTestConfig: func() *Config {
 				return validCompartmentsConfig()
@@ -803,6 +821,7 @@ func TestConfigValidation(t *testing.T) {
 			name: "should fail if the ingester is enabled with more than one write compartment but the Kafka address is not parameterised by write compartment",
 			getTestConfig: func() *Config {
 				cfg := validCompartmentsConfig()
+				cfg.Target = flagext.StringSliceCSV{Ingester}
 				cfg.IngestStorage.KafkaConfig.Address = flagext.StringSliceCSV{"localhost:9092"}
 				return cfg
 			},
@@ -812,6 +831,7 @@ func TestConfigValidation(t *testing.T) {
 			name: "should fail if the ingester is enabled with more than one write compartment but only some of the Kafka addresses are parameterised by write compartment",
 			getTestConfig: func() *Config {
 				cfg := validCompartmentsConfig()
+				cfg.Target = flagext.StringSliceCSV{Ingester}
 				cfg.IngestStorage.KafkaConfig.Address = flagext.StringSliceCSV{"kafka-wc-<write-compartment-id>:9092", "localhost:9092"}
 				return cfg
 			},
@@ -1080,6 +1100,9 @@ func validCompartmentsRulerBucketConfig(rulerBucketName string, bucketNameMappin
 
 func validCompartmentsConfig() *Config {
 	cfg := newDefaultConfig()
+	// Compartments don't support running the querier together with the ingester (or -target=all). Target the
+	// components that gate the compartments checks (Kafka topic and address, blocks bucket) so they stay exercised.
+	cfg.Target = flagext.StringSliceCSV{QueryFrontend, Querier, Distributor}
 	cfg.IngestStorage.Enabled = true
 	cfg.IngestStorage.KafkaConfig.Address = flagext.StringSliceCSV{"kafka-wc-<write-compartment-id>:9092"}
 	cfg.IngestStorage.KafkaConfig.Topic = "mimir-ingest-rc-<read-compartment-id>"
