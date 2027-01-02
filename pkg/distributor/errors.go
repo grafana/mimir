@@ -167,8 +167,19 @@ func (t *bodyReadTracker) readErr() error {
 	return nil
 }
 
+// restore puts the original body back on r, undoing trackRequestBody. It is
+// a no-op on a nil tracker (an already-buffered body that was not tracked).
+// Handlers defer it so the wrapper is scoped to parsing and callers reusing
+// the request after ServeHTTP returns observe the original body.
+func (t *bodyReadTracker) restore(r *http.Request) {
+	if t != nil {
+		r.Body = t.body
+	}
+}
+
 // trackRequestBody replaces r.Body with a bodyReadTracker and returns it, so
-// the handler can pass it to wrapParserError once the parser has run.
+// the handler can pass it to wrapParserError once the parser has run. The
+// handler must defer tracker.restore(r) to scope the wrapper to parsing.
 //
 // An already-buffered body is left untouched and nil is returned: if r.Body
 // implements BytesBuffer() *bytes.Buffer returning non-nil (as supplied by

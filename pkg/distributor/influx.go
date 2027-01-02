@@ -68,6 +68,7 @@ func InfluxHandler(
 		}
 
 		bodyTracker := trackRequestBody(r)
+		defer bodyTracker.restore(r)
 
 		tenantID, err := tenant.TenantID(ctx)
 		if err != nil {

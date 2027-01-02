@@ -638,6 +638,40 @@ func TestOTLPHandler_MalformedZstdWithTrailingBytesStatus(t *testing.T) {
 	}
 }
 
+// TestOTLPHandler_ZstdDisconnectReturns499 is a regression test for a zstd
+// OTLP disconnect before any body bytes arrive: the zstd decoder treats
+// io.ErrUnexpectedEOF on the first frame byte as clean EOF and an empty
+// protobuf message is valid, so decoding "succeeds" even though the body
+// read failed. The recorded read failure must still be classified (499
+// with a canceled request context), not answered 200.
+func TestOTLPHandler_ZstdDisconnectReturns499(t *testing.T) {
+	handler := OTLPHandler(100000, nil, nil, false, otlpLimitsMock{}, nil, nil, RetryConfig{}, nil, readBodyPushFunc(t), nil, nil, log.NewNopLogger())
+
+	req := newBodyReadRequest(t, errReader{err: io.ErrUnexpectedEOF}, pbContentType)
+	req.Header.Set("Content-Encoding", "zstd")
+	req.ContentLength = 100
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req.WithContext(canceledContext(req.Context())))
+
+	assert.Equal(t, statusClientClosedRequest, resp.Code)
+}
+
+// TestHandlers_RestoreOriginalBody checks that the bodyReadTracker wrapper
+// is scoped to parsing: after ServeHTTP returns, r.Body is the original
+// body again, so callers that reuse the request (e.g. benchmarks resetting
+// a reusable reader) do not observe the tracker.
+func TestHandlers_RestoreOriginalBody(t *testing.T) {
+	for _, h := range bodyReadHandlerCases(t, log.NewNopLogger()) {
+		t.Run(h.name, func(t *testing.T) {
+			body := io.NopCloser(bytes.NewReader(h.malformed))
+			req := newBodyReadRequest(t, body, h.contentType)
+			resp := httptest.NewRecorder()
+			h.handler.ServeHTTP(resp, req)
+			assert.Equal(t, body, req.Body, "original request body must be restored after ServeHTTP")
+		})
+	}
+}
+
 // TestHandler_HTTP2StreamResetReturns499 is a regression test for an HTTP/2
 // client stream reset mid-body: the reset cancels the request context, but
 // the body reader returns an http2.StreamError, whose type cannot be

@@ -112,6 +112,7 @@ func OTLPHandler(
 		}
 
 		bodyTracker := trackRequestBody(r)
+		defer bodyTracker.restore(r)
 
 		otlpConverter := newOTLPMimirConverter(otlpappender.NewCombinedAppender())
 
@@ -387,6 +388,18 @@ func newOTLPParser(
 		otlpReq, uncompressedBodySize, err := decoderFunc(r.Body)
 		if err != nil {
 			return 0, err
+		}
+
+		// A decoder can report success despite a body-read failure: the zstd
+		// decoder treats io.ErrUnexpectedEOF on the first frame byte as clean
+		// EOF, and an empty protobuf message is valid, so a client that
+		// disconnects before sending any body bytes would otherwise get a
+		// 200. Surface the recorded read failure for classification before
+		// running OTLP middleware or conversion.
+		if tracker, ok := r.Body.(*bodyReadTracker); ok {
+			if readErr := tracker.readErr(); readErr != nil {
+				return 0, errors.Wrap(readErr, "read request body")
+			}
 		}
 
 		level.Debug(spanLogger).Log("msg", "decoding complete, starting conversion")

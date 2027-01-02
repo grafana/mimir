@@ -140,6 +140,7 @@ func handler(
 		}
 
 		bodyTracker := trackRequestBody(r)
+		defer bodyTracker.restore(r)
 
 		isRW2, err := isRemoteWrite2(r)
 		if err != nil {
