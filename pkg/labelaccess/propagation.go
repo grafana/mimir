@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/base32"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/http"
@@ -54,11 +55,32 @@ func (l LabelPolicySet) Hash() string {
 	}
 	h := sha1.New() // #nosec G401 -- nosemgrep: use-of-sha1 SHA1 is used for non-cryptographic hashing
 	sort.Strings(tenants)
+	// Length-prefix every element written to the hash so that structurally
+	// different policy sets cannot hash to the same value. Writing the raw
+	// strings back to back lets, for example, two single-matcher policies
+	// (team="a" OR env="prod") collide with one two-matcher policy
+	// (team="a" AND env="prod"), because both feed identical bytes to the
+	// hash. The hash is used as part of the query-frontend results-cache
+	// key, so a collision would let one label policy read another policy's
+	// cached results.
+	var buf [8]byte
+	writeField := func(b []byte) {
+		binary.BigEndian.PutUint64(buf[:], uint64(len(b)))
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write(b)
+	}
+	writeCount := func(n int) {
+		binary.BigEndian.PutUint64(buf[:], uint64(n))
+		_, _ = h.Write(buf[:])
+	}
 	for _, t := range tenants {
-		_, _ = h.Write([]byte(t))
-		for _, p := range l[t] {
+		writeField([]byte(t))
+		policies := l[t]
+		writeCount(len(policies))
+		for _, p := range policies {
+			writeCount(len(p.Selector))
 			for i := range p.Selector {
-				_, _ = h.Write([]byte(p.Selector[i].String()))
+				writeField([]byte(p.Selector[i].String()))
 			}
 		}
 	}
