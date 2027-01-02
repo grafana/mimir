@@ -583,6 +583,17 @@ func (e *EncodedOperatorEvaluationStats) Decode(ctx context.Context, memoryConsu
 	return decoded, nil
 }
 
+// Int64SlicesSize returns the size in bytes of the []int64 slices that this instance holds.
+// Decode adds the same size to the memory consumption estimate.
+func (e *EncodedOperatorEvaluationStats) Int64SlicesSize() uint64 {
+	size := e.AllSeries.int64SlicesSize()
+	for _, subset := range e.Subsets {
+		size += subset.int64SlicesSize()
+	}
+
+	return size
+}
+
 func (s *OperatorEvaluationStats) Close() {
 	s.allSeries.Close()
 
@@ -929,6 +940,15 @@ func (e *EncodedSubsetStats) decode(timeRange QueryTimeRange, memoryConsumptionT
 		stepCount:                   timeRange.StepCount,
 		memoryConsumptionTracker:    memoryConsumptionTracker,
 	}, nil
+}
+
+func (e *EncodedSubsetStats) int64SlicesSize() uint64 {
+	count := cap(e.SamplesProcessedPerStep) + cap(e.SamplesReadIfSubsequentStep) + cap(e.SamplesReadIfFirstStep)
+	for _, node := range e.SamplesPerNode {
+		count += cap(node.SamplesProcessedPerStep) + cap(node.SamplesReadIfSubsequentStep) + cap(node.SamplesReadIfFirstStep)
+	}
+
+	return uint64(count) * Int64Size
 }
 
 func (s *subsetStats) Close() {

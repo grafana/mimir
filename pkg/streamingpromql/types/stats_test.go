@@ -1933,7 +1933,7 @@ func TestOperatorEvaluationStats_EncodingAndDecoding(t *testing.T) {
 			require.Equal(t, original, decoded)
 			require.Equal(t, stats, decoded.queryStats)
 
-			require.Greater(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), memoryConsumptionBeforeDecoding, "decoding a stats instance should increase the memory consumption estimate")
+			require.Equal(t, encoded.Int64SlicesSize(), memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes()-memoryConsumptionBeforeDecoding, "decoding a stats instance should increase the memory consumption estimate by the size of its []int64 slices")
 
 			decoded.Close()
 			original.Close()
