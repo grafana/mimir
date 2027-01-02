@@ -8771,6 +8771,17 @@
         },
         {
           "kind": "field",
+          "name": "retry_target_header_enabled",
+          "required": false,
+          "desc": "Include the X-Mimir-Retry-Target and X-Mimir-Rejected-Query-ID headers on HTTP 429 responses when the tenant's query-scheduler queue is full. A gateway can use them to retry the query in a different zone.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "query-frontend.retry-target-header.enabled",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "scheduler_address",
           "required": false,
           "desc": "Address of the query-scheduler component, in host:port format. The host should resolve to all query-scheduler instances. This option should be set only when query-scheduler component is in use and -query-scheduler.service-discovery-mode is set to 'dns'.",

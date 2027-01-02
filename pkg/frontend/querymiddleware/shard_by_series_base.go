@@ -205,7 +205,7 @@ func (s *shardBySeriesBase) processShardedRequests(ctx context.Context, reqs []*
 				// A 429 with no Content-Type means that the query-scheduler queue is full.
 				// Codec.DecodeMetricsQueryResponse uses the same rule.
 				if resp.StatusCode == http.StatusTooManyRequests && resp.Header.Get("Content-Type") == "" {
-					apiErr = apiErr.WithRetryAfterFromConfig()
+					apiErr = apiErr.WithRetryAfterFromConfig().WithRetryTarget(apierror.RetryTargetZone)
 				}
 				return apiErr
 			}

@@ -107,7 +107,8 @@ type APIError struct {
 	Type    Type
 	Message string
 
-	retry RetryHint
+	retry  RetryHint
+	target RetryTarget
 }
 
 // RetryHint tells the query-frontend which Retry-After value to send with an error.
@@ -123,6 +124,15 @@ type RetryAfterWait struct{ Wait time.Duration }
 
 func (RetryAfterFromConfig) isRetryHint() {}
 func (RetryAfterWait) isRetryHint()       {}
+
+// RetryTarget tells a gateway where a retry of the request is acceptable.
+// It is separate from RetryHint, so an error can have a RetryTarget and no Retry-After value.
+// Like RetryHint, it does not cross a process boundary.
+type RetryTarget string
+
+// RetryTargetZone means that the query can be retried in a different zone.
+// A different pod in the same zone meets the same query-scheduler queues.
+const RetryTargetZone RetryTarget = "zone"
 
 func (e *APIError) Error() string {
 	return e.Message
@@ -219,6 +229,14 @@ func (e *APIError) WithRetryAfterFromConfig() *APIError {
 	return e.withRetry(RetryAfterFromConfig{})
 }
 
+// WithRetryTarget returns a copy of e, marked with the place where a retry is acceptable.
+// It keeps any RetryHint of e.
+func (e *APIError) WithRetryTarget(target RetryTarget) *APIError {
+	c := *e
+	c.target = target
+	return &c
+}
+
 func (e *APIError) withRetry(hint RetryHint) *APIError {
 	c := *e
 	c.retry = hint
@@ -233,6 +251,16 @@ func RetryHintFromError(err error) RetryHint {
 		return nil
 	}
 	return apiErr.retry
+}
+
+// RetryTargetFromError returns the RetryTarget that WithRetryTarget set on the APIError in err.
+// It returns an empty RetryTarget if err holds no APIError, or if the APIError has no RetryTarget.
+func RetryTargetFromError(err error) RetryTarget {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return ""
+	}
+	return apiErr.target
 }
 
 // IsAPIError returns true if the error provided is an apiError.
