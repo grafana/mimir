@@ -147,6 +147,7 @@ The following features are currently experimental:
   - Add variance to chunks end time to spread writing across time (`-blocks-storage.tsdb.head-chunks-end-time-variance`)
   - Snapshotting of in-memory TSDB data on disk when shutting down (`-blocks-storage.tsdb.memory-snapshot-on-shutdown`)
   - Per-tenant float chunk encoding selection (`-blocks-storage.tsdb.float-chunk-encoding`)
+  - Per-tenant V4 TSDB index writing (`-blocks-storage.tsdb.index-v4-enabled`). Disabled by default. Upgrade all block readers before enabling V4 writes or uploading V4 blocks. The ingester and block-builder read the setting when they open the tenant TSDB. The compactor reads it at the start of each tenant compaction pass, or for each job when using the compactor scheduler. Disabling V4 writes does not convert existing V4 blocks. The compactor symbol table size threshold applies only to V2 output blocks. V4 embeds symbol samples and the postings directory in the index, so no sparse index-header sidecar is needed. Store-gateways still keep a local index-header. V4 page bounds let store-gateways estimate postings reads before loading value pages and defer expensive matcher scans to series filtering.
   - Per-tenant histogram chunk encoding selection (`-blocks-storage.tsdb.histogram-chunk-encoding`)
   - Out-of-order samples ingestion (`-ingester.out-of-order-time-window`)
   - Shipper labeling out-of-order blocks before upload to cloud storage (`-ingester.out-of-order-blocks-external-label-enabled`)

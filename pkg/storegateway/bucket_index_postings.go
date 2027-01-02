@@ -26,39 +26,24 @@ import (
 	"github.com/grafana/mimir/pkg/storage/tsdb"
 )
 
-// rawPostingGroup keeps posting keys for single matcher. It is raw because there is no guarantee
-// that the keys in the group have a corresponding postings list in the index.
-// Logical result of the group is:
-// If isLazy == true: keys will be empty and lazyMatcher will be non-nil. Call toPostingGroup() to populate the keys.
-// If isSubtract == true: special All postings minus postings for keys labels.
-// If isSubtract == false: merge of postings for keys labels.
-// This computation happens in toPostingGroups.
+// rawPostingGroup describes a matcher before its postings offsets have been resolved.
+// Lazy groups enumerate values using the matcher. Other groups have exact candidate values.
 type rawPostingGroup struct {
 	isSubtract bool
 	labelName  string
-	keys       []labels.Label
+	values     []string
 
 	isLazy  bool
 	matcher *labels.Matcher
 	prefix  string
 }
 
-func newRawIntersectingPostingGroup(m *labels.Matcher, keys []labels.Label) rawPostingGroup {
-	return rawPostingGroup{
-		isSubtract: false,
-		labelName:  m.Name,
-		keys:       keys,
-		matcher:    m,
-	}
+func newRawIntersectingPostingGroup(m *labels.Matcher, values []string) rawPostingGroup {
+	return rawPostingGroup{labelName: m.Name, values: values, matcher: m}
 }
 
-func newRawSubtractingPostingGroup(m *labels.Matcher, keys []labels.Label) rawPostingGroup {
-	return rawPostingGroup{
-		isSubtract: true,
-		labelName:  m.Name,
-		keys:       keys,
-		matcher:    m,
-	}
+func newRawSubtractingPostingGroup(m *labels.Matcher, values []string) rawPostingGroup {
+	return rawPostingGroup{isSubtract: true, labelName: m.Name, values: values, matcher: m}
 }
 
 func newLazyIntersectingPostingGroup(m *labels.Matcher) rawPostingGroup {
@@ -81,89 +66,65 @@ func newLazySubtractingPostingGroup(m *labels.Matcher) rawPostingGroup {
 	}
 }
 
-// toPostingGroup returns a postingGroup which shares the underlying keys slice with g.
-// This means that after calling toPostingGroup g.keys will be modified.
+// toPostingGroup resolves the keys that exist in the index and their postings offsets.
 func (g rawPostingGroup) toPostingGroup(ctx context.Context, r indexheader.Reader) (postingGroup, error) {
+	group := postingGroup{isSubtract: g.isSubtract, matcher: g.matcher}
 	var (
-		keys      []labels.Label
-		offsets   []index.Range
-		totalSize int64
+		vals     []streamindex.PostingListOffset
+		resolved bool
+		err      error
 	)
 	if g.isLazy {
 		filter := g.matcher.Matches
 		if g.isSubtract {
 			filter = not(filter)
 		}
-		vals, err := r.LabelValuesOffsets(ctx, g.labelName, g.prefix, filter)
-		if err != nil {
-			return postingGroup{}, err
+		vals, err = r.LabelValuesOffsets(ctx, g.labelName, g.prefix, filter)
+		resolved = true
+	} else if batch, ok := r.(streamindex.PostingsBatchReader); ok && len(g.values) > 1 {
+		vals, resolved, err = batch.PostingsOffsetsForValues(ctx, g.labelName, g.values)
+	}
+	if err != nil {
+		return postingGroup{}, err
+	}
+	if resolved {
+		group.keys = make([]labels.Label, len(vals))
+		group.offsets = make([]index.Range, len(vals))
+		for i, v := range vals {
+			group.keys[i] = labels.Label{Name: g.labelName, Value: v.LabelValue}
+			group.offsets[i] = v.Off
+			group.totalSize += v.Off.End - v.Off.Start
 		}
-		keys = make([]labels.Label, len(vals))
-		offsets = make([]index.Range, len(vals))
-		for i := range vals {
-			keys[i] = labels.Label{Name: g.labelName, Value: vals[i].LabelValue}
-			offsets[i] = vals[i].Off
-			totalSize += vals[i].Off.End - vals[i].Off.Start
+		return group, nil
+	}
+
+	group.keys = make([]labels.Label, 0, len(g.values))
+	group.offsets = make([]index.Range, 0, len(g.values))
+	for _, value := range g.values {
+		offset, err := r.PostingsOffset(ctx, g.labelName, value)
+		if errors.Is(err, indexheader.NotFoundRangeErr) {
+			continue
 		}
-	} else {
-		var err error
-		keys, offsets, totalSize, err = g.filterNonExistingKeys(ctx, r)
 		if err != nil {
 			return postingGroup{}, errors.Wrap(err, "filter posting keys")
 		}
+		group.keys = append(group.keys, labels.Label{Name: g.labelName, Value: value})
+		group.offsets = append(group.offsets, offset)
+		group.totalSize += offset.End - offset.Start
 	}
-
-	return postingGroup{
-		isSubtract: g.isSubtract,
-		matcher:    g.matcher,
-		keys:       keys,
-		offsets:    offsets,
-		totalSize:  totalSize,
-	}, nil
-}
-
-// filterNonExistingKeys uses the indexheader.Reader to filter out any label values that do not exist in this index.
-// modifies the underlying keys slice of the group. Do not use the rawPostingGroup after calling toPostingGroup.
-func (g rawPostingGroup) filterNonExistingKeys(ctx context.Context, r indexheader.Reader) ([]labels.Label, []index.Range, int64, error) {
-	var (
-		writeIdx  int
-		totalSize int64
-		offsets   []index.Range
-	)
-
-	offsets = make([]index.Range, len(g.keys))
-	for _, l := range g.keys {
-		offset, err := r.PostingsOffset(ctx, l.Name, l.Value)
-		if errors.Is(err, indexheader.NotFoundRangeErr) {
-			// This label name and value doesn't exist in this block, so there are 0 postings we can match.
-			// Try with the rest of the set matchers, maybe they can match some series.
-			// Continue so we overwrite it next time there's an existing value.
-			continue
-		} else if err != nil {
-			return nil, nil, 0, err
-		}
-		g.keys[writeIdx] = l
-		offsets[writeIdx] = offset
-		writeIdx++
-		totalSize += offset.End - offset.Start
-	}
-	return g.keys[:writeIdx], offsets[:writeIdx], totalSize, nil
+	return group, nil
 }
 
 func toRawPostingGroup(m *labels.Matcher) rawPostingGroup {
 	if setMatches := m.SetMatches(); len(setMatches) > 0 && (m.Type == labels.MatchRegexp || m.Type == labels.MatchNotRegexp) {
-		keys := make([]labels.Label, 0, len(setMatches))
-		for _, val := range setMatches {
-			keys = append(keys, labels.Label{Name: m.Name, Value: val})
-		}
 		if m.Type == labels.MatchNotRegexp {
-			if m.Matches("") { // e.g. !~"foo|bar"
-				return newRawSubtractingPostingGroup(m, keys)
+			if m.Matches("") { // For example, !~"foo|bar".
+				return newRawSubtractingPostingGroup(m, setMatches)
 			}
 			// e.g. !~"|foo": matcher excludes absent-label series, which a
 			// subtracting group can't express — fall through to the lazy path.
-		} else if !m.Matches("") { // MatchRegexp not matching ""
-			return newRawIntersectingPostingGroup(m, keys)
+		} else if !m.Matches("") { // The regexp excludes the empty string.
+			return newRawIntersectingPostingGroup(m, setMatches)
 		}
 	}
 
@@ -171,7 +132,7 @@ func toRawPostingGroup(m *labels.Matcher) rawPostingGroup {
 		// Fast-path for equal matching.
 		// Works for every case except for `foo=""`, which is a special case, see below.
 		if m.Type == labels.MatchEqual {
-			return newRawIntersectingPostingGroup(m, []labels.Label{{Name: m.Name, Value: m.Value}})
+			return newRawIntersectingPostingGroup(m, []string{m.Value})
 		}
 
 		// If matcher is `label!="foo"`, we select an empty label value too,
@@ -179,7 +140,7 @@ func toRawPostingGroup(m *labels.Matcher) rawPostingGroup {
 		// So this matcher selects all series in the storage,
 		// except for the ones that do have `label="foo"`
 		if m.Type == labels.MatchNotEqual {
-			return newRawSubtractingPostingGroup(m, []labels.Label{{Name: m.Name, Value: m.Value}})
+			return newRawSubtractingPostingGroup(m, []string{m.Value})
 		}
 	}
 

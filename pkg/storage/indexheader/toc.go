@@ -37,11 +37,14 @@ type TOCCompat struct {
 
 	Symbols uint64
 
+	// SymbolsEnd bounds the V4 symbol payload and its embedded directory.
+	SymbolsEnd uint64
+
 	// PostingsListEnd is not a standard part of a block index TOC,
 	// but is required by pkg/storage/indexheader/index.PostingOffsetTable
 	// to mark the end of the last postings list entry in the index.
 	//
-	// Mimir currently only supports Prometheus index.FormatV2,
+	// Supported Prometheus index formats share the postings section layout,
 	// in which the end of the Postings list is the beginning of the Label Indices table.
 	// Prometheus block index TOC only contains start offsets for sections, not end offsets,
 	// so we use Label Indices Table offset as the end bound of the Postings List.
@@ -49,6 +52,12 @@ type TOCCompat struct {
 
 	// If PostingsOffsetTable is 0, the index or index-header this TOCCompat represents should not be used to resolve postings offsets
 	PostingsOffsetTable uint64
+
+	// PostingsTableOrigin is the absolute TSDB offset before copying into an index-header.
+	PostingsTableOrigin uint64
+
+	// PostingsStart bounds the original TSDB postings section.
+	PostingsStart uint64
 }
 
 // TOCFromBucketTSDBIndex builds the TOCCompat from the full Prometheus block index TOC in the bucket.
@@ -71,7 +80,7 @@ func TOCFromBucketTSDBIndex(
 	}
 
 	indexVersion := int(headerBytes[4])
-	if indexVersion != index.FormatV2 {
+	if indexVersion != index.FormatV2 && indexVersion != index.FormatV4 {
 		return nil, fmt.Errorf("unknown or unsupported index format version %d", indexVersion)
 	}
 
@@ -86,12 +95,19 @@ func TOCFromBucketTSDBIndex(
 	}
 
 	postingsListEnd := tsdbTOC.LabelIndicesTable
+	var symbolsEnd uint64
+	if indexVersion == index.FormatV4 {
+		symbolsEnd = tsdbTOC.Series
+	}
 
 	return &TOCCompat{
 		IndexVersion:        indexVersion,
 		Symbols:             tsdbTOC.Symbols,
+		SymbolsEnd:          symbolsEnd,
 		PostingsListEnd:     postingsListEnd,
 		PostingsOffsetTable: tsdbTOC.PostingsTable,
+		PostingsTableOrigin: tsdbTOC.PostingsTable,
+		PostingsStart:       tsdbTOC.Postings,
 	}, nil
 }
 
@@ -109,7 +125,23 @@ func TOCFromIndexHeader(
 ) (toc *TOCCompat, indexHeaderVersion int, err error) {
 	// Create a new raw decoding buffer with access to the entire index-header file to
 	// read initial version information and the table of contents.
-	decbuf := decbufFactory.NewRawDecbuf(ctx)
+	return tocFromIndexHeaderDecbuf(decbufFactory.NewRawDecbuf(ctx), castagnoliTable, l)
+}
+
+func tocFromIndexHeaderFile(
+	f *os.File,
+	size int64,
+	castagnoliTable *crc32.Table,
+	l log.Logger,
+) (*TOCCompat, int, error) {
+	return tocFromIndexHeaderDecbuf(streamencoding.NewRawDecbufFromFile(f, size), castagnoliTable, l)
+}
+
+func tocFromIndexHeaderDecbuf(
+	decbuf streamencoding.Decbuf,
+	castagnoliTable *crc32.Table,
+	l log.Logger,
+) (toc *TOCCompat, indexHeaderVersion int, err error) {
 	defer runutil.CloseWithErrCapture(&err, &decbuf, "index TOC from index header")
 	if err = decbuf.Err(); err != nil {
 		return nil, 0, fmt.Errorf("cannot create decoding buffer: %w", err)
@@ -118,23 +150,36 @@ func TOCFromIndexHeader(
 	// Grab the full length of the index header before we read any of it. This is needed
 	// so that we can skip directly to the table of contents at the end of file.
 	indexHeaderSize := decbuf.Len()
-	if magic := decbuf.Be32(); magic != MagicIndex {
+	magic := decbuf.Be32()
+	if err = decbuf.Err(); err != nil {
+		return nil, 0, fmt.Errorf("cannot read magic number: %w", err)
+	}
+	if magic != MagicIndex {
 		return nil, 0, fmt.Errorf("invalid magic number %x", magic)
 	}
 
 	level.Debug(l).Log("msg", "index header file size", "bytes", indexHeaderSize)
 
 	indexHeaderVersion = int(decbuf.Byte())
+	if err = decbuf.Err(); err != nil {
+		return nil, 0, fmt.Errorf("cannot read index header version: %w", err)
+	}
 	switch indexHeaderVersion {
 	case BinaryFormatV1, BinaryFormatV2:
 		indexVersion := int(decbuf.Byte())
-		if indexVersion != index.FormatV2 {
+		if err = decbuf.Err(); err != nil {
+			return nil, indexHeaderVersion, fmt.Errorf("cannot read version and index version: %w", err)
+		}
+		if indexVersion != index.FormatV2 && indexVersion != index.FormatV4 {
 			return nil, indexHeaderVersion, fmt.Errorf("unknown or unsupported index format version %d", indexVersion)
 		}
 
 		postingsListEnd := decbuf.Be64()
 		if err = decbuf.Err(); err != nil {
 			return nil, indexHeaderVersion, fmt.Errorf("cannot read version and index version: %w", err)
+		}
+		if indexHeaderSize < HeaderLen+BinaryTOCLen {
+			return nil, indexHeaderVersion, streamencoding.ErrInvalidSize
 		}
 
 		indexHeaderTOCOffset := indexHeaderSize - BinaryTOCLen
@@ -159,11 +204,35 @@ func TOCFromIndexHeader(
 			return nil, indexHeaderVersion, fmt.Errorf("index-header format version %d has offset %d for postings offsets table", indexHeaderVersion, postingsOffsetTable)
 		}
 
+		var symbolsEnd uint64
+		if indexVersion == index.FormatV4 {
+			symbolsEnd = uint64(indexHeaderTOCOffset)
+			if indexHeaderVersion == BinaryFormatV1 {
+				symbolsEnd = postingsOffsetTable
+			}
+		}
+
+		var postingsTableOrigin, postingsStart uint64
+		if indexVersion == index.FormatV4 && postingsOffsetTable != 0 {
+			if postingsOffsetTable > uint64(indexHeaderTOCOffset) || uint64(indexHeaderTOCOffset)-postingsOffsetTable < 16 {
+				return nil, indexHeaderVersion, streamencoding.ErrInvalidSize
+			}
+			decbuf.ResetAt(int(postingsOffsetTable))
+			postingsTableOrigin = decbuf.Be64()
+			postingsStart = decbuf.Be64()
+			if decbuf.Err() != nil {
+				return nil, indexHeaderVersion, decbuf.Err()
+			}
+			postingsOffsetTable += 16
+		}
 		return &TOCCompat{
 			IndexVersion:        indexVersion,
 			Symbols:             symbols,
+			SymbolsEnd:          symbolsEnd,
 			PostingsListEnd:     postingsListEnd,
 			PostingsOffsetTable: postingsOffsetTable,
+			PostingsTableOrigin: postingsTableOrigin,
+			PostingsStart:       postingsStart,
 		}, indexHeaderVersion, nil
 	default:
 		return nil, indexHeaderVersion, fmt.Errorf("unknown or unsupported index header format version %d", indexHeaderVersion)
@@ -229,7 +298,7 @@ func tocFromDiskTSDBIndex(blockID ulid.ULID, dir string) (toc *TOCCompat, err er
 	}
 
 	indexVersion := int(indexVersionByte[0])
-	if indexVersion != index.FormatV2 {
+	if indexVersion != index.FormatV2 && indexVersion != index.FormatV4 {
 		return nil, fmt.Errorf("unknown or unsupported index format version %d", indexVersion)
 	}
 
@@ -251,13 +320,20 @@ func tocFromDiskTSDBIndex(blockID ulid.ULID, dir string) (toc *TOCCompat, err er
 	}
 
 	postingsListEnd := tsdbTOC.LabelIndicesTable
+	var symbolsEnd uint64
+	if indexVersion == index.FormatV4 {
+		symbolsEnd = tsdbTOC.Series
+	}
 
 	return &TOCCompat{
 		IndexVersion: indexVersion,
 		Symbols:      tsdbTOC.Symbols,
+		SymbolsEnd:   symbolsEnd,
 
 		PostingsListEnd:     postingsListEnd,
 		PostingsOffsetTable: tsdbTOC.PostingsTable,
+		PostingsTableOrigin: tsdbTOC.PostingsTable,
+		PostingsStart:       tsdbTOC.Postings,
 	}, nil
 
 }
