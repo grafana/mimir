@@ -1406,6 +1406,64 @@ func TestOperatorEvaluationStats_ComputeForSubquery(t *testing.T) {
 		require.Zero(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes())
 	})
 
+	t.Run("range query, outer ranges start before inner steps and move through all inner steps", func(t *testing.T) {
+		memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+		parentStep := 2 * time.Minute
+		parentStart := innerStart.Add(-2 * time.Minute)
+		parentEnd := innerStart.Add(12 * time.Minute)
+		parentTimeRange := NewRangeQueryTimeRange(parentStart, parentEnd, parentStep)
+
+		inner := createInnerStats(t, memoryConsumptionTracker)
+		subqueryRange := 5 * time.Minute
+		result, err := inner.ComputeForSubquery(parentTimeRange, subqueryRange.Milliseconds(), nil, 0)
+		require.NoError(t, err)
+
+		processed, subsequent, first := samplesProcessedAt, samplesReadIfSubsequentStepAt, samplesReadIfFirstStepAt
+
+		// At t=-2m: inner steps in (-7m, -2m] = {} (no new samples)
+		// At t=0m: inner steps in (-5m, 0m] = {0m} (idx 0), new samples at idx 0
+		// At t=2m: inner steps in (-3m, 2m] = {0m, 2m} (idx 0, 1), new samples at idx 1
+		// At t=4m: inner steps in (-1m, 4m] = {0m, 2m, 4m} (idx 0, 1, 2), new samples at idx 2
+		// At t=6m: inner steps in (1m, 6m] = {2m, 4m, 6m} (idx 1, 2, 3), new samples at idx 3
+		// At t=8m: inner steps in (3m, 8m] = {4m, 6m, 8m} (idx 2, 3, 4), new samples at idx 4
+		// At t=10m: inner steps in (5m, 10m] = {6m, 8m, 10m} (idx 3, 4, 5), new samples at idx 5
+		// At t=12m: inner steps in (7m, 12m] = {8m, 10m} (idx 4, 5) (no new samples)
+		require.Equal(t, []int64{
+			0,
+			processed(0),
+			processed(0) + processed(1),
+			processed(0) + processed(1) + processed(2),
+			processed(1) + processed(2) + processed(3),
+			processed(2) + processed(3) + processed(4),
+			processed(3) + processed(4) + processed(5),
+			processed(4) + processed(5),
+		}, result.allSeries.samplesProcessedPerStep)
+		require.Equal(t, []int64{
+			0,
+			subsequent(0),
+			subsequent(1),
+			subsequent(2),
+			subsequent(3),
+			subsequent(4),
+			subsequent(5),
+			0,
+		}, result.allSeries.samplesReadIfSubsequentStep)
+		require.Equal(t, []int64{
+			0,
+			first(0),
+			first(0) + subsequent(1),
+			first(0) + subsequent(1) + subsequent(2),
+			first(1) + subsequent(2) + subsequent(3),
+			first(2) + subsequent(3) + subsequent(4),
+			first(3) + subsequent(4) + subsequent(5),
+			first(4) + subsequent(5),
+		}, result.allSeries.samplesReadIfFirstStep)
+
+		inner.Close()
+		result.Close()
+		require.Zero(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
+
 	t.Run("range query with @", func(t *testing.T) {
 		memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
 		parentStep := 4 * time.Minute
@@ -1674,42 +1732,146 @@ func TestOperatorEvaluationStats_ComputeForSubquery_WithSubsets(t *testing.T) {
 }
 
 func TestOperatorEvaluationStats_ComputeForSubquery_MultiNode(t *testing.T) {
-	memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(t.Context())
-
 	// Inner time range: steps at 0, 2, 4, 6, 8, 10 minutes (6 steps with 2 minute interval).
 	innerStep := 2 * time.Minute
 	innerStart := timestamp.Time(0)
 	innerEnd := innerStart.Add(5 * innerStep)
 	innerTimeRange := NewRangeQueryTimeRange(innerStart, innerEnd, innerStep)
 
-	inner, err := NewOperatorEvaluationStats(t.Context(), innerTimeRange, memoryConsumptionTracker, 0)
-	require.NoError(t, err)
+	// Each stat has different values for each node, so that the test fails if the stats of a node or the stat
+	// types are mixed up.
+	samplesProcessedAt := func(nodeId int64, t int) int64 { return nodeId*1000 + 10 + int64(t)*10 }
+	samplesReadIfSubsequentStepAt := func(nodeId int64, t int) int64 { return nodeId*1000 + 5 + int64(t)*7 }
+	samplesReadIfFirstStepAt := func(nodeId int64, t int) int64 { return nodeId*1000 + 3 + int64(t)*13 }
+	nodeIds := []int64{5, 7}
 
-	for i := range innerTimeRange.StepCount {
-		require.NoError(t, inner.TrackSampleForInstantVectorSelector(int64(i)*innerStep.Milliseconds(), int64(i)*11, nil, 5))
+	createInnerStats := func(t *testing.T, memoryConsumptionTracker *limiter.MemoryConsumptionTracker) *OperatorEvaluationStats {
+		inner, err := NewOperatorEvaluationStats(t.Context(), innerTimeRange, memoryConsumptionTracker, 0)
+		require.NoError(t, err)
+
+		for _, nodeId := range nodeIds {
+			nodeStats, err := inner.allSeries.getOrCreateForNode(nodeId)
+			require.NoError(t, err)
+
+			for i := range innerTimeRange.StepCount {
+				nodeStats.samplesProcessedPerStep[i] = samplesProcessedAt(nodeId, i)
+				nodeStats.samplesReadIfSubsequentStep[i] = samplesReadIfSubsequentStepAt(nodeId, i)
+				nodeStats.samplesReadIfFirstStep[i] = samplesReadIfFirstStepAt(nodeId, i)
+
+				inner.allSeries.samplesProcessedPerStep[i] += samplesProcessedAt(nodeId, i)
+				inner.allSeries.samplesReadIfSubsequentStep[i] += samplesReadIfSubsequentStepAt(nodeId, i)
+				inner.allSeries.samplesReadIfFirstStep[i] += samplesReadIfFirstStepAt(nodeId, i)
+			}
+		}
+
+		return inner
 	}
 
-	parentTimeRange := NewInstantQueryTimeRange(innerStart.Add(10 * time.Minute))
-	subqueryRange := 6 * time.Minute
+	// sumOver returns the sum of f for all nodes over the inner steps first to last, or for one node if nodeId is not 0.
+	sumOver := func(f func(nodeId int64, t int) int64, nodeId int64, first, last int) int64 {
+		ids := nodeIds
+		if nodeId != 0 {
+			ids = []int64{nodeId}
+		}
 
-	subquery, err := inner.ComputeForSubquery(parentTimeRange, subqueryRange.Milliseconds(), nil, 0)
-	require.NoError(t, err)
+		total := int64(0)
+		for _, id := range ids {
+			for i := first; i <= last; i++ {
+				total += f(id, i)
+			}
+		}
+		return total
+	}
 
-	// At t=10m: inner steps in (4m, 10m] = {6m, 8m, 10m} (idx 3, 4, 5)
-	require.Equal(t, []int64{inner.allSeries.samplesProcessedPerStep[3] + inner.allSeries.samplesProcessedPerStep[4] + inner.allSeries.samplesProcessedPerStep[5]}, subquery.allSeries.samplesProcessedPerStep)
-	require.Equal(t, []int64{inner.allSeries.samplesReadIfSubsequentStep[3] + inner.allSeries.samplesReadIfSubsequentStep[4] + inner.allSeries.samplesReadIfSubsequentStep[5]}, subquery.allSeries.samplesReadIfSubsequentStep)
-	require.Equal(t, []int64{inner.allSeries.samplesReadIfFirstStep[3] + inner.allSeries.samplesReadIfFirstStep[4] + inner.allSeries.samplesReadIfFirstStep[5]}, subquery.allSeries.samplesReadIfFirstStep)
+	t.Run("range query, outer ranges overlap", func(t *testing.T) {
+		memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(t.Context())
+		parentStep := 2 * time.Minute
+		parentStart := innerStart.Add(6 * time.Minute)
+		parentEnd := parentStart.Add(2 * parentStep)
+		parentTimeRange := NewRangeQueryTimeRange(parentStart, parentEnd, parentStep)
 
-	// The multi-node counts should be computed using the same time-range logic as the overall count.
-	require.Len(t, subquery.allSeries.samplesPerNode, 1)
-	require.Equal(t, []int64{inner.allSeries.samplesPerNode[5].samplesProcessedPerStep[3] + inner.allSeries.samplesPerNode[5].samplesProcessedPerStep[4] + inner.allSeries.samplesPerNode[5].samplesProcessedPerStep[5]}, subquery.allSeries.samplesPerNode[5].samplesProcessedPerStep)
-	require.Equal(t, []int64{inner.allSeries.samplesPerNode[5].samplesReadIfSubsequentStep[3] + inner.allSeries.samplesPerNode[5].samplesReadIfSubsequentStep[4] + inner.allSeries.samplesPerNode[5].samplesReadIfSubsequentStep[5]}, subquery.allSeries.samplesPerNode[5].samplesReadIfSubsequentStep)
-	require.Equal(t, []int64{inner.allSeries.samplesPerNode[5].samplesReadIfFirstStep[3] + inner.allSeries.samplesPerNode[5].samplesReadIfFirstStep[4] + inner.allSeries.samplesPerNode[5].samplesReadIfFirstStep[5]}, subquery.allSeries.samplesPerNode[5].samplesReadIfFirstStep)
+		inner := createInnerStats(t, memoryConsumptionTracker)
+		subqueryRange := 6 * time.Minute
+		result, err := inner.ComputeForSubquery(parentTimeRange, subqueryRange.Milliseconds(), nil, 0)
+		require.NoError(t, err)
 
-	inner.Close()
-	subquery.Close()
-	require.Zero(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes())
+		// At t=6m: inner steps in (0m, 6m] = idx 1-3, all of them new.
+		// At t=8m: inner steps in (2m, 8m] = idx 2-4, only idx 4 new.
+		// At t=10m: inner steps in (4m, 10m] = idx 3-5, only idx 5 new.
+		expected := func(nodeId int64) nodeSamples {
+			return nodeSamples{
+				samplesProcessedPerStep: []int64{
+					sumOver(samplesProcessedAt, nodeId, 1, 3),
+					sumOver(samplesProcessedAt, nodeId, 2, 4),
+					sumOver(samplesProcessedAt, nodeId, 3, 5),
+				},
+				samplesReadIfSubsequentStep: []int64{
+					sumOver(samplesReadIfSubsequentStepAt, nodeId, 1, 3),
+					sumOver(samplesReadIfSubsequentStepAt, nodeId, 4, 4),
+					sumOver(samplesReadIfSubsequentStepAt, nodeId, 5, 5),
+				},
+				samplesReadIfFirstStep: []int64{
+					sumOver(samplesReadIfFirstStepAt, nodeId, 1, 1) + sumOver(samplesReadIfSubsequentStepAt, nodeId, 2, 3),
+					sumOver(samplesReadIfFirstStepAt, nodeId, 2, 2) + sumOver(samplesReadIfSubsequentStepAt, nodeId, 3, 4),
+					sumOver(samplesReadIfFirstStepAt, nodeId, 3, 3) + sumOver(samplesReadIfSubsequentStepAt, nodeId, 4, 5),
+				},
+			}
+		}
 
+		require.Equal(t, expected(0), result.allSeries.allNodeSamples())
+		require.Len(t, result.allSeries.samplesPerNode, len(nodeIds))
+		for _, nodeId := range nodeIds {
+			require.Equal(t, expected(nodeId), *result.allSeries.samplesPerNode[nodeId], "node %d", nodeId)
+		}
+
+		inner.Close()
+		result.Close()
+		require.Zero(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
+
+	t.Run("instant query", func(t *testing.T) {
+		memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(t.Context())
+		parentTimeRange := NewInstantQueryTimeRange(innerStart.Add(10 * time.Minute))
+
+		inner := createInnerStats(t, memoryConsumptionTracker)
+		subqueryRange := 6 * time.Minute
+		result, err := inner.ComputeForSubquery(parentTimeRange, subqueryRange.Milliseconds(), nil, 0)
+		require.NoError(t, err)
+
+		// At t=10m: inner steps in (4m, 10m] = idx 3-5.
+		expected := func(nodeId int64) nodeSamples {
+			return nodeSamples{
+				samplesProcessedPerStep:     []int64{sumOver(samplesProcessedAt, nodeId, 3, 5)},
+				samplesReadIfSubsequentStep: []int64{sumOver(samplesReadIfSubsequentStepAt, nodeId, 3, 5)},
+				samplesReadIfFirstStep:      []int64{sumOver(samplesReadIfFirstStepAt, nodeId, 3, 3) + sumOver(samplesReadIfSubsequentStepAt, nodeId, 4, 5)},
+			}
+		}
+
+		require.Equal(t, expected(0), result.allSeries.allNodeSamples())
+		require.Len(t, result.allSeries.samplesPerNode, len(nodeIds))
+		for _, nodeId := range nodeIds {
+			require.Equal(t, expected(nodeId), *result.allSeries.samplesPerNode[nodeId], "node %d", nodeId)
+		}
+
+		inner.Close()
+		result.Close()
+		require.Zero(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
+}
+
+func TestSlidingWindowSum(t *testing.T) {
+	values := []int64{1, 2, 4, 8, 16, 32}
+	w := slidingWindowSum{values: values}
+
+	// Each range is checked against a sum from the start, including ranges that move backwards or do not overlap.
+	for _, r := range [][2]int{{0, 3}, {1, 4}, {1, 4}, {2, 2}, {2, 6}, {0, 2}, {4, 6}, {3, 5}, {5, 6}, {0, 0}} {
+		expected := int64(0)
+		for _, v := range values[r[0]:r[1]] {
+			expected += v
+		}
+
+		require.Equal(t, expected, w.sumOf(r[0], r[1]), "range [%d, %d)", r[0], r[1])
+	}
 }
 
 func TestOperatorEvaluationStats_ExtendStepInvariant(t *testing.T) {
