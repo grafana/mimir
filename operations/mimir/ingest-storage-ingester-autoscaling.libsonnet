@@ -50,6 +50,10 @@
 
     // Optional overrides to the HPA behavior.
     ingest_storage_ingester_hpa_behavior: {},
+
+    // When enabled, the owned series trigger also counts the series that the usage-tracker rejects because of the tenant limits,
+    // so that ingesters scale out before the limits are raised. Requires -usage-tracker.received-series-estimation-enabled.
+    ingest_storage_ingester_autoscaling_received_series_enabled: false,
   },
 
   // Validate the configuration.
@@ -59,6 +63,7 @@
   assert !$._config.ingest_storage_ingester_autoscaling_ingester_annotations_enabled || !$._config.ingester_automated_downscale_v2_enabled : 'partitions ingester autoscaling and ingester automated downscale v2 config are mutually exclusive in namespace %s' % $._config.namespace,
   assert !$._config.ingest_storage_ingester_autoscaling_enabled || $.rollout_operator_deployment != null : 'partitions ingester autoscaling requires rollout-operator in namespace %s' % $._config.namespace,
   assert !$._config.ingest_storage_ingester_autoscaling_enabled || std.length($._config.ingest_storage_ingester_autoscaling_triggers) > 0 : 'partitions ingester autoscaling requires at least one trigger to be enabled in namespace %s' % $._config.namespace,
+  assert !$._config.ingest_storage_ingester_autoscaling_received_series_enabled || $._config.usage_tracker_enabled : 'partitions ingester autoscaling on received series requires the usage-tracker in namespace %s' % $._config.namespace,
 
   // Create resource that will be targetted by ScaledObject.
   ingester_primary_zone_replica_template: if !$._config.ingest_storage_ingester_autoscaling_enabled then null else $.replicaTemplate($._config.ingest_storage_ingester_autoscaling_primary_zone, replicas=-1, label_selector=$._config.ingest_storage_replica_template_label_selector),
@@ -83,13 +88,31 @@
       )
     |||,
 
+    // Owned series only grow after the limits are raised. The difference between the series received by the usage-tracker,
+    // including the rejected ones, and the series it admitted tells how many more series the ingesters would own without the limits.
+    local rejected_series = |||
+      clamp_min(
+          max(
+              sum by (job) (cortex_usage_tracker_all_received_active_series{cluster="%(cluster)s", namespace="%(namespace)s", container="usage-tracker"})
+              -
+              sum by (job) (cortex_usage_tracker_active_series{cluster="%(cluster)s", namespace="%(namespace)s", container="usage-tracker"})
+          ),
+          0
+      )
+    |||,
+
+    local total_series = if $._config.ingest_storage_ingester_autoscaling_received_series_enabled then
+      '(' + max_owned_series_x_active_partitions + ' + ' + rejected_series + ')'
+    else
+      max_owned_series_x_active_partitions,
+
     // Our compaction cycles are 2h long, but the max stabilizationWindowSeconds is only 1h. This means that we'll react to a scale-down
     // after compaction half-way through a cycle, when the series counts in ingesters are still growing, resulting in partitions being put into read-only
     // mode only to be taken back out of it a short time later. To artificially increase our stabilization window to 3h, we use a `max_over_time`
     // of 2h. However, because this query uses both the max-owned-series-per-pod and the partition count, and the max-owned-series-per-pod doesn't decrease
     // until some time after the partition count increases, we see brief spikes in the artificial "total series" we calculate after a scale-up. To
     // mitigate this, we first use a `min_over_time` of 5m.
-    query: ('max_over_time(min_over_time(' + max_owned_series_x_active_partitions + '[5m:])[2h:5m])') % {
+    query: ('max_over_time(min_over_time(' + total_series + '[5m:])[2h:5m])') % {
       cluster: $._config.cluster,
       namespace: $._config.namespace,
       workload_selector: workloadSelector,
