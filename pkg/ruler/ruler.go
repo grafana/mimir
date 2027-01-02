@@ -38,6 +38,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/prometheus/prometheus/model/rulefmt"
 	promnotifier "github.com/prometheus/prometheus/notifier"
 	promRules "github.com/prometheus/prometheus/rules"
@@ -120,6 +122,10 @@ type Config struct {
 
 	// URL of the Alertmanager to send notifications to.
 	DeprecatedAlertmanagerURL string `yaml:"alertmanager_url" category:"deprecated" doc:"description=Deprecated, use limits.ruler_alertmanager_client_config.alertmanager_url instead."`
+	// Labels to add to all alerts sent to Alertmanager and rule evaluations.
+	ExternalLabels labels.Labels `yaml:"external_labels,omitempty" doc:"nocli|description=Labels to add to all alerts."`
+	// Relabeling configuration applied to alerts before sending to Alertmanager.
+	AlertRelabelConfigs []*relabel.Config `yaml:"alert_relabel_configs,omitempty" doc:"nocli|description=List of alert relabel configurations."`
 	// How long to wait between refreshing the list of Alertmanager based on DNS service discovery.
 	AlertmanagerRefreshInterval time.Duration `yaml:"alertmanager_refresh_interval" category:"advanced"`
 	// Capacity of the queue for notifications to be sent to the Alertmanager.
@@ -210,6 +216,27 @@ func (cfg *Config) Validate(limits validation.Limits) error {
 
 	if cfg.RingChangeDebounce >= cfg.RingChangeMaxDebounce {
 		return errInvalidRingChangeMaxDebounce
+	}
+
+	if err := cfg.ExternalLabels.Validate(func(l labels.Label) error {
+		if !model.UTF8Validation.IsValidLabelName(l.Name) {
+			return fmt.Errorf("%q is not a valid label name", l.Name)
+		}
+		if !model.LabelValue(l.Value).IsValid() {
+			return fmt.Errorf("%q is not a valid label value", l.Value)
+		}
+		return nil
+	}); err != nil {
+		return errors.Wrap(err, "invalid ruler external_labels")
+	}
+
+	for _, rc := range cfg.AlertRelabelConfigs {
+		if rc == nil {
+			return errors.New("invalid alert_relabel_configs: empty relabel config")
+		}
+		if err := rc.Validate(model.UTF8Validation); err != nil {
+			return errors.Wrap(err, "invalid alert_relabel_configs")
+		}
 	}
 
 	return nil
