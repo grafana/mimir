@@ -84,6 +84,8 @@ type Config struct {
 	RemoteExecutionBatchSize               uint64 `yaml:"remote_execution_batch_size" category:"experimental"`
 	RemoteExecutionSeriesMetadataBatchSize uint64 `yaml:"remote_execution_series_metadata_batch_size" category:"experimental"`
 
+	RemoteExecutionStopEagerLoadingAfterStart bool `yaml:"remote_execution_stop_eager_loading_after_start" category:"experimental"`
+
 	QueueReservationEnabled bool `yaml:"queue_reservation_enabled" category:"experimental"`
 
 	StrongReadConsistencyQueueEnabled bool `yaml:"strong_read_consistency_queue_enabled" category:"experimental"`
@@ -108,6 +110,8 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 
 	f.Uint64Var(&cfg.RemoteExecutionBatchSize, "query-frontend.remote-execution-batch-size", 128, "Maximum number of series to send in a single remote execution response from a querier.")
 	f.Uint64Var(&cfg.RemoteExecutionSeriesMetadataBatchSize, "query-frontend.remote-execution-series-metadata-batch-size", 128, "Maximum number of series metadata entries to send in a single remote execution response from a querier.")
+
+	f.BoolVar(&cfg.RemoteExecutionStopEagerLoadingAfterStart, "query-frontend.remote-execution-stop-eager-loading-after-start", false, "Stop eagerly loading the responses of the remote execution sub-requests of a query evaluation when every sub-request of the evaluation has received the first message of its response. Until then, the query-frontend buffers these responses in full, so that the evaluation cannot wait for a sub-request that cannot get a querier. Requires -query-frontend.enable-remote-execution.")
 
 	f.BoolVar(&cfg.QueueReservationEnabled, "query-frontend.queue-reservation-enabled", false, "Reserve query-scheduler queue slots for the remote execution sub-requests of a query evaluation, before the query-frontend sends them. A reservation holds the smaller of -querier.max-query-parallelism and the number of sub-requests. An evaluation with one sub-request does not reserve, and its sub-request uses the plain enqueue. Requires -query-frontend.enable-remote-execution and -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results, and -query-frontend.use-mimir-query-engine-for-sharding when sharding is enabled. A sub-request that waits for -querier.max-query-parallelism can fail the query when the query-frontend reads the response of another sub-request for longer than -query-scheduler.queue-reservation-timeout. Set the timeout longer than the longest such read. Only query-schedulers with -query-scheduler.queue-reservation-enabled receive reservations.")
 
@@ -501,8 +505,11 @@ func (f *Frontend) RoundTripGRPC(ctx context.Context, httpRequest *httpgrpc.HTTP
 
 // DoProtobufRequest initiates a Protobuf request to queriers.
 //
-// When queue reservation is enabled, ctx carries a RemoteExecutionReservationMember and a query-scheduler
+// When queue reservation is enabled, ctx carries a RemoteExecutionEvaluationMember and a query-scheduler
 // supports queue reservation, the request uses the queue reservation of its evaluation.
+//
+// When ctx carries a RemoteExecutionEvaluationMember, the request reports the start of its group when the
+// first querier message arrives, or when the request ends before a querier message arrives.
 //
 // If the returned error is nil, then callers must either Close the returned stream
 // or cancel ctx to ensure resources are not leaked.
@@ -536,9 +543,10 @@ func (f *Frontend) DoProtobufRequest(requestContext context.Context, req proto.M
 		messages:     make(chan protobufResponseMessage, 1),
 		enqueueError: make(chan error, 1), // Note that we never close this channel, otherwise ProtobufResponseStream.Next() will not reliably return any buffered messages in the stream channel.
 
-		responseStarted: make(chan struct{}),
-		notifyClosed:    make(chan struct{}),
-		isClosed:        atomic.NewBool(false),
+		responseStarted:  make(chan struct{}),
+		notifyClosed:     make(chan struct{}),
+		isClosed:         atomic.NewBool(false),
+		evaluationMember: querymiddleware.RemoteExecutionEvaluationMemberFromContext(requestContext),
 	}
 
 	reservation := f.queueReservationForRequest(requestContext, freq.userID)
@@ -548,6 +556,10 @@ func (f *Frontend) DoProtobufRequest(requestContext context.Context, req proto.M
 	f.trackInflight(freq)
 
 	go func() {
+		// A request that ends before a querier message arrives never holds a querier, so its group
+		// must not keep the other groups of the evaluation eagerly loading.
+		defer freq.protobufResponseStream.reportStarted()
+
 		defer func() {
 			f.requests.delete(freq.queryID)
 			cancelStream(errExecutingQueryRoundTripFinished)
@@ -656,6 +668,18 @@ type ProtobufResponseStream struct {
 	notifyClosed    chan struct{}
 	isClosed        *atomic.Bool
 	closeStream     func()
+
+	// evaluationMember is the registration of the group of this request in the scope of its
+	// evaluation. It is nil when the request has no scope.
+	evaluationMember *querymiddleware.RemoteExecutionEvaluationMember
+}
+
+// reportStarted records in the scope of the evaluation that a querier has started the response, or
+// that no querier ever will.
+func (s *ProtobufResponseStream) reportStarted() {
+	if s.evaluationMember != nil {
+		s.evaluationMember.Started()
+	}
 }
 
 type protobufResponseMessage struct {
@@ -1018,6 +1042,7 @@ func (f *Frontend) QueryResultStream(stream frontendv2pb.FrontendForQuerier_Quer
 
 		req.protobufResponseStream.closeStream = closeStream
 		close(req.protobufResponseStream.responseStarted)
+		req.protobufResponseStream.reportStarted()
 
 		return f.receiveResultForProtobufRequest(req, firstMessage, stream)
 	}

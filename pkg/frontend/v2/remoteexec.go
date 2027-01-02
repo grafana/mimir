@@ -75,10 +75,10 @@ type RemoteExecutionGroupEvaluator struct {
 	requestSent  bool
 	perNodeStats map[int64]types.EncodedOperatorEvaluationStats
 
-	// reservationMember is the registration of this group in the reservation scope of its
-	// evaluation. It is nil when the evaluation has no scope.
-	reservationMember     *querymiddleware.RemoteExecutionReservationMember
-	reservationRegistered bool
+	// scopeMember is the registration of this group in the scope of its evaluation. It is nil when
+	// the evaluation has no scope.
+	scopeMember     *querymiddleware.RemoteExecutionEvaluationMember
+	scopeRegistered bool
 
 	// If this group is evaluated by a querier that does not support per-node annotations,
 	// then it will send all annotations for all nodes in one annotations collection and combinedAnnotations will be populated.
@@ -118,15 +118,15 @@ func (g *RemoteExecutionGroupEvaluator) enqueueEvaluation(ctx context.Context, n
 		return -1, errRequestAlreadySent
 	}
 
-	if g.cfg.QueueReservationEnabled && !g.reservationRegistered {
-		g.reservationRegistered = true
-		if scope := querymiddleware.RemoteExecutionReservationScopeFromContext(ctx); scope != nil {
+	if !g.scopeRegistered {
+		if scope := querymiddleware.RemoteExecutionEvaluationScopeFromContext(ctx); scope != nil {
 			member, err := scope.Register()
 			if err != nil {
 				return -1, err
 			}
-			g.reservationMember = member
+			g.scopeMember = member
 		}
+		g.scopeRegistered = true
 	}
 
 	return g.nodeStreams.addNodeStream(node, timeRange), nil
@@ -159,15 +159,27 @@ func (g *RemoteExecutionGroupEvaluator) CreateRangeVectorExecution(ctx context.C
 	return newRangeVectorExecutionResponse(g, streamIdx, g.memoryConsumptionTracker), nil
 }
 
-func (g *RemoteExecutionGroupEvaluator) sendRequest(ctx context.Context) error {
+func (g *RemoteExecutionGroupEvaluator) sendRequest(ctx context.Context) (err error) {
 	if g.requestSent {
 		return nil
 	}
 
 	g.requestSent = true
 
+	if g.scopeMember != nil {
+		g.scopeMember.Seal()
+
+		defer func() {
+			// A group that does not send its request never receives a response, so it must not hold the latch open.
+			if err != nil {
+				g.reportStarted()
+			}
+		}()
+	}
+
 	if g.nodeStreams.allFinished() {
 		// All nodes were closed already, nothing to do.
+		g.reportStarted()
 		return nil
 	}
 
@@ -221,8 +233,8 @@ func (g *RemoteExecutionGroupEvaluator) sendRequest(ctx context.Context) error {
 	stats.AddRemoteExecutionRequests(1)
 
 	requestContext := ctx
-	if g.reservationMember != nil {
-		requestContext = querymiddleware.ContextWithRemoteExecutionReservationMember(ctx, g.reservationMember)
+	if g.scopeMember != nil {
+		requestContext = querymiddleware.ContextWithRemoteExecutionEvaluationMember(ctx, g.scopeMember)
 	}
 
 	g.stream, err = g.frontend.DoProtobufRequest(requestContext, req, overallQueriedTimeRange.MinT, overallQueriedTimeRange.MaxT)
@@ -231,10 +243,24 @@ func (g *RemoteExecutionGroupEvaluator) sendRequest(ctx context.Context) error {
 	}
 
 	if g.eagerLoad {
-		g.stream = newEagerLoadingResponseStream(ctx, g.stream, g.memoryConsumptionTracker)
+		var allStarted <-chan struct{}
+		if g.cfg.RemoteExecutionStopEagerLoadingAfterStart && g.scopeMember != nil {
+			allStarted = g.scopeMember.AllStarted()
+		}
+
+		g.stream = newEagerLoadingResponseStream(ctx, g.stream, g.memoryConsumptionTracker, allStarted)
 	}
 
 	return nil
+}
+
+// reportStarted records in the scope of the evaluation that this group has started, or that it never
+// will. The query-frontend reports the start of a sent request, so the group reports only when it
+// sends no request, or when none of its node streams remains open after it sent the request.
+func (g *RemoteExecutionGroupEvaluator) reportStarted() {
+	if g.scopeMember != nil {
+		g.scopeMember.Started()
+	}
 }
 
 type releaseMessageFunc func()
@@ -469,6 +495,13 @@ func (g *RemoteExecutionGroupEvaluator) markStreamAsFinished(nodeStreamIndex rem
 }
 
 func (g *RemoteExecutionGroupEvaluator) onAllStreamsFinished() {
+	// A group with no open node stream never reads a message, and the close of its stream releases
+	// its querier, so it must not keep the other groups eagerly loading. Before the request is sent,
+	// a later Create...Execution call can add a node stream, so sendRequest reports the start instead.
+	if g.requestSent {
+		g.reportStarted()
+	}
+
 	if g.stream != nil {
 		g.stream.Close()
 		g.stream = nil
@@ -894,16 +927,29 @@ type eagerLoadingResponseStream struct {
 	inner       ResponseStream
 	bufferedErr error
 
+	// allStarted is closed when every group of the evaluation has started. It is nil when the stream
+	// buffers the whole response.
+	allStarted <-chan struct{}
+
 	mtx              *sync.Mutex
 	buffer           *responseStreamBuffer
 	newDataAvailable chan struct{}
+
+	// bufferingStopped is true when the buffering goroutine makes no more calls to inner.Next,
+	// because every group of the evaluation has started. Next then reads from inner once the buffer
+	// is empty.
+	bufferingStopped bool
+
+	// readingInner is true while Next reads from inner, so that a concurrent Next call fails.
+	readingInner bool
 }
 
-func newEagerLoadingResponseStream(ctx context.Context, inner ResponseStream, memoryConsumptionTracker *limiter.MemoryConsumptionTracker) *eagerLoadingResponseStream {
+func newEagerLoadingResponseStream(ctx context.Context, inner ResponseStream, memoryConsumptionTracker *limiter.MemoryConsumptionTracker, allStarted <-chan struct{}) *eagerLoadingResponseStream {
 	stream := &eagerLoadingResponseStream{
-		inner:  inner,
-		mtx:    &sync.Mutex{},
-		buffer: newResponseStreamBuffer(memoryConsumptionTracker),
+		inner:      inner,
+		allStarted: allStarted,
+		mtx:        &sync.Mutex{},
+		buffer:     newResponseStreamBuffer(memoryConsumptionTracker),
 	}
 
 	go stream.startBuffering(ctx)
@@ -916,7 +962,26 @@ func (e *eagerLoadingResponseStream) startBuffering(ctx context.Context) {
 		if !e.bufferOne(ctx) {
 			return
 		}
+
+		// Check allStarted only between calls to inner.Next, so that Next never calls inner.Next
+		// while this goroutine does: two readers of inner could receive its messages out of order.
+		// A call to inner.Next that waits when every group starts still buffers its message.
+		select {
+		case <-e.allStarted:
+			e.stopBuffering()
+			return
+		default:
+		}
 	}
+}
+
+// stopBuffering must only be called by the buffering goroutine, just before it exits.
+func (e *eagerLoadingResponseStream) stopBuffering() {
+	e.mtx.Lock()
+	defer e.mtx.Unlock()
+
+	e.bufferingStopped = true
+	e.notifyNewDataAvailable()
 }
 
 func (e *eagerLoadingResponseStream) bufferOne(ctx context.Context) bool {
@@ -954,58 +1019,78 @@ func (e *eagerLoadingResponseStream) notifyNewDataAvailable() {
 	e.newDataAvailable = nil
 }
 
+// Next must not be called concurrently. Only the goroutine that calls Next reads and writes
+// bufferedErr.
 func (e *eagerLoadingResponseStream) Next(ctx context.Context) (*frontendv2pb.QueryResultStreamRequest, error) {
 	if e.bufferedErr != nil {
 		return nil, e.bufferedErr
 	}
 
-	e.mtx.Lock()
+	for {
+		msg, newDataAvailable, readInner, err := e.takeBuffered()
 
-	if e.newDataAvailable != nil {
-		e.mtx.Unlock()
-		return nil, errMultipleEagerLoadingNextCalls
-	}
+		switch {
+		case err != nil:
+			return nil, err
+		case readInner:
+			return e.readInner(ctx)
+		case newDataAvailable != nil:
+			select {
+			case <-ctx.Done():
+				return nil, context.Cause(ctx)
+			case <-newDataAvailable:
+				// The buffering goroutine buffered a message, stopped or saw the close of the stream.
+				continue
+			}
+		default:
+			if msg.err != nil {
+				e.bufferedErr = msg.err
+			}
 
-	if e.buffer == nil {
-		e.mtx.Unlock()
-		return nil, errStreamClosed
-	}
-
-	if e.buffer.Any() {
-		msg := e.buffer.Pop()
-		defer e.mtx.Unlock()
-
-		if msg.err != nil {
-			e.bufferedErr = msg.err
+			return msg.payload, msg.err
 		}
-
-		return msg.payload, msg.err
 	}
+}
 
-	newDataAvailable := make(chan struct{}) // We can't store this directly in e.newDataAvailable because e.newDataAvailable might be cleared by the time we wait on it below.
-	e.newDataAvailable = newDataAvailable
+// takeBuffered returns the next buffered message, if there is one. Otherwise, it returns readInner
+// true when Next must read from inner, or a channel that is closed when there is new data.
+func (e *eagerLoadingResponseStream) takeBuffered() (msg bufferedMessage, newDataAvailable chan struct{}, readInner bool, err error) {
+	e.mtx.Lock()
+	defer e.mtx.Unlock()
+
+	switch {
+	case e.newDataAvailable != nil || e.readingInner:
+		return bufferedMessage{}, nil, false, errMultipleEagerLoadingNextCalls
+	case e.buffer == nil:
+		return bufferedMessage{}, nil, false, errStreamClosed
+	case e.buffer.Any():
+		return e.buffer.Pop(), nil, false, nil
+	case e.bufferingStopped:
+		e.readingInner = true
+		return bufferedMessage{}, nil, true, nil
+	default:
+		// Next waits on the returned channel, because notifyNewDataAvailable clears e.newDataAvailable.
+		e.newDataAvailable = make(chan struct{})
+		return bufferedMessage{}, e.newDataAvailable, false, nil
+	}
+}
+
+// readInner must only be called when takeBuffered returns readInner true.
+func (e *eagerLoadingResponseStream) readInner(ctx context.Context) (*frontendv2pb.QueryResultStreamRequest, error) {
+	msg, err := e.inner.Next(ctx)
+
+	e.mtx.Lock()
+	e.readingInner = false
 	e.mtx.Unlock()
 
-	select {
-	case <-ctx.Done():
-		return nil, context.Cause(ctx)
-	case <-newDataAvailable:
-		e.mtx.Lock()
-		defer e.mtx.Unlock()
-
-		// Check the buffer wasn't closed in the meantime.
-		if e.buffer == nil {
-			return nil, errStreamClosed
-		}
-
-		msg := e.buffer.Pop()
-
-		if msg.err != nil {
-			e.bufferedErr = msg.err
-		}
-
-		return msg.payload, msg.err
+	// A cancellation of ctx does not fail later calls: a later call with a live ctx reads from inner again.
+	// inner does not return a terminal error again, so Next keeps every other error.
+	cancelled := ctx.Err() != nil && errors.Is(err, context.Cause(ctx))
+	if err != nil && !cancelled {
+		e.bufferedErr = err
 	}
+
+	return msg, err
 }
 
 func (e *eagerLoadingResponseStream) Close() {
@@ -1077,6 +1162,7 @@ func (b *responseStreamBuffer) Push(msg bufferedMessage) error {
 // Pop will decrease the memory consumption estimate for this query based on the size of msg.payload, if it is not nil.
 func (b *responseStreamBuffer) Pop() bufferedMessage {
 	msg := b.msgs[b.startIndex]
+	b.msgs[b.startIndex] = bufferedMessage{} // Release the message, because a later Push may never overwrite this slot.
 	b.length--
 
 	if b.length == 0 {

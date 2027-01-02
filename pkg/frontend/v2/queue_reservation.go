@@ -106,7 +106,7 @@ func (f *Frontend) queueReservationForRequest(ctx context.Context, userID string
 		return nil
 	}
 
-	member := querymiddleware.RemoteExecutionReservationMemberFromContext(ctx)
+	member := querymiddleware.RemoteExecutionEvaluationMemberFromContext(ctx)
 	if member == nil {
 		return nil
 	}

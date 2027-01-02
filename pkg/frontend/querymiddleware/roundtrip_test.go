@@ -96,8 +96,7 @@ func TestTripperware_RangeQuery(t *testing.T) {
 		engine,
 		engineOpts,
 		nil,
-		false,
-		false,
+		RemoteExecutionOptions{},
 		nil,
 		nil,
 		limiter.NewInflightMemoryConsumptionTracker(nil, nil),
@@ -153,8 +152,7 @@ func TestTripperware_InstantQuery(t *testing.T) {
 		engine,
 		engineOpts,
 		nil,
-		false,
-		false,
+		RemoteExecutionOptions{},
 		nil,
 		nil,
 		limiter.NewInflightMemoryConsumptionTracker(nil, nil),
@@ -263,8 +261,7 @@ func TestTripperware_LegacyCardinalityEstimationUsesDedicatedCache(t *testing.T)
 		engine,
 		engineOpts,
 		nil,
-		false,
-		false,
+		RemoteExecutionOptions{},
 		nil,
 		nil,
 		limiter.NewInflightMemoryConsumptionTracker(nil, nil),
@@ -569,8 +566,7 @@ func TestTripperware_Metrics(t *testing.T) {
 				engine,
 				engineOpts,
 				nil,
-				false,
-				false,
+				RemoteExecutionOptions{},
 				nil,
 				reg,
 				limiter.NewInflightMemoryConsumptionTracker(reg, nil),
@@ -637,8 +633,7 @@ func TestTripperware_BlockedRequests(t *testing.T) {
 		engine,
 		engineOpts,
 		nil,
-		false,
-		false,
+		RemoteExecutionOptions{},
 		nil,
 		nil,
 		limiter.NewInflightMemoryConsumptionTracker(nil, nil),
@@ -716,8 +711,7 @@ func TestTripperware_ShouldRetryFailedRequestsUpToMaxRetries(t *testing.T) {
 				engine,
 				engineOpts,
 				nil,
-				false,
-				false,
+				RemoteExecutionOptions{},
 				nil,
 				reg,
 				limiter.NewInflightMemoryConsumptionTracker(reg, nil),
@@ -763,7 +757,7 @@ func TestTripperware_RetriesKeepPostParameters(t *testing.T) {
 			limits := mockLimits{}
 			tw, err := NewTripperware(Config{MaxRetries: maxRetries}, log.NewNopLogger(), limits,
 				newMockQueryLimitsProvider(&limits), newTestCodec(), nil, nil, engine, engineOpts, nil,
-				false, false, nil, reg, limiter.NewInflightMemoryConsumptionTracker(reg, nil))
+				RemoteExecutionOptions{}, nil, reg, limiter.NewInflightMemoryConsumptionTracker(reg, nil))
 			require.NoError(t, err)
 
 			ctx := user.InjectOrgID(t.Context(), "user-1")
@@ -813,7 +807,7 @@ func TestTripperware_MetadataDefaultTimeRange(t *testing.T) {
 					}
 					tw, err := NewTripperware(Config{CacheResults: true, MaxRetries: 1}, log.NewNopLogger(), limits,
 						newMockQueryLimitsProvider(&limits), newTestCodec(), cache.NewInstrumentedMockCache(), nil, engine, engineOpts, nil,
-						false, false, nil, reg, limiter.NewInflightMemoryConsumptionTracker(reg, nil))
+						RemoteExecutionOptions{}, nil, reg, limiter.NewInflightMemoryConsumptionTracker(reg, nil))
 					require.NoError(t, err)
 					rt := tw(downstream)
 
@@ -1117,8 +1111,7 @@ func TestTripperware_RemoteRead(t *testing.T) {
 				engine,
 				engineOpts,
 				nil,
-				false,
-				false,
+				RemoteExecutionOptions{},
 				nil,
 				reg,
 				limiter.NewInflightMemoryConsumptionTracker(reg, nil),
@@ -1256,8 +1249,7 @@ func TestTripperware_ShouldSupportReadConsistencyOffsetsInjection(t *testing.T) 
 		promEngine,
 		promOpts,
 		NewSingleClusterReadConsistencyOffsetsReader(offsetsReader),
-		false,
-		false,
+		RemoteExecutionOptions{},
 		nil,
 		nil,
 		limiter.NewInflightMemoryConsumptionTracker(nil, nil),
@@ -1344,7 +1336,7 @@ func TestTripperware_QueryCostPassThrough(t *testing.T) {
 					limits := mockLimits{}
 					tw, err := NewTripperware(Config{CacheResults: true, SplitQueriesByInterval: time.Hour}, log.NewNopLogger(), limits,
 						newMockQueryLimitsProvider(&limits), newTestCodec(), nil, nil, engine, engineOpts, nil,
-						remoteExecution, false, nil, prometheus.NewRegistry(), limiter.NewInflightMemoryConsumptionTracker(nil, nil))
+						RemoteExecutionOptions{Enabled: remoteExecution}, nil, prometheus.NewRegistry(), limiter.NewInflightMemoryConsumptionTracker(nil, nil))
 					require.NoError(t, err)
 					params := "query=up&start=0&end=86400&step=60"
 					target := "/prometheus/api/v1/" + endpoint
@@ -1448,7 +1440,7 @@ func TestTripperware_QueryCostLimits(t *testing.T) {
 				limits := tc.limits
 				tw, err := NewTripperware(Config{CacheResults: true, SplitQueriesByInterval: time.Hour}, log.NewNopLogger(), limits,
 					newMockQueryLimitsProvider(&limits), newTestCodec(), nil, nil, engine, engineOpts, nil,
-					false, false, nil, prometheus.NewRegistry(), limiter.NewInflightMemoryConsumptionTracker(nil, nil))
+					RemoteExecutionOptions{}, nil, prometheus.NewRegistry(), limiter.NewInflightMemoryConsumptionTracker(nil, nil))
 				require.NoError(t, err)
 				params, ok := tc.params[endpoint]
 				if !ok {
@@ -1476,7 +1468,7 @@ func TestTripperware_QueryCostLookback(t *testing.T) {
 		limits := mockLimits{maxQueryLookback: time.Hour}
 		tw, err := NewTripperware(Config{CacheResults: true, SplitQueriesByInterval: time.Hour}, log.NewNopLogger(), limits,
 			newMockQueryLimitsProvider(&limits), newTestCodec(), nil, nil, engine, engineOpts, nil,
-			false, false, nil, prometheus.NewRegistry(), limiter.NewInflightMemoryConsumptionTracker(nil, nil))
+			RemoteExecutionOptions{}, nil, prometheus.NewRegistry(), limiter.NewInflightMemoryConsumptionTracker(nil, nil))
 		require.NoError(t, err)
 		return tw
 	}
@@ -1599,7 +1591,7 @@ func TestTripperware_QueryCostRetries(t *testing.T) {
 			}
 			tw, err := NewTripperware(Config{MaxRetries: maxRetries}, log.NewNopLogger(), limits,
 				newMockQueryLimitsProvider(&limits), newTestCodec(), nil, nil, engine, engineOpts, nil,
-				false, false, nil, prometheus.NewRegistry(), limiter.NewInflightMemoryConsumptionTracker(nil, nil))
+				RemoteExecutionOptions{}, nil, prometheus.NewRegistry(), limiter.NewInflightMemoryConsumptionTracker(nil, nil))
 			require.NoError(t, err)
 
 			target := "/prometheus/api/v1/query_range_cost"
