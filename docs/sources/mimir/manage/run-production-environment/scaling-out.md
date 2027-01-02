@@ -19,7 +19,7 @@ However, be careful when scaling down some of the stateful components as these a
 ## Monolithic mode
 
 When running Grafana Mimir in monolithic mode, you can safely scale up to any number of instances.
-To scale down the Grafana Mimir cluster, see [Scaling down ingesters](#scaling-down-ingesters).
+To scale down the Grafana Mimir cluster, see [Scaling down ingesters in ingest storage architecture](#scaling-down-ingesters-in-ingest-storage-architecture) or [Scaling down ingesters in classic architecture](#scaling-down-ingesters-in-classic-architecture).
 
 ## Microservices mode
 

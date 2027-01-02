@@ -627,7 +627,7 @@ Choose one of three options:
 
 - Increase the shard size of one or more tenants to match the number of ingester replicas.
 - Set the shard size of one or more tenants to `0`; this will shard the given tenant’s requests across all ingesters.
-- [Decrease the number of ingester replicas](../run-production-environment/scaling-out/#scaling-down-ingesters) to match the highest number of shards per tenant.
+- [Decrease the number of ingester replicas](../run-production-environment/scaling-out/#scaling-down-ingesters-in-classic-architecture) to match the highest number of shards per tenant.
 
 ### MimirRulerInstanceHasNoRuleGroups
 
@@ -806,7 +806,7 @@ When this alert fires, the compactor may still have successfully compacted some 
 How to **investigate**:
 
 - Look for any error in the compactor logs
-  - Corruption: [`not healthy index found`](#compactor-is-failing-because-of-not-healthy-index-found)
+  - Corruption: [`not healthy index found`](#compaction-is-failing-because-of-not-healthy-index-found-reason-critical)
   - Invalid result block:
     - **How to detect**: Search compactor logs for `invalid result block`.
     - **What it means**: The compactor successfully validated the source blocks. But the validation of the result block after the compaction did not succeed. The result block was not uploaded and the compaction job will be retried.

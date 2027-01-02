@@ -20,7 +20,7 @@ If you want to manage the configuration through the Helm chart, refer to [Manage
 
 If you want to manage the configuration externally, refer to [Manage the configuration externally](#manage-the-configuration-externally).
 
-Handling sensitive information, such as credentials, is common between the two methods. Refer to [Inject credentials](#injecting-credentials).
+Handling sensitive information, such as credentials, is common between the two methods. Refer to [Inject credentials](#inject-credentials).
 
 ## Manage the configuration with Helm
 
@@ -30,7 +30,7 @@ There are three ways that you can modify configuration parameters:
 1. Copying the entire `mimir.config` value and modifying the configuration as text (discouraged, unless you want to prevent upgrades of the chart from automatically updating the configuration).
 1. Setting extra CLI flags for components individually (discouraged, except for setting availability zones).
 
-Refer to the [Example](#example-of-configuration-managed-with-helm) for a practical application.
+Refer to the [Example](#example-configuration-managed-with-helm) for a practical application.
 
 > **Limitation:** It's not possible to delete configuration parameters that were set in `mimir.config` through `mimir.structuredConfig`. Instead, set the configuration parameter to its default or to some other value.
 
@@ -83,7 +83,7 @@ For more information about runtime configuration in Grafana Mimir, refer to [Abo
 
 ## Manage the configuration externally
 
-Prepare the configuration as text, without including Helm template functions or value evaluations. You can include references to environment variables, as explained in [Injecting credentials](#injecting-credentials).
+Prepare the configuration as text, without including Helm template functions or value evaluations. You can include references to environment variables, as explained in [Injecting credentials](#inject-credentials).
 
 Decide whether you want to use a `ConfigMap` or `Secret` to store the configuration. Handling `ConfigMap` is simpler, but beware of sensitive information.
 
@@ -144,7 +144,7 @@ To make components aware of configuration changes, choose one of the following o
 
 ## Inject credentials
 
-You can use the Helm chart value `global.extraEnvFrom` to inject credentials into the runtime environment variables of Grafana Mimir components. The data keys become environment variables and usable in the Grafana Mimir configuration. For example, you can reference `AWS_SECRET_ACCESS_KEY` as `${AWS_SECRET_ACCESS_KEY}` in the configuration. Refer to the [Example](#example-of-configuration-managed-with-helm) for a practical application.
+You can use the Helm chart value `global.extraEnvFrom` to inject credentials into the runtime environment variables of Grafana Mimir components. The data keys become environment variables and usable in the Grafana Mimir configuration. For example, you can reference `AWS_SECRET_ACCESS_KEY` as `${AWS_SECRET_ACCESS_KEY}` in the configuration. Refer to the [Example](#example-configuration-managed-with-helm) for a practical application.
 
 To avoid complications, make sure that the key names in the secret contain only ASCII letters, numbers, and underscores.
 Prefer `AWS_SECRET_ACCESS_KEY` over `secret-access-key.aws`.
