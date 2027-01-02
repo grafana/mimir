@@ -65,6 +65,7 @@ var (
 	errInvalidExternalURLMissingScheme     = errors.New("the configured external URL is invalid because it's missing the scheme (e.g. https://)")
 	errInvalidExternalURLMissingHostname   = errors.New("the configured external URL is invalid because it's missing the hostname")
 	errZoneAwarenessEnabledWithoutZoneInfo = errors.New("the configured alertmanager has zone awareness enabled but zone is not set")
+	errInvalidPollInterval                 = errors.New("invalid -alertmanager.configs.poll-interval, it must be greater than 0")
 	errNotUploadingFallback                = errors.New("not uploading fallback configuration")
 	errConfigNotFound                      = errors.New("configuration not found")
 )
@@ -183,6 +184,10 @@ func (cfg *MultitenantAlertmanagerConfig) Validate() error {
 
 	if strings.HasSuffix(cfg.ExternalURL.Path, "/") {
 		return errInvalidExternalURLEndingSlash
+	}
+
+	if cfg.PollInterval <= 0 {
+		return errInvalidPollInterval
 	}
 
 	if err := cfg.Persister.Validate(); err != nil {
